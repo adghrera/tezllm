@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/gguf", "crates/tokenizer", "crates/hip", "crates/core", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tezllm-gguf = { path = "crates/gguf" }
+tezllm-tokenizer = { path = "crates/tokenizer" }
+tezllm-hip = { path = "crates/hip" }
+tezllm-core = { path = "crates/core" }
+memmap2 = "0.9"
+half = { version = "2.4", features = ["bytemuck"] }
+thiserror = "2"
+fancy-regex = "0.13"
+unicode-normalization = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

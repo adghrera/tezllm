@@ -1,0 +1,15 @@
+[package]
+name = "tezllm-tokenizer"
+description = "GGUF-metadata byte-level BPE tokenizer for tezllm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tezllm-gguf.workspace = true
+fancy-regex.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

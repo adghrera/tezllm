@@ -1,0 +1,11 @@
+[package]
+name = "tezllm-core"
+description = "tezllm inference runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tezllm-gguf.workspace = true
+tezllm-tokenizer.workspace = true
+tezllm-hip.workspace = true

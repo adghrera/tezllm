@@ -1,0 +1,744 @@
+{
+ "hello": {
+  "ids": [
+   14990
+  ],
+  "tokens": [
+   "hello"
+  ]
+ },
+ "hello world": {
+  "ids": [
+   14990,
+   1879
+  ],
+  "tokens": [
+   "hello",
+   "Ġworld"
+  ]
+ },
+ "the": {
+  "ids": [
+   1782
+  ],
+  "tokens": [
+   "the"
+  ]
+ },
+ "a": {
+  "ids": [
+   64
+  ],
+  "tokens": [
+   "a"
+  ]
+ },
+ " I": {
+  "ids": [
+   358
+  ],
+  "tokens": [
+   "ĠI"
+  ]
+ },
+ "ab": {
+  "ids": [
+   370
+  ],
+  "tokens": [
+   "ab"
+  ]
+ },
+ "abab": {
+  "ids": [
+   370,
+   370
+  ],
+  "tokens": [
+   "ab",
+   "ab"
+  ]
+ },
+ "ababab": {
+  "ids": [
+   370,
+   370,
+   370
+  ],
+  "tokens": [
+   "ab",
+   "ab",
+   "ab"
+  ]
+ },
+ "haha": {
+  "ids": [
+   71,
+   13546
+  ],
+  "tokens": [
+   "h",
+   "aha"
+  ]
+ },
+ "hahaha": {
+  "ids": [
+   71,
+   73535
+  ],
+  "tokens": [
+   "h",
+   "ahaha"
+  ]
+ },
+ "hahahahaha": {
+  "ids": [
+   71,
+   1466,
+   1466,
+   73535
+  ],
+  "tokens": [
+   "h",
+   "ah",
+   "ah",
+   "ahaha"
+  ]
+ },
+ "error": {
+  "ids": [
+   841
+  ],
+  "tokens": [
+   "error"
+  ]
+ },
+ "function": {
+  "ids": [
+   1688
+  ],
+  "tokens": [
+   "function"
+  ]
+ },
+ "define": {
+  "ids": [
+   1289
+  ],
+  "tokens": [
+   "define"
+  ]
+ },
+ "return": {
+  "ids": [
+   689
+  ],
+  "tokens": [
+   "return"
+  ]
+ },
+ "value": {
+  "ids": [
+   957
+  ],
+  "tokens": [
+   "value"
+  ]
+ },
+ "string": {
+  "ids": [
+   917
+  ],
+  "tokens": [
+   "string"
+  ]
+ },
+ "number": {
+  "ids": [
+   4082
+  ],
+  "tokens": [
+   "number"
+  ]
+ },
+ "because": {
+  "ids": [
+   27653
+  ],
+  "tokens": [
+   "because"
+  ]
+ },
+ "different": {
+  "ids": [
+   63650
+  ],
+  "tokens": [
+   "different"
+  ]
+ },
+ "through": {
+  "ids": [
+   19742
+  ],
+  "tokens": [
+   "through"
+  ]
+ },
+ "the the the": {
+  "ids": [
+   1782,
+   279,
+   279
+  ],
+  "tokens": [
+   "the",
+   "Ġthe",
+   "Ġthe"
+  ]
+ },
+ "<|endoftext|>": {
+  "ids": [
+   151643
+  ],
+  "tokens": [
+   "<|endoftext|>"
+  ]
+ },
+ "<|im_start|>": {
+  "ids": [
+   151644
+  ],
+  "tokens": [
+   "<|im_start|>"
+  ]
+ },
+ "<tool_call>": {
+  "ids": [
+   151657
+  ],
+  "tokens": [
+   "<tool_call>"
+  ]
+ },
+ "a<tool_call>b": {
+  "ids": [
+   64,
+   151657,
+   65
+  ],
+  "tokens": [
+   "a",
+   "<tool_call>",
+   "b"
+  ]
+ },
+ "<tool_call": {
+  "ids": [
+   27,
+   14172,
+   13429
+  ],
+  "tokens": [
+   "<",
+   "tool",
+   "_call"
+  ]
+ },
+ "<thinking>": {
+  "ids": [
+   13708,
+   15736,
+   29
+  ],
+  "tokens": [
+   "<th",
+   "inking",
+   ">"
+  ]
+ },
+ "<tool_response>x</tool_response>": {
+  "ids": [
+   151665,
+   87,
+   151666
+  ],
+  "tokens": [
+   "<tool_response>",
+   "x",
+   "</tool_response>"
+  ]
+ },
+ "<think>reasoning</think>answer": {
+  "ids": [
+   151667,
+   19895,
+   287,
+   151668,
+   9217
+  ],
+  "tokens": [
+   "<think>",
+   "reason",
+   "ing",
+   "</think>",
+   "answer"
+  ]
+ },
+ "<|im_start|>system\nYou are helpful.\n<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n": {
+  "ids": [
+   151644,
+   8948,
+   198,
+   2610,
+   525,
+   10950,
+   624,
+   151645,
+   198,
+   151644,
+   872,
+   198,
+   6023,
+   151645,
+   198,
+   151644,
+   77091,
+   198
+  ],
+  "tokens": [
+   "<|im_start|>",
+   "system",
+   "Ċ",
+   "You",
+   "Ġare",
+   "Ġhelpful",
+   ".Ċ",
+   "<|im_end|>",
+   "Ċ",
+   "<|im_start|>",
+   "user",
+   "Ċ",
+   "hi",
+   "<|im_end|>",
+   "Ċ",
+   "<|im_start|>",
+   "assistant",
+   "Ċ"
+  ]
+ },
+ "say <|fim_prefix|> here": {
+  "ids": [
+   36790,
+   220,
+   151659,
+   1588
+  ],
+  "tokens": [
+   "say",
+   "Ġ",
+   "<|fim_prefix|>",
+   "Ġhere"
+  ]
+ },
+ "<|object_ref_start|><|object_ref_end|>": {
+  "ids": [
+   151646,
+   151647
+  ],
+  "tokens": [
+   "<|object_ref_start|>",
+   "<|object_ref_end|>"
+  ]
+ },
+ "a  b": {
+  "ids": [
+   64,
+   220,
+   293
+  ],
+  "tokens": [
+   "a",
+   "Ġ",
+   "Ġb"
+  ]
+ },
+ "  leading": {
+  "ids": [
+   220,
+   6388
+  ],
+  "tokens": [
+   "Ġ",
+   "Ġleading"
+  ]
+ },
+ "trailing  ": {
+  "ids": [
+   376,
+   14277,
+   256
+  ],
+  "tokens": [
+   "tr",
+   "ailing",
+   "ĠĠ"
+  ]
+ },
+ "a\n\nb": {
+  "ids": [
+   64,
+   271,
+   65
+  ],
+  "tokens": [
+   "a",
+   "ĊĊ",
+   "b"
+  ]
+ },
+ "The  quick\tbrown\nfox": {
+  "ids": [
+   785,
+   220,
+   3974,
+   2233,
+   4830,
+   198,
+   15011
+  ],
+  "tokens": [
+   "The",
+   "Ġ",
+   "Ġquick",
+   "ĉb",
+   "rown",
+   "Ċ",
+   "fox"
+  ]
+ },
+ " ": {
+  "ids": [
+   220
+  ],
+  "tokens": [
+   "Ġ"
+  ]
+ },
+ "\n": {
+  "ids": [
+   198
+  ],
+  "tokens": [
+   "Ċ"
+  ]
+ },
+ "": {
+  "ids": [],
+  "tokens": []
+ },
+ "étable": {
+  "ids": [
+   963,
+   2005
+  ],
+  "tokens": [
+   "Ã©",
+   "table"
+  ]
+ },
+ "étable": {
+  "ids": [
+   963,
+   2005
+  ],
+  "tokens": [
+   "Ã©",
+   "table"
+  ]
+ },
+ "Áb": {
+  "ids": [
+   43701,
+   65
+  ],
+  "tokens": [
+   "Ãģ",
+   "b"
+  ]
+ },
+ "123": {
+  "ids": [
+   16,
+   17,
+   18
+  ],
+  "tokens": [
+   "1",
+   "2",
+   "3"
+  ]
+ },
+ "3.14": {
+  "ids": [
+   18,
+   13,
+   16,
+   19
+  ],
+  "tokens": [
+   "3",
+   ".",
+   "1",
+   "4"
+  ]
+ },
+ "1,000,000": {
+  "ids": [
+   16,
+   11,
+   15,
+   15,
+   15,
+   11,
+   15,
+   15,
+   15
+  ],
+  "tokens": [
+   "1",
+   ",",
+   "0",
+   "0",
+   "0",
+   ",",
+   "0",
+   "0",
+   "0"
+  ]
+ },
+ "2026-12-26": {
+  "ids": [
+   17,
+   15,
+   17,
+   21,
+   12,
+   16,
+   17,
+   12,
+   17,
+   21
+  ],
+  "tokens": [
+   "2",
+   "0",
+   "2",
+   "6",
+   "-",
+   "1",
+   "2",
+   "-",
+   "2",
+   "6"
+  ]
+ },
+ "don't": {
+  "ids": [
+   15007,
+   944
+  ],
+  "tokens": [
+   "don",
+   "'t"
+  ]
+ },
+ "DON'T": {
+  "ids": [
+   84641,
+   17323
+  ],
+  "tokens": [
+   "DON",
+   "'T"
+  ]
+ },
+ "'till": {
+  "ids": [
+   944,
+   483
+  ],
+  "tokens": [
+   "'t",
+   "ill"
+  ]
+ },
+ "user's": {
+  "ids": [
+   872,
+   594
+  ],
+  "tokens": [
+   "user",
+   "'s"
+  ]
+ },
+ "你好，世界！": {
+  "ids": [
+   108386,
+   3837,
+   99489,
+   6313
+  ],
+  "tokens": [
+   "ä½łå¥½",
+   "ï¼Į",
+   "ä¸ĸçķĮ",
+   "ï¼ģ"
+  ]
+ },
+ "Hello 🌍 world": {
+  "ids": [
+   9707,
+   11162,
+   234,
+   235,
+   1879
+  ],
+  "tokens": [
+   "Hello",
+   "ĠðŁ",
+   "Į",
+   "į",
+   "Ġworld"
+  ]
+ },
+ "Ω≈ç√∫˜µ≤≥÷": {
+  "ids": [
+   144572,
+   144540,
+   3131,
+   144336,
+   145706,
+   144775,
+   73048,
+   144570,
+   144481,
+   144422
+  ],
+  "tokens": [
+   "Î©",
+   "âīĪ",
+   "Ã§",
+   "âĪļ",
+   "âĪ«",
+   "Ëľ",
+   "Âµ",
+   "âī¤",
+   "âī¥",
+   "Ã·"
+  ]
+ },
+ "Rust 🦀 语言": {
+  "ids": [
+   49,
+   590,
+   11162,
+   99,
+   222,
+   220,
+   102064
+  ],
+  "tokens": [
+   "R",
+   "ust",
+   "ĠðŁ",
+   "¦",
+   "Ģ",
+   "Ġ",
+   "è¯Ńè¨Ģ"
+  ]
+ },
+ "code block ```rust\nfn main() {}\n```": {
+  "ids": [
+   1851,
+   2504,
+   54275,
+   35788,
+   198,
+   8822,
+   1887,
+   368,
+   5613,
+   73594
+  ],
+  "tokens": [
+   "code",
+   "Ġblock",
+   "Ġ```",
+   "rust",
+   "Ċ",
+   "fn",
+   "Ġmain",
+   "()",
+   "Ġ{}Ċ",
+   "```"
+  ]
+ },
+ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+  "ids": [
+   69440,
+   69440,
+   69440,
+   69440,
+   69440,
+   69440,
+   5305
+  ],
+  "tokens": [
+   "aaaaaaaa",
+   "aaaaaaaa",
+   "aaaaaaaa",
+   "aaaaaaaa",
+   "aaaaaaaa",
+   "aaaaaaaa",
+   "aa"
+  ]
+ },
+ "function\tdefine(value) -> Result<(), Error> { return Ok(value); }": {
+  "ids": [
+   1688,
+   42055,
+   3679,
+   8,
+   1464,
+   5714,
+   68843,
+   4600,
+   29,
+   314,
+   470,
+   7622,
+   3679,
+   1215,
+   335
+  ],
+  "tokens": [
+   "function",
+   "ĉdefine",
+   "(value",
+   ")",
+   "Ġ->",
+   "ĠResult",
+   "<(),",
+   "ĠError",
+   ">",
+   "Ġ{",
+   "Ġreturn",
+   "ĠOk",
+   "(value",
+   ");",
+   "Ġ}"
+  ]
+ }
+}
