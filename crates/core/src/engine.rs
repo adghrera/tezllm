@@ -1,0 +1,382 @@
+//! The inference engine: Qwen3 decoder forward pass over the HIP kernels.
+//!
+//! Per token: embed → per-layer (pre-norm → QKV → per-head QK-norm → RoPE →
+//! KV-cache write → causal attention → o-proj → residual → pre-norm →
+//! gate/up → SwiGLU → down → residual) → final norm → tied lm_head.
+//!
+//! Activations and the KV cache are fp32; weights stay quantized on-device and
+//! are dequantized inside the GEMV kernel. Single-token (GEMV) decode — the
+//! P0 correctness-first path; batching/prefill fusion is P4 work.
+
+use std::path::Path;
+
+use tezllm_hip::{self as hip, Buffer, Device};
+use tezllm_tokenizer::Tokenizer;
+
+use crate::chat;
+use crate::config::Qwen3Config;
+use crate::kv_cache::KvCache;
+use crate::sampler::{GenParams, Sampler};
+use crate::weights::Weights;
+use crate::{bytes_to_f32s, CoreError, Result};
+
+pub struct Engine {
+    pub device: Device,
+    pub config: Qwen3Config,
+    pub tokenizer: Tokenizer,
+    weights: Weights,
+    kv: KvCache,
+
+    // Scratch activation buffers (device, fp32), reused across tokens/layers.
+    x: Buffer,        // [n_embd]            residual stream
+    h: Buffer,        // [n_embd]            normed input to a projection
+    q: Buffer,        // [n_head*head_dim]
+    k: Buffer,        // [n_kv*head_dim]
+    v: Buffer,        // [n_kv*head_dim]
+    attn_out: Buffer, // [n_head*head_dim]
+    o: Buffer,        // [n_embd]            o-proj output
+    gate: Buffer,     // [n_ffn]
+    up: Buffer,       // [n_ffn]
+    act: Buffer,      // [n_ffn]             swiglu output
+    down: Buffer,     // [n_embd]            ffn down output
+    logits: Buffer,   // [vocab]
+}
+
+/// f32 pointer into a device buffer.
+#[inline]
+fn fp(buf: &Buffer) -> *mut f32 {
+    buf.ptr().cast::<f32>()
+}
+
+impl Engine {
+    /// Load a model from one or more GGUF parts and allocate all device state.
+    ///
+    /// `ctx_len` bounds the KV cache (sequence positions). The model's own
+    /// `context_length` may be far larger; clamp to what you can afford.
+    pub fn load<P: AsRef<Path>>(paths: &[P], ctx_len: usize) -> Result<Self> {
+        let gguf = tezllm_gguf::GgufFile::open(paths)?;
+        let config = Qwen3Config::from_gguf(&gguf)?;
+        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let device = Device::init(0)?;
+        let weights = Weights::upload(&gguf, config.n_layer)?;
+        let kv = KvCache::new(ctx_len, config.n_layer, config.n_head_kv, config.head_dim)?;
+
+        let e = config.n_embd;
+        let qdim = config.n_head * config.head_dim;
+        let kvdim = config.n_head_kv * config.head_dim;
+        let ffn = config.n_ffn;
+        let vocab = config.vocab_size;
+        Ok(Self {
+            device,
+            config,
+            tokenizer,
+            weights,
+            kv,
+            x: Buffer::alloc(e * 4)?,
+            h: Buffer::alloc(e * 4)?,
+            q: Buffer::alloc(qdim * 4)?,
+            k: Buffer::alloc(kvdim * 4)?,
+            v: Buffer::alloc(kvdim * 4)?,
+            attn_out: Buffer::alloc(qdim * 4)?,
+            o: Buffer::alloc(e * 4)?,
+            gate: Buffer::alloc(ffn * 4)?,
+            up: Buffer::alloc(ffn * 4)?,
+            act: Buffer::alloc(ffn * 4)?,
+            down: Buffer::alloc(e * 4)?,
+            logits: Buffer::alloc(vocab * 4)?,
+        })
+    }
+
+    /// Total device bytes occupied by model weights.
+    pub fn weight_bytes(&self) -> usize {
+        self.weights.total_bytes()
+    }
+
+    /// Sequence positions the KV cache can hold.
+    pub fn ctx_len(&self) -> usize {
+        self.kv.max_seq
+    }
+
+    /// Run one forward step for `token` at sequence position `pos`.
+    ///
+    /// Writes this token's K/V into the cache, then (if `want_logits`) returns
+    /// the logits for the *next* token. The hidden state is left in `x`.
+    pub fn forward(&mut self, token: i32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>> {
+        if pos >= self.kv.max_seq {
+            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+        }
+        let c = self.config.clone();
+        let (n_embd, n_head, n_kv, head_dim, n_ffn) =
+            (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ffn);
+        let qdim = n_head * head_dim;
+        let kvdim = n_kv * head_dim;
+        let kv_stride = self.kv.row_stride;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        // Embedding gather.
+        unsafe {
+            hip::embed(
+                self.weights.token_embd.ptr(),
+                self.weights.token_embd.dtype,
+                token as u32,
+                n_embd,
+                fp(&self.x),
+            )?;
+        }
+
+        for (l, lw) in self.weights.layers.iter().enumerate() {
+            // Attention pre-norm.
+            unsafe {
+                hip::rmsnorm(
+                    fp(&self.x), lw.attn_norm.f32_ptr(), fp(&self.h),
+                    1, n_embd, n_embd, n_embd, c.rms_eps,
+                )?;
+            }
+            // QKV projections.
+            unsafe {
+                hip::gemv(
+                    lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.h), fp(&self.q),
+                )?;
+                hip::gemv(
+                    lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.h), fp(&self.k),
+                )?;
+                hip::gemv(
+                    lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.h), fp(&self.v),
+                )?;
+            }
+            // Per-head QK RMSNorm (in place), then RoPE (in place).
+            unsafe {
+                hip::rmsnorm(
+                    fp(&self.q), lw.attn_q_norm.f32_ptr(), fp(&self.q),
+                    n_head, head_dim, head_dim, head_dim, c.rms_eps,
+                )?;
+                hip::rmsnorm(
+                    fp(&self.k), lw.attn_k_norm.f32_ptr(), fp(&self.k),
+                    n_kv, head_dim, head_dim, head_dim, c.rms_eps,
+                )?;
+                hip::rope(fp(&self.q), n_head, head_dim, pos, c.rope_theta)?;
+                hip::rope(fp(&self.k), n_kv, head_dim, pos, c.rope_theta)?;
+            }
+            // KV cache write — into *this layer's* slice of the cache.
+            let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+            unsafe {
+                hip::cache_write(k_base, fp(&self.k), pos, kvdim, kv_stride)?;
+                hip::cache_write(v_base, fp(&self.v), pos, kvdim, kv_stride)?;
+            }
+            // Causal attention over this layer's cache.
+            unsafe {
+                hip::attn(
+                    fp(&self.q), k_base, v_base, fp(&self.attn_out),
+                    n_head, n_kv, head_dim, pos, scale, kv_stride,
+                )?;
+            }
+            // Output projection + residual.
+            unsafe {
+                hip::gemv(
+                    lw.attn_output.ptr(), lw.attn_output.dtype, n_embd, qdim,
+                    fp(&self.attn_out), fp(&self.o),
+                )?;
+                hip::add(fp(&self.x), fp(&self.o), fp(&self.x), n_embd)?;
+            }
+            // FFN pre-norm.
+            unsafe {
+                hip::rmsnorm(
+                    fp(&self.x), lw.ffn_norm.f32_ptr(), fp(&self.h),
+                    1, n_embd, n_embd, n_embd, c.rms_eps,
+                )?;
+            }
+            // Gate / up projections, SwiGLU, down projection, residual.
+            unsafe {
+                hip::gemv(
+                    lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.h), fp(&self.gate),
+                )?;
+                hip::gemv(
+                    lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.h), fp(&self.up),
+                )?;
+                hip::swiglu(fp(&self.gate), fp(&self.up), fp(&self.act), n_ffn)?;
+                hip::gemv(
+                    lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn, fp(&self.act), fp(&self.down),
+                )?;
+                hip::add(fp(&self.x), fp(&self.down), fp(&self.x), n_embd)?;
+            }
+        }
+
+        // Final norm (in place) + tied lm_head.
+        unsafe {
+            hip::rmsnorm(
+                fp(&self.x), self.weights.output_norm.f32_ptr(), fp(&self.x),
+                1, n_embd, n_embd, n_embd, c.rms_eps,
+            )?;
+        }
+        if want_logits {
+            unsafe {
+                hip::gemv(
+                    self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
+                    c.vocab_size, n_embd, fp(&self.x), fp(&self.logits),
+                )?;
+            }
+            Device::synchronize()?;
+            let bytes = self.logits.download()?;
+            Ok(Some(bytes_to_f32s(&bytes)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Generate up to `max_tokens` tokens after `prompt` (prefill from
+    /// position 0). Returns only the generated ids (not the prompt). Stops
+    /// early on any `stop` token.
+    pub fn generate(&mut self, prompt: &[i32], params: &GenParams, stop: &[i32]) -> Result<Vec<i32>> {
+        if prompt.is_empty() {
+            return Err(CoreError::EmptyPrompt);
+        }
+        let n = prompt.len();
+        let mut logits = None;
+        for (i, &tok) in prompt.iter().enumerate() {
+            logits = self.forward(tok, i, i + 1 == n)?;
+        }
+        let mut out: Vec<i32> = Vec::new();
+        self.decode_until_stop(logits, n, params, stop, &mut out)?;
+        Ok(out)
+    }
+
+    /// Sample from `logits` until a stop token or `max_tokens` is reached.
+    /// Every accepted token is forwarded through the model, so the KV cache
+    /// ends up containing exactly the tokens appended to `out` (at
+    /// positions `pos`, `pos+1`, ...). `logits` must be the logits produced
+    /// by the token at position `pos - 1` (or the prefill's last token).
+    ///
+    /// The sampler is re-seeded from `params.seed` on every call, so each
+    /// generation is reproducible for a fixed seed.
+    fn decode_until_stop(
+        &mut self,
+        mut logits: Option<Vec<f32>>,
+        mut pos: usize,
+        params: &GenParams,
+        stop: &[i32],
+        out: &mut Vec<i32>,
+    ) -> Result<()> {
+        let mut sampler = Sampler::new(params.seed);
+        while out.len() < params.max_tokens {
+            let lg = logits.take().ok_or_else(|| CoreError::Config("missing logits".into()))?;
+            let next = sampler.sample(&lg, params);
+            if stop.contains(&next) {
+                break;
+            }
+            out.push(next);
+            // Skip the logits GEMV when this is the final token.
+            let need_logits = out.len() < params.max_tokens;
+            logits = self.forward(next, pos, need_logits)?;
+            pos += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Result of one chat turn.
+#[derive(Debug, Clone)]
+pub struct ChatReply {
+    /// Decoded assistant text (stop tokens excluded).
+    pub text: String,
+    /// Number of tokens generated.
+    pub n_tokens: usize,
+}
+
+/// Stateful multi-turn chat over a single [`Engine`].
+///
+/// The KV cache is reused across turns: each turn only forwards the tokens
+/// that are new relative to the cached token stream (longest common prefix
+/// of the newly rendered+encoded conversation against what is already fed).
+/// If re-tokenizing the grown conversation diverges from the cached stream
+/// (BPE seam effects at the assistant/user boundary), the engine is simply
+/// re-prefilled from position 0 — always correct, occasionally slower.
+pub struct ChatSession {
+    engine: Engine,
+    system: Option<String>,
+    history: Vec<chat::Message>,
+    /// Token ids currently resident in the KV cache (positions `0..len`).
+    fed: Vec<i32>,
+}
+
+impl ChatSession {
+    pub fn new(engine: Engine, system: Option<&str>) -> Self {
+        Self {
+            engine,
+            system: system.map(str::to_owned),
+            history: Vec::new(),
+            fed: Vec::new(),
+        }
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+    pub fn history(&self) -> &[chat::Message] {
+        &self.history
+    }
+
+    /// Forget the conversation and the cached token stream. The KV cache is
+    /// overwritten from position 0 on the next turn; no explicit clear needed.
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.fed.clear();
+    }
+
+    /// Append a user message and generate the assistant reply.
+    pub fn send(&mut self, user: &str, params: &GenParams) -> Result<ChatReply> {
+        self.history.push(chat::Message::user(user));
+        self.turn(params)
+    }
+
+    /// Generate the next assistant turn from the current history.
+    pub fn turn(&mut self, params: &GenParams) -> Result<ChatReply> {
+        let text = chat::render(self.system.as_deref(), &self.history);
+        let all = self.engine.tokenizer.encode(&text)?;
+
+        // Longest common prefix with the cached token stream.
+        let mut prefix = 0;
+        while prefix < self.fed.len() && prefix < all.len() && self.fed[prefix] == all[prefix] {
+            prefix += 1;
+        }
+        // Divergence inside already-cached content (template or BPE seam
+        // changed the tokenization): re-prefill the whole conversation.
+        if prefix < self.fed.len() {
+            prefix = 0;
+        }
+        // `fed` must mirror exactly the tokens we are confident are cached and
+        // correct: all[0..prefix]. Truncate drops any stale tail (only matters
+        // on the re-prefill path, where prefix resets to 0).
+        self.fed.truncate(prefix);
+
+        // Forward the new tokens, keeping the last one's logits.
+        let mut logits = None;
+        let mut pos = prefix;
+        for (i, &tok) in all[prefix..].iter().enumerate() {
+            logits = self.engine.forward(tok, pos, i + 1 == all.len() - prefix)?;
+            pos += 1;
+        }
+        self.fed.extend_from_slice(&all[prefix..]);
+
+        // Degenerate case: the new encoding added no tokens (the conversation
+        // is fully cached). Re-forward the last token to obtain logits.
+        if logits.is_none() {
+            if let Some(&last) = all.last() {
+                logits = self.engine.forward(last, all.len() - 1, true)?;
+            }
+        }
+
+        // Generate the reply; every accepted token is forwarded, so the
+        // cache ends up containing exactly `fed` afterwards.
+        let stop = chat::stop_token_ids(self.engine.tokenizer.eos());
+        let mut out: Vec<i32> = Vec::new();
+        self.engine.decode_until_stop(logits, pos, params, &stop, &mut out)?;
+        self.fed.extend_from_slice(&out);
+
+        let reply_text = self.engine.tokenizer.decode(&out);
+        self.history.push(chat::Message::assistant(reply_text.clone()));
+        Ok(ChatReply { text: reply_text, n_tokens: out.len() })
+    }
+}

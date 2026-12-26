@@ -363,8 +363,8 @@ mod tests {
         buf.extend_from_slice(&5u64.to_le_bytes());
         buf.extend_from_slice(b"tok.w");
         buf.extend_from_slice(&2u32.to_le_bytes()); // n_dims
-        buf.extend_from_slice(&4u32.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes()); // dim (fastest-varying)
+        buf.extend_from_slice(&8u64.to_le_bytes()); // dim
         buf.extend_from_slice(&1u32.to_le_bytes()); // F16
         buf.extend_from_slice(&0u64.to_le_bytes()); // offset
         // pad to alignment 32

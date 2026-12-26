@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 tezllm-core.workspace = true
+clap.workspace = true
