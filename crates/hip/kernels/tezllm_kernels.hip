@@ -1556,14 +1556,18 @@ __global__ void attn_kernel(const float* __restrict__ q,
 }
 
 // Split-K attention: one warp per (query head, position tile). Each warp
-// owns the whole head_dim (lanes stride over dims, 4 dims/lane at
-// head_dim 128) and runs the online-softmax loop over its tile only, using
-// warp-shuffle reductions — no __syncthreads, so a tile of ~32 positions
-// costs a fraction of the old one-block-per-head loop, and up to 16 tiles
-// run concurrently per head. A second warp-per-head kernel combines the
-// partials deterministically in tile order. Partials are stored as
-// (unnormalized weighted sum, m, l) per tile, so the combine is a plain
-// online-softmax merge: out = Σ exp(m_i − M)·acc_i / Σ exp(m_i − M)·l_i.
+// owns the whole head_dim and works in two passes over its tile: pass 1
+// scores every position (warp-shuffle dot products, scores kept in shared
+// memory), pass 2 accumulates the weighted V sum with a single expf per
+// position — no online rescaling and no __syncthreads. Up to 32 tiles run
+// concurrently per head (chunk ~16 positions). A second warp-per-head
+// kernel combines the partials deterministically in tile order. Partials
+// are stored as (unnormalized weighted sum, m, l) per tile, so the combine
+// is a plain online-softmax merge: out = Σ exp(m_i − M)·acc_i / Σ exp(m_i − M)·l_i.
+//
+// When head_dim is a multiple of 128, each lane owns 4 consecutive dims
+// and loads K/V as float4 (one load instruction instead of four scalar
+// ones); otherwise lanes stride over dims with scalar loads.
 __global__ void attn_partial_kernel(const float* __restrict__ q,
                                     const float* __restrict__ k_cache,
                                     const float* __restrict__ v_cache,
@@ -1582,31 +1586,119 @@ __global__ void attn_partial_kernel(const float* __restrict__ q,
     const float* qrow = q + (long long)h * head_dim;
     int j0 = tile * chunk;
     int j1 = min(j0 + chunk, pos + 1);
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float m = -INFINITY, l = 0.f;
-    for (int j = j0; j < j1; ++j) {
-        const float* krow = k_cache + (long long)j * kv_row_stride + (long long)hkv * head_dim;
-        const float* vrow = v_cache + (long long)j * kv_row_stride + (long long)hkv * head_dim;
+    int npos = j1 - j0;
+    if (npos <= 0) {
+        // Empty tile (only possible if the host's tile math overshoots):
+        // publish a neutral partial so the combine ignores this tile.
+        float* prow = partial + ((long long)tile * n_heads_q + h) * head_dim;
+        for (int d = lane; d < head_dim; d += 32) prow[d] = 0.f;
+        if (lane == 0) {
+            ml[((long long)tile * n_heads_q + h) * 2] = -INFINITY;
+            ml[((long long)tile * n_heads_q + h) * 2 + 1] = 0.f;
+        }
+        return;
+    }
+    __shared__ float scores[256];
+    if ((head_dim & 127) == 0) {
+        // float4 path: lane owns dims [lane*4, lane*4+4). Two positions
+        // are processed per iteration so the second dot's loads overlap
+        // the first dot's warp-shuffle reduction.
+        float4 qv = *reinterpret_cast<const float4*>(qrow + lane * 4);
+        float m = -INFINITY;
+        for (int i = 0; i + 1 < npos; i += 2) {
+            const float* krow0 = k_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
+            const float* krow1 = k_cache + (long long)(j0 + i + 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 kv0 = *reinterpret_cast<const float4*>(krow0 + lane * 4);
+            float4 kv1 = *reinterpret_cast<const float4*>(krow1 + lane * 4);
+            float d0 = fmaf(qv.x, kv0.x, fmaf(qv.y, kv0.y, fmaf(qv.z, kv0.z, qv.w * kv0.w)));
+            float d1 = fmaf(qv.x, kv1.x, fmaf(qv.y, kv1.y, fmaf(qv.z, kv1.z, qv.w * kv1.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, d0, off);
+                d1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, d1, off);
+            }
+            scores[i] = d0 * scale;
+            scores[i + 1] = d1 * scale;
+        }
+        if ((npos & 1) != 0) {
+            const float* krow = k_cache + (long long)(j0 + npos - 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 kv = *reinterpret_cast<const float4*>(krow + lane * 4);
+            float dsum = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                dsum += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, dsum, off);
+            scores[npos - 1] = dsum * scale;
+        }
+        // Every lane computes the tile max from the shared scores, so
+        // pass 2 sees the same m without a shuffle.
+        for (int i = 0; i < npos; ++i) m = fmaxf(m, scores[i]);
+        float4 acc = {0.f, 0.f, 0.f, 0.f};
+        float l = 0.f;
+        for (int i = 0; i + 1 < npos; i += 2) {
+            const float* vrow0 = v_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
+            const float* vrow1 = v_cache + (long long)(j0 + i + 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 vv0 = *reinterpret_cast<const float4*>(vrow0 + lane * 4);
+            float4 vv1 = *reinterpret_cast<const float4*>(vrow1 + lane * 4);
+            float e0 = __expf(scores[i] - m);
+            float e1 = __expf(scores[i + 1] - m);
+            if (lane == 0) l += e0 + e1;
+            acc.x = fmaf(e0, vv0.x, fmaf(e1, vv1.x, acc.x));
+            acc.y = fmaf(e0, vv0.y, fmaf(e1, vv1.y, acc.y));
+            acc.z = fmaf(e0, vv0.z, fmaf(e1, vv1.z, acc.z));
+            acc.w = fmaf(e0, vv0.w, fmaf(e1, vv1.w, acc.w));
+        }
+        if ((npos & 1) != 0) {
+            float e = __expf(scores[npos - 1] - m);
+            if (lane == 0) l += e;
+            const float* vrow = v_cache + (long long)(j0 + npos - 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 vv = *reinterpret_cast<const float4*>(vrow + lane * 4);
+            acc.x = fmaf(e, vv.x, acc.x);
+            acc.y = fmaf(e, vv.y, acc.y);
+            acc.z = fmaf(e, vv.z, acc.z);
+            acc.w = fmaf(e, vv.w, acc.w);
+        }
+        float* prow = partial + ((long long)tile * n_heads_q + h) * head_dim;
+        *reinterpret_cast<float4*>(prow + lane * 4) = acc;
+        if (lane == 0) {
+            ml[((long long)tile * n_heads_q + h) * 2] = m;
+            ml[((long long)tile * n_heads_q + h) * 2 + 1] = l;
+        }
+        return;
+    }
+    // Generic path: lanes stride over dims (dims lane, lane+32, …).
+    float qv[8];
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        int d = lane + 32 * n;
+        qv[n] = (d < head_dim) ? qrow[d] : 0.f;
+    }
+    float m = -INFINITY;
+    for (int i = 0; i < npos; ++i) {
+        const float* krow = k_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
         float dsum = 0.f;
         #pragma unroll
         for (int n = 0; n < 8; ++n) {
             int d = lane + 32 * n;
-            if (d < head_dim) dsum += qrow[d] * krow[d];
+            if (d < head_dim) dsum += qv[n] * krow[d];
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             dsum += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, dsum, off);
         float s = dsum * scale;
-        float m_new = fmaxf(m, s);
-        float corr = __expf(m - m_new);
-        float e = __expf(s - m_new);
-        l = l * corr + e;
+        scores[i] = s;
+    }
+    for (int i = 0; i < npos; ++i) m = fmaxf(m, scores[i]);
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float l = 0.f;
+    for (int i = 0; i < npos; ++i) {
+        float e = __expf(scores[i] - m);
+        if (lane == 0) l += e;
+        const float* vrow = v_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
         #pragma unroll
         for (int n = 0; n < 8; ++n) {
             int d = lane + 32 * n;
-            if (d < head_dim) acc[n] = acc[n] * corr + e * vrow[d];
+            if (d < head_dim) acc[n] = fmaf(e, vrow[d], acc[n]);
         }
-        m = m_new;
     }
     float* prow = partial + ((long long)tile * n_heads_q + h) * head_dim;
     #pragma unroll
@@ -1890,9 +1982,21 @@ int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
                                      head_dim, pos, scale, kv_row_stride);
         return launch_ok();
     }
-    int n_tiles = (pos + 1 + 31) / 32;
-    if (n_tiles > 16) n_tiles = 16;
+    // Target ~16 positions per tile, capped at 32 tiles; the partial
+    // kernel buffers at most 256 scores per warp, so contexts beyond
+    // 32*256 positions fall back to the block kernel.
+    int n_tiles = (pos + 1 + 15) / 16;
+    if (n_tiles > 32) n_tiles = 32;
     int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
+    // Recompute the tile count from the chunk so the last tile is never
+    // empty (an empty tile would make npos negative in the kernel).
+    n_tiles = (pos + 1 + chunk - 1) / chunk;
+    if (chunk > 256) {
+        dim3 grid((unsigned)n_heads_q), block(256);
+        attn_kernel<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
+                                     head_dim, pos, scale, kv_row_stride);
+        return launch_ok();
+    }
     attn_partial_kernel<<<dim3((unsigned)n_heads_q * (unsigned)n_tiles), dim3(32)>>>(
         q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos,
         scale, kv_row_stride, n_tiles, chunk);

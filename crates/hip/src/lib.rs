@@ -634,7 +634,7 @@ pub unsafe fn attn(
 }
 
 /// Maximum position tiles the split-K attention kernel uses per head.
-pub const MAX_ATTN_SPLITS: usize = 16;
+pub const MAX_ATTN_SPLITS: usize = 32;
 
 // ---------------------------------------------------------------------------
 // CPU reference dequantization (golden values for kernel tests)
@@ -2036,6 +2036,123 @@ mod tests {
                 "attn split-k {i}: {} vs {}",
                 got[i], expected[i]
             );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn attention_split_k_capped_tiles() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Qwen3 geometry at lengths past the 32-tile cap (empty trailing
+        // tiles appear from seq 513 on): output must stay finite/correct.
+        for seq in [513usize, 520, 600, 1000, 4096] {
+            let (nq, nkv, hd) = (32usize, 8usize, 128usize);
+            let mut seed = 0xB16B_00B5_CAFE_1234_u64.wrapping_add(seq as u64);
+            let q: Vec<f32> = random_f32s(nq * hd, &mut seed);
+            let k_cache: Vec<f32> = random_f32s(seq * nkv * hd, &mut seed);
+            let v_cache: Vec<f32> = random_f32s(seq * nkv * hd, &mut seed);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut expected = vec![0f32; nq * hd];
+            for h in 0..nq {
+                let hkv = h / (nq / nkv);
+                let scores: Vec<f32> = (0..seq)
+                    .map(|j| {
+                        (0..hd)
+                            .map(|t| q[h * hd + t] * k_cache[j * nkv * hd + hkv * hd + t])
+                            .sum::<f32>()
+                            * scale
+                    })
+                    .collect();
+                let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                let l: f32 = exps.iter().sum();
+                for t in 0..hd {
+                    let mut acc = 0.0;
+                    for j in 0..seq {
+                        acc += exps[j] / l * v_cache[j * nkv * hd + hkv * hd + t];
+                    }
+                    expected[h * hd + t] = acc;
+                }
+            }
+            let qbuf = Buffer::upload(&f32s_to_bytes(&q)).unwrap();
+            let kbuf = Buffer::upload(&f32s_to_bytes(&k_cache)).unwrap();
+            let vbuf = Buffer::upload(&f32s_to_bytes(&v_cache)).unwrap();
+            let obuf = Buffer::alloc(nq * hd * 4).unwrap();
+            let pbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * hd * 4).unwrap();
+            let mbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * 2 * 4).unwrap();
+            unsafe {
+                attn(
+                    qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
+                    pbuf.ptr().cast(), mbuf.ptr().cast(),
+                    nq, nkv, hd, seq - 1, scale, nkv * hd,
+                )
+            }
+            .unwrap();
+            Device::synchronize().unwrap();
+            let got = bytes_to_f32s(&obuf.download().unwrap());
+            for i in 0..nq * hd {
+                assert!(
+                    got[i].is_finite() && (got[i] - expected[i]).abs() < 1e-4 * expected[i].abs().max(1.0),
+                    "attn capped seq={seq} {i}: {} vs {}",
+                    got[i], expected[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn attention_timing_qwen3_geom() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Qwen3-4B geometry: 32 q-heads, 8 kv-heads, head_dim 128.
+        let (nq, nkv, hd) = (32usize, 8usize, 128usize);
+        let seq = 4096usize;
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+        let q: Vec<f32> = random_f32s(nq * hd, &mut seed);
+        let k_cache: Vec<f32> = random_f32s(seq * nkv * hd, &mut seed);
+        let v_cache: Vec<f32> = random_f32s(seq * nkv * hd, &mut seed);
+        let qbuf = Buffer::upload(&f32s_to_bytes(&q)).unwrap();
+        // 8 distinct KV buffer pairs, cycled, so the timed launches read
+        // from DRAM (the whole set is ~134 MiB, far beyond L2) — matching
+        // the engine, where each layer has its own cache.
+        let mut kbufs = Vec::new();
+        let mut vbufs = Vec::new();
+        for _ in 0..8 {
+            kbufs.push(Buffer::upload(&f32s_to_bytes(&k_cache)).unwrap());
+            vbufs.push(Buffer::upload(&f32s_to_bytes(&v_cache)).unwrap());
+        }
+        let obuf = Buffer::alloc(nq * hd * 4).unwrap();
+        let pbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * hd * 4).unwrap();
+        let mbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * 2 * 4).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        for pos in [0usize, 32, 100, 300, 600, 900, 1500, 3000, 4095] {
+            for i in 0..8 {
+                unsafe {
+                    attn(
+                        qbuf.ptr().cast(), kbufs[i].ptr().cast(), vbufs[i].ptr().cast(),
+                        obuf.ptr().cast(), pbuf.ptr().cast(), mbuf.ptr().cast(),
+                        nq, nkv, hd, pos, scale, nkv * hd,
+                    )
+                }
+                .unwrap();
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..8 {
+                unsafe {
+                    attn(
+                        qbuf.ptr().cast(), kbufs[i].ptr().cast(), vbufs[i].ptr().cast(),
+                        obuf.ptr().cast(), pbuf.ptr().cast(), mbuf.ptr().cast(),
+                        nq, nkv, hd, pos, scale, nkv * hd,
+                    )
+                }
+                .unwrap();
+            }
+            Device::synchronize().unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / 8.0;
+            // KV bytes read per call: (pos+1) * nkv * hd * 2 (k+v) * 4B.
+            let gb = (pos + 1) as f64 * nkv as f64 * hd as f64 * 8.0 / 1e9 / (ms / 1000.0);
+            eprintln!("[attn-timing] pos {pos:5}  {ms:.3} ms  {gb:.1} GB/s");
         }
     }
 }

@@ -97,12 +97,17 @@ impl Sampler {
         let k = p.top_k.clamp(1, n);
 
         // (scaled_logit, token_id) pairs — ids travel with their logit.
-        let mut pairs: Vec<(f32, usize)> =
-            logits.iter().enumerate().map(|(i, &v)| (v / p.temperature, i)).collect();
+        // NaN logits (a kernel glitch upstream) are demoted to -inf so a
+        // bad forward degrades the sample instead of panicking.
+        let mut pairs: Vec<(f32, usize)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v } / p.temperature, i))
+            .collect();
 
         // Keep the top-k by scaled logit (partial selection, descending).
         if k < n {
-            pairs.select_nth_unstable_by(k - 1, |a, b| b.0.partial_cmp(&a.0).unwrap());
+            pairs.select_nth_unstable_by(k - 1, |a, b| b.0.total_cmp(&a.0));
             pairs.truncate(k);
         }
 
@@ -137,7 +142,7 @@ impl Sampler {
 
         // Top-p (nucleus): keep the smallest set whose cumulative prob >= top_p.
         if p.top_p < 1.0 {
-            probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            probs.sort_by(|a, b| b.1.total_cmp(&a.1));
             let mut cum = 0.0f32;
             let mut keep: Vec<(usize, f32)> = Vec::with_capacity(probs.len());
             for &(id, pr) in &probs {

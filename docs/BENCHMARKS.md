@@ -545,6 +545,27 @@ split matters: the template renders assistant turns as
 content inserted a `</think>` the model never generated and broke the
 prefix match; `Message::reasoning` preserves the split.
 
+## Chat slowdown, round 2 (empty-tile NaN + two-pass attention)
+
+The split-K fix above still drifted (47.2 → 35.4 tok/s over 15 "hello"
+turns) and, past ~520 context tokens, produced all-NaN logits: the tile
+count was capped at 32 while `chunk` was computed from the uncapped count,
+so the last tile overshot the context and got a negative `npos`; the odd
+tail branch then indexed `scores[-8]` and poisoned the partial. Fixed by
+recomputing the tile count from `chunk` (no empty tiles) plus a kernel-side
+guard that publishes a neutral partial for any empty tile. A grouped-by-KV-head
+variant (one warp per KV head scoring all query heads) was tried and
+reverted: fewer warps lost more latency hiding than the 4× fewer K/V loads
+saved (~134 vs ~194 GB/s counted-once at pos 4095). The partial kernel was
+also switched to a two-pass form (scores in shared memory, one `expf` per
+position, `float4` K/V loads, two positions per iteration).
+
+Fifteen-turn "hello" chat (default sampling) now runs 43.9 → 38.3 tok/s
+decode with no NaN/crash (previously 47.2 → 35.4 and a sampler panic at
+turn 11). The sampler also no longer panics on NaN logits: NaNs are demoted
+to `-inf` and comparisons use `total_cmp`. Regression coverage:
+`attention_split_k_capped_tiles` (seq 513–4096, Qwen3 geometry).
+
 ## Status
 
 - [x] Baseline benchmark harness (`tezllm bench`) — **done**.
