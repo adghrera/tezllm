@@ -461,13 +461,19 @@ impl Engine {
     ) -> Result<()> {
         let mut sampler = Sampler::new(params.seed);
         let want_lp = params.logprobs || params.top_logprobs > 0;
+        // TEZLLM_PHASES=1: wall-clock breakdown of the decode loop into
+        // forward (GPU) vs sample (CPU) vs other (debug aid, cf. TEZLLM_SYNC).
+        let phases = std::env::var("TEZLLM_PHASES").is_ok();
+        let (mut t_fwd, mut t_smp, t_begin) = (0f64, 0f64, Instant::now());
         while out.len() < params.max_tokens {
             let mut lg = logits.take().ok_or_else(|| CoreError::Config("missing logits".into()))?;
+            let t_s0 = Instant::now();
             apply_penalties(&mut lg, params, prompt, out);
             // logit_bias last: the bias lands on the final distribution the
             // sampler (and any logprob recording) sees.
             apply_logit_bias(&mut lg, &params.logit_bias);
             let next = sampler.sample(&lg, params);
+            t_smp += t_s0.elapsed().as_secs_f64();
             if stop.contains(&next) {
                 break;
             }
@@ -495,8 +501,26 @@ impl Engine {
             }
             // Skip the logits GEMV when this is the final token.
             let need_logits = out.len() < params.max_tokens;
+            let t_f0 = Instant::now();
             logits = self.forward(next, pos, need_logits)?;
+            t_fwd += t_f0.elapsed().as_secs_f64();
             pos += 1;
+        }
+        if phases {
+            let total = t_begin.elapsed().as_secs_f64();
+            let n = out.len().max(1);
+            let other = total - t_fwd - t_smp;
+            eprintln!(
+                "phases ({} tok): total {:.1} ms | forward {:.1} ms ({:.1} ms/tok) | \
+                 sample {:.1} ms ({:.2} ms/tok) | other {:.1} ms",
+                out.len(),
+                total * 1e3,
+                t_fwd * 1e3,
+                t_fwd * 1e3 / n as f64,
+                t_smp * 1e3,
+                t_smp * 1e3 / n as f64,
+                other * 1e3,
+            );
         }
         Ok(())
     }
