@@ -69,3 +69,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   byte-identical to the hardcoded one, and live smoke tests (CLI + server) still produce
   "Paris." / "Tokyo" / "2 + 2 = 4.". Stop-token ids remain Qwen3-specific (only `eos` generalises);
   generalising stops across models is left as future work.
+
+### T-003 · Add the MIT LICENSE file
+
+- **Priority:** High
+- **Added:** 2026-12-26
+- **Summary:** Ship the LICENSE file that Cargo.toml and the README already declare.
+- **Description:** `Cargo.toml` and `README.md` declare the MIT license, but there is no `LICENSE`
+  file. Add the standard MIT text so the public repository is unambiguous. Low effort; do it soon.
+- **Completed:** 2026-12-26
+- **Notes:** Added the standard MIT `LICENSE` (copyright 2026 adghrera, matching the repo owner)
+  and pointed the README's License section at it. `Cargo.toml` already declared `license = "MIT"`.

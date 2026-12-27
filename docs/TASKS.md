@@ -14,18 +14,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 
 ---
 
-## High priority
-
-### T-003 · Add the MIT LICENSE file
-
-- **Priority:** High
-- **Added:** 2026-12-26
-- **Summary:** Ship the LICENSE file that Cargo.toml and the README already declare.
-- **Description:** `Cargo.toml` and `README.md` declare the MIT license, but there is no `LICENSE`
-  file. Add the standard MIT text so the public repository is unambiguous. Low effort; do it soon.
-
----
-
 ## Medium priority
 
 ### T-004 · Streaming (SSE) responses for the serving API

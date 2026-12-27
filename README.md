@@ -187,4 +187,4 @@ implementation was validated.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
