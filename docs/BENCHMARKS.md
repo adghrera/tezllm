@@ -188,11 +188,12 @@ L2/MALL thrash between shapes and per-kernel overhead.
 
 ## Qwen4-35B-A3B status (the 100 tok/s target)
 
-The literal target model **Qwen4-35B-A3B-UD-Q4_K_XL** (2-part GGUF, 36.2 GB) is on disk. The
-engine **cannot run it yet** — arch `qwen4exp` (41 blocks: 30 SSM + 11 full-attn, 256-expert MoE
-w/ 8 active + shared, hyperconnections, lightning-indexer sparse attention, PLE, MTP) has no
-forward pass. That is **T-009**, a multi-day port (llama.cpp reference is 1876 lines). This
-campaign established the foundations and the feasibility answer:
+The literal target model **Qwen4-35B-A3B-UD-Q4_K_XL** (2-part GGUF, 36.2 GB) is on disk. The arch
+`qwen4exp` (41 blocks: 30 SSM + 11 full-attn, 256-expert MoE w/ 8 active + shared,
+hyperconnections, lightning-indexer sparse attention, PLE, MTP) is llama.cpp's 1876-line reference;
+the port is **T-009**. As of 2026-12-27 the **CPU reference forward pass is complete and
+oracle-validated** (below); the GPU port and engine integration remain. This campaign established
+the foundations and the feasibility answer:
 
 ### What landed for Qwen4 (this campaign)
 
@@ -211,6 +212,52 @@ campaign established the foundations and the feasibility answer:
   Q8_0 (hyperconnection mixing); attn layers carry `indexer.*` (lightning indexer, top_k 2048);
   hyperconnections 4×2048 streams, low_rank 256; PLE (ngram 3) on the 11.5 GiB IQ4_NL table;
   MTP `nextn.*` (1 predict layer). Vocab 248320, context 1M, M-RoPE (rope dim 64, 4 sections).
+
+### CPU reference forward pass — LANDED and oracle-validated (2026-12-27)
+
+The full `qwen4exp` forward pass now runs in tezllm on CPU (refcpu dequant GEMV), trunk = 40
+layers (blk.0–39; the `nextn` MTP layer 40 is skipped — separate speculative-decoding graph).
+`crates/core/src/qwen4/weights.rs` maps all per-block tensors (3-D expert stacks, hyperconn
+projections, PLE table); `forward.rs` implements every component: token embedding → 4-stream
+hyper-connection residual, PLE n-gram injection (layer 1), hyperconn mixing, gated-delta SSM
+(conv1d k=4 → dt-rank-32 → beta/alpha → per-head 128×128 state), full attention (per-head
+RMS-norm w/ shared weight, NEOX RoPE dim 64 θ=1e7 — M-RoPE reduces to standard for text, GQA
+16/2, per-head sigmoid gate), MoE (softmax router → top-8 of 256, clamped-sum weights, shared
+expert w/ sigmoid gate), head mixer + output projection. QSA top-k deferred (top_k 2048 >
+prompt ⇒ dense). **No extra weight scaling** (`expert_weights_scale` absent); plain
+`silu(gate)*up`.
+
+**Validation methodology** — llama.cpp oracle with per-tensor intermediate dumps
+(`qwen4_dump`, 1111 tensors dumped for the 5-token prompt "The capital of France is"):
+
+- **End-to-end** (`examples/q4_verify`): next-token = **#11751 "Paris"** (oracle top-1, logit
+  17.10 vs 17.32); `tok_embd`/`hc_init` exact (max_abs=0); all PLE dumps cos≈1.0; every layer
+  residual `l_last` ≥ 0.995; logits cos 0.9945. Worst dump 0.938 (`ffn_out`) — top-8 routing
+  chaos amplifying f32 accumulation-order noise, not a structural bug (below).
+- **Attention isolation** (`examples/q4_attn_iso`): oracle's own `attn_in` + KV fed into tezllm's
+  attention ⇒ **all 10 full-attn layers, every stage ≥ 0.9998** (q/k norm, rope, v, scores,
+  gate, wo). Attention math proven correct independent of upstream noise.
+- **MoE isolation** (`examples/q4_moe_iso`): oracle's own `ffn_in` fed into tezllm's MoE ⇒
+  **ffn_out ≥ 0.9995, probs/weights cos = 1.000000, top-8 routing 1600/1600 exact + set
+  (40 layers × 5 tokens × 8)**, shared gate ≤ 6e-8. MoE math proven correct.
+- **Decode path** (`examples/q4_generate`): greedy 14-token generation coherent ("…Paris. The
+  capital of France is not London"); KV cache/SSM/PLE state carry-over across steps verified.
+- 74 workspace tests + 4/4 GPU `--ignored` pass; no regressions.
+
+**Two oracle artifacts found and fixed on the llama.cpp side** (tezllm was right in both cases):
+
+1. The dumper never set batch positions (`llama_batch_ext` defaults pos=0, caller must set it),
+   so RoPE was a byte-identity no-op in the original dumps. Fixed the dumper
+   (`llama_batch_ext_set_pos`); regenerated dumps. Tezllm's NEOX rope then matched at ≥0.9999.
+2. The `moe_topk` dump is a **truncated view**: the dumper memcpy's contiguous bytes of a
+   `[8,5]` view into the `[256,5]` argsort buffer (1024-byte token stride), so it only holds
+   tok0's top-40 ranks. Comparison harnesses derive the reference top-8 from the complete
+   `moe_probs` dump instead.
+
+**Remaining for T-009:** engine integration (CLI/chat/server path for `qwen4exp`), then the GPU
+port (SSM scan, conv1d, hyperconn ops, MoE dispatch, PLE gather, fused attention) — the 100 tok/s
+path. CPU reference baseline: **~0.8 tok/s** (1.2 s/token, 32 threads), which is the correctness
+floor, not a performance target.
 
 ### Feasibility: is 100 tok/s physically possible on this box?
 

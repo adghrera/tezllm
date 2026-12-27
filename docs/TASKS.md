@@ -113,6 +113,25 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Phase A weights layout, then B–H (the forward pass: SSM scan, lightning indexer, hyperconn,
   MoE dispatch, PLE, MTP, oracle validation) — the multi-day core. 74 workspace tests + 4/4
   `tezllm-hip --ignored` + the qwen4 config ignored test all pass; everything pushed to `main`.
+- **Note (2026-12-27, part 2):** *CPU reference forward pass COMPLETE and oracle-validated;
+  engine integration + GPU port remain.* `crates/core/src/qwen4/{weights,forward}.rs` implement
+  the full trunk (40 layers; `nextn` MTP layer 40 skipped): embedding → 4-stream hyperconn
+  residual, PLE n-gram injection (layer 1), hyperconn mixing, gated-delta SSM (conv1d k=4,
+  dt-rank-32, 128×128 per-head state), full attention (shared-weight per-head RMS-norm, NEOX
+  RoPE dim 64 θ=1e7, GQA 16/2, per-head sigmoid gate), MoE (top-8/256 softmax router,
+  clamped-sum weights, shared expert w/ sigmoid gate), head mixer + projection. QSA top-k
+  deferred (top_k 2048 > prompt ⇒ dense). Validated against a llama.cpp oracle with 1111
+  intermediate dumps (`qwen4_dump`): E2E top-1 **"Paris"** correct (logit 17.10 vs 17.32),
+  `tok_embd`/`hc_init` exact, PLE ≈1.0, all residuals ≥0.995, logits cos 0.9945; **attention
+  isolation ≥0.9998 all stages** (`examples/q4_attn_iso`), **MoE isolation 100% routing
+  1600/1600 + ffn_out ≥0.9995** (`examples/q4_moe_iso`); greedy 14-token generation coherent
+  with KV/SSM/PLE state carry-over (`examples/q4_generate`). Worst E2E dump 0.938 (`ffn_out`) =
+  routing-chaos amplification of f32 noise, proven non-structural by the isolation tests. Two
+  oracle artifacts found+fixed llama.cpp-side (dumper never set batch positions ⇒ RoPE was a
+  no-op; `moe_topk` dump is a truncated view — compare via `moe_probs`). Harnesses:
+  `examples/q4_verify.rs`. 74 workspace tests + 4/4 GPU `--ignored` pass. **Remaining:** engine
+  integration (CLI/chat/server for `qwen4exp`), then the GPU port (SSM scan, conv1d, hyperconn
+  ops, MoE dispatch, PLE gather, fused attention) toward 100 tok/s — see BENCHMARKS.md.
 
 ---
 
