@@ -30,48 +30,6 @@ impl WeightTensor {
         Ok(Self { buf, dtype, rows: rows as usize, cols: cols as usize })
     }
 
-    /// Concatenate several same-dtype, same-`cols` row-major matrices into one
-    /// device buffer (all rows of the first tensor, then the second, ...).
-    /// One GEMV over the concatenation computes each row exactly as the
-    /// separate GEMVs would — rows are independent, so the results are
-    /// bit-identical — with a single kernel launch and better bandwidth
-    /// utilization on the smaller matrices.
-    fn upload_concat(f: &GgufFile, names: &[&str]) -> Result<Self> {
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut dtype: Option<i32> = None;
-        let mut cols: Option<u64> = None;
-        let mut rows: u64 = 0;
-        for name in names {
-            let t = f.require_tensor(name)?;
-            let d = hip_dtype(t.dtype).ok_or_else(|| crate::CoreError::UnsupportedDtype {
-                name: name.to_string(),
-                dtype: t.dtype as u32,
-            })?;
-            let (r, c) = t.rows_cols()?;
-            match (&dtype, &cols) {
-                (None, None) => {
-                    dtype = Some(d);
-                    cols = Some(c);
-                }
-                (Some(dt), Some(cc)) if *dt == d && *cc == c => {}
-                _ => {
-                    return Err(crate::CoreError::Config(format!(
-                        "cannot fuse '{name}': dtype/cols differ across the fused tensors"
-                    )))
-                }
-            }
-            bytes.extend_from_slice(f.tensor_data(t)?);
-            rows += r;
-        }
-        let buf = Buffer::upload(&bytes)?;
-        Ok(Self {
-            buf,
-            dtype: dtype.expect("names non-empty"),
-            rows: rows as usize,
-            cols: cols.expect("names non-empty") as usize,
-        })
-    }
-
     #[inline]
     pub fn ptr(&self) -> *const c_void {
         self.buf.ptr().cast_const()
@@ -102,36 +60,40 @@ pub(crate) fn hip_dtype(t: GGUFType) -> Option<i32> {
 }
 
 /// Per-transformer-block weights.
+///
+/// Q/K/V and gate/up are kept as separate tensors: mixed-quant GGUF files
+/// (e.g. Qwen3-4B Q4_K_M, where `attn_q`/`attn_k` are Q4_K but `attn_v` is
+/// Q6_K) do not share a dtype, so they cannot be fused into one GEMV. Each
+/// tensor gets its own kernel launch; the results are identical to a fused
+/// launch (rows are independent), just with a few more launches per layer.
 pub struct LayerWeights {
     pub attn_norm: WeightTensor,
-    /// Fused QKV projection: `attn_q` rows, then `attn_k`, then `attn_v`
-    /// (all same dtype/cols). One GEMV over it replaces three.
-    pub attn_qkv: WeightTensor,
+    pub attn_q: WeightTensor,
+    pub attn_k: WeightTensor,
+    pub attn_v: WeightTensor,
     pub attn_output: WeightTensor,
     pub attn_q_norm: WeightTensor,
     pub attn_k_norm: WeightTensor,
     pub ffn_norm: WeightTensor,
-    /// Fused FFN gate+up projection: `ffn_gate` rows, then `ffn_up` rows.
-    pub ffn_gu: WeightTensor,
+    pub ffn_gate: WeightTensor,
+    pub ffn_up: WeightTensor,
     pub ffn_down: WeightTensor,
 }
 
 impl LayerWeights {
     fn upload(f: &GgufFile, idx: usize) -> Result<Self> {
         let g = |suffix: &str| WeightTensor::upload(f, &format!("blk.{idx}.{suffix}"));
-        let gc = |suffixes: &[&str]| {
-            let owned: Vec<String> = suffixes.iter().map(|s| format!("blk.{idx}.{s}")).collect();
-            let names: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            WeightTensor::upload_concat(f, &names)
-        };
         Ok(Self {
             attn_norm: g("attn_norm.weight")?,
-            attn_qkv: gc(&["attn_q.weight", "attn_k.weight", "attn_v.weight"])?,
+            attn_q: g("attn_q.weight")?,
+            attn_k: g("attn_k.weight")?,
+            attn_v: g("attn_v.weight")?,
             attn_output: g("attn_output.weight")?,
             attn_q_norm: g("attn_q_norm.weight")?,
             attn_k_norm: g("attn_k_norm.weight")?,
             ffn_norm: g("ffn_norm.weight")?,
-            ffn_gu: gc(&["ffn_gate.weight", "ffn_up.weight"])?,
+            ffn_gate: g("ffn_gate.weight")?,
+            ffn_up: g("ffn_up.weight")?,
             ffn_down: g("ffn_down.weight")?,
         })
     }
@@ -163,12 +125,15 @@ impl Weights {
         let mut n = self.token_embd.buf.size() + self.output_norm.buf.size();
         for l in &self.layers {
             n += l.attn_norm.buf.size()
-                + l.attn_qkv.buf.size()
+                + l.attn_q.buf.size()
+                + l.attn_k.buf.size()
+                + l.attn_v.buf.size()
                 + l.attn_output.buf.size()
                 + l.attn_q_norm.buf.size()
                 + l.attn_k_norm.buf.size()
                 + l.ffn_norm.buf.size()
-                + l.ffn_gu.buf.size()
+                + l.ffn_gate.buf.size()
+                + l.ffn_up.buf.size()
                 + l.ffn_down.buf.size();
         }
         n

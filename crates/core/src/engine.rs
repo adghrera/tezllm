@@ -134,18 +134,17 @@ impl GpuBackend {
                     1, n_embd, n_embd, n_embd, c.rms_eps,
                 )?;
             }
-            // QKV projections — one fused GEMV over the concatenated weight.
-            // Rows of `qkv` are laid out q | k | v contiguously; q/k/v are
-            // pointer offsets into that one buffer.
+            // QKV projections — one GEMV per tensor (mixed-quant files give
+            // q/k/v different dtypes, so they cannot be fused). The outputs
+            // land in the shared `qkv` scratch buffer at q | k | v offsets.
             let (q, k, v) = unsafe {
                 let qkv = fp(&self.qkv);
                 (qkv, qkv.add(qdim), qkv.add(qdim + kvdim))
             };
             unsafe {
-                hip::gemv(
-                    lw.attn_qkv.ptr(), lw.attn_qkv.dtype, qdim + 2 * kvdim, n_embd,
-                    fp(&self.h), q,
-                )?;
+                hip::gemv(lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.h), q)?;
+                hip::gemv(lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.h), k)?;
+                hip::gemv(lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.h), v)?;
                 // Per-head QK RMSNorm (in place), then RoPE (in place).
                 hip::rmsnorm(
                     q, lw.attn_q_norm.f32_ptr(), q,
@@ -182,17 +181,15 @@ impl GpuBackend {
                     1, n_embd, n_embd, n_embd, c.rms_eps,
                 )?;
             }
-            // Gate / up projections — one fused GEMV over the concatenated
-            // weight (rows: gate block first, then up block), SwiGLU, down
-            // projection, residual.
+            // Gate / up projections — one GEMV per tensor (mixed-quant files
+            // give gate/up different dtypes, so they cannot be fused), SwiGLU,
+            // down projection, residual.
             unsafe {
                 let gu = fp(&self.gu);
                 let gate = gu;
                 let up = gu.add(n_ffn);
-                hip::gemv(
-                    lw.ffn_gu.ptr(), lw.ffn_gu.dtype, 2 * n_ffn, n_embd,
-                    fp(&self.h), gate,
-                )?;
+                hip::gemv(lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.h), gate)?;
+                hip::gemv(lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.h), up)?;
                 hip::swiglu(gate, up, fp(&self.act), n_ffn)?;
                 hip::gemv(
                     lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn, fp(&self.act), fp(&self.down),

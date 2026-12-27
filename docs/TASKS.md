@@ -245,6 +245,17 @@ Unless told otherwise, work the highest-priority incomplete task first.
   workspace tests, 4/4 `tezllm-hip --ignored`, E2E smoke "Paris." unchanged (`a94f21d`).
   **Remaining** (roadmap items 2–3, 7): fused/batched prefill, flash-attention tiling, HIP graphs
   (579 launches → 1 replay; the path from ~130 GB/s in-sequence to the 240 GB/s roofline).
+- **Note (2026-12-27, part 4):** *Fusion regression fixed: Qwen3 GPU load restored.* The fused
+  QKV/gate-up load (`upload_concat`) assumed all fused tensors share a dtype, but the actual
+  Qwen3-4B Q4_K_M file has `attn_q`/`attn_k` Q4_K and `attn_v` Q6_K (gate/up happen to both be
+  Q4_K). GPU load therefore failed with `cannot fuse 'blk.0.attn_v.weight': dtype/cols differ`,
+  and the default `auto` silently fell back to CPU. Removed the fusion: `LayerWeights` now keeps
+  `attn_q/k/v` and `ffn_gate/up` as separate uploads, each with its own GEMV into the same
+  scratch offsets (rows are independent ⇒ identical results). Verified: `--device gpu` and the
+  default `auto` both load on GPU and produce `The capital of France is Paris.` (bit-identical to
+  CPU), full workspace tests pass, and `tezllm-hip --ignored` passes (one heartbeat timing test
+  is flaky under parallel load, passes alone). Cost: 4 extra launches/layer vs the fused path;
+  re-fusing only same-dtype pairs (e.g. q+k) is a possible follow-up.
 
 ### T-012 · Radeon AI PRO R9700 (gfx1201) support
 
