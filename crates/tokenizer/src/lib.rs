@@ -311,6 +311,15 @@ impl Tokenizer {
 
     /// Decode token ids back to text (reverse byte map + UTF-8, lossy on bad bytes).
     pub fn decode(&self, ids: &[i32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    /// Decode token ids to their raw byte sequence (no UTF-8 validation).
+    ///
+    /// This is the byte-level view behind [`Tokenizer::decode`]; streaming
+    /// consumers use it to buffer partial multi-byte characters across tokens
+    /// and only emit complete UTF-8.
+    pub fn decode_bytes(&self, ids: &[i32]) -> Vec<u8> {
         let mut bytes: Vec<u8> = Vec::new();
         for &id in ids {
             if id < 0 {
@@ -333,7 +342,7 @@ impl Tokenizer {
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     }
 
     /// The raw vocab string for a token id (mapped form for NORMAL tokens,

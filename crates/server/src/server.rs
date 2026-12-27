@@ -5,24 +5,32 @@
 //! (GPU launches + a synchronising readback), so it runs in
 //! [`tokio::task::spawn_blocking`] to keep the async runtime free.
 
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use tokio::sync::mpsc;
+use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
 use tezllm_core::chat::{self, Message};
-use tezllm_core::{Engine, GenParams, GenStats};
+use tezllm_core::{Engine, GenParams, GenStats, Tokenizer};
 
 use crate::openai::*;
+use crate::stream::{StreamingDecoder, StopFilter};
 
 /// Shared server state (cheap to clone: the engine is behind an `Arc`).
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<Mutex<Engine>>,
+    /// Shared tokenizer handle (same one the engine holds), so requests can
+    /// tokenize/detokenize without contending with the engine lock.
+    pub tokenizer: Arc<Tokenizer>,
     pub model_alias: String,
     /// The model's Jinja chat template (GGUF `tokenizer.chat_template`), if it
     /// supplied one; `None` falls back to the hardcoded Qwen3 template.
@@ -50,6 +58,16 @@ struct GenResult {
     stats: GenStats,
     text: String,
     finish_reason: &'static str,
+}
+
+/// An item pushed from the blocking generation task into the SSE stream.
+enum StreamEvent {
+    /// A `chat.completion.chunk` to send.
+    Chunk(ChatCompletionChunk),
+    /// The terminal `data: [DONE]` marker.
+    Done,
+    /// A mid-stream error, surfaced as an OpenAI error envelope.
+    Err(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -161,9 +179,6 @@ pub async fn chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    if req.stream.unwrap_or(false) {
-        return error(StatusCode::NOT_IMPLEMENTED, "streaming is not supported yet", INVALID);
-    }
     if let Some(n) = req.n {
         if n != 1 {
             return error(StatusCode::BAD_REQUEST, "only n=1 is supported", INVALID);
@@ -188,6 +203,10 @@ pub async fn chat_completions(
         build_params(&state.defaults, req.temperature, req.top_p, req.max_tokens, req.seed);
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
+
+    if req.stream.unwrap_or(false) {
+        return chat_completions_stream(state, prompt, params, stops, max_tokens);
+    }
 
     let st = state.clone();
     let handle = tokio::task::spawn_blocking(move || -> Result<GenResult, String> {
@@ -233,13 +252,155 @@ pub async fn chat_completions(
     }
 }
 
+/// Best-effort: push an error event followed by `[DONE]` (client may already
+/// be gone) and end the stream. Used when generation fails after the SSE
+/// response headers have been sent.
+fn stream_fail(tx: &mpsc::Sender<StreamEvent>, msg: impl Into<String>) {
+    let _ = tx.blocking_send(StreamEvent::Err(msg.into()));
+    let _ = tx.blocking_send(StreamEvent::Done);
+}
+
+/// Streaming branch of [`chat_completions`]: generation runs in the same
+/// blocking task as the non-streaming path, but every decoded token is pushed
+/// through an mpsc channel into an SSE response (`chat.completion.chunk`
+/// frames ending in `data: [DONE]`) as soon as it is complete.
+///
+/// Per token the bytes go through a [`StreamingDecoder`] (holds back partial
+/// multi-byte UTF-8) and a [`StopFilter`] (holds back tails that could still
+/// complete a request-level stop sequence, and stops generation once one is
+/// seen). The channel is bounded, so a slow client applies backpressure to
+/// generation; a dropped receiver (client disconnect) ends generation early.
+fn chat_completions_stream(
+    state: AppState,
+    prompt: String,
+    params: GenParams,
+    stops: Vec<String>,
+    max_tokens: usize,
+) -> Response {
+    let id = gen_id("chatcmpl");
+    let model = state.model_alias.clone();
+    let created = now();
+
+    let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+    // Announce the assistant role up front (OpenAI's first chunk carries the
+    // role delta). The channel is empty, so this cannot fail.
+    let _ = tx.try_send(StreamEvent::Chunk(ChatCompletionChunk::role_chunk(
+        &id, &model, created,
+    )));
+    let st = state.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut guard = match st.engine.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                stream_fail(&tx, "engine lock poisoned");
+                return;
+            }
+        };
+        let toks = match st.tokenizer.encode(&prompt) {
+            Ok(t) => t,
+            Err(e) => {
+                stream_fail(&tx, format!("tokenize: {e}"));
+                return;
+            }
+        };
+        if toks.is_empty() {
+            stream_fail(&tx, "empty prompt after tokenization");
+            return;
+        }
+        let stop_ids = chat::stop_token_ids(st.tokenizer.eos());
+
+        // Tokenizer + streaming decoders, independent of the engine borrow.
+        let tok = st.tokenizer.clone();
+        let mut decoder = StreamingDecoder::new();
+        let mut filter = StopFilter::new(stops);
+
+        let gen = match guard.generate_streamed(&toks, &params, &stop_ids, &mut |t| {
+            let text = decoder.push(&tok.decode_bytes(&[t]));
+            let safe = filter.push(&text);
+            if !safe.is_empty()
+                && tx
+                    .blocking_send(StreamEvent::Chunk(ChatCompletionChunk::content_chunk(
+                        &id, &model, created, &safe,
+                    )))
+                    .is_err()
+            {
+                return false; // client disconnected: stop generating
+            }
+            !filter.stopped()
+        }) {
+            Ok(g) => g,
+            Err(e) => {
+                stream_fail(&tx, format!("generate: {e}"));
+                return;
+            }
+        };
+
+        // Flush: incomplete UTF-8 (lossy), then any held-back stop tail.
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            let safe = filter.push(&tail);
+            if !safe.is_empty() {
+                let _ = tx.blocking_send(StreamEvent::Chunk(ChatCompletionChunk::content_chunk(
+                    &id, &model, created, &safe,
+                )));
+            }
+        }
+        let rest = filter.finish();
+        if !rest.is_empty() {
+            let _ = tx.blocking_send(StreamEvent::Chunk(ChatCompletionChunk::content_chunk(
+                &id, &model, created, &rest,
+            )));
+        }
+
+        let finish =
+            if gen.tokens.len() >= max_tokens && !filter.stopped() { "length" } else { "stop" };
+        let stats = gen.stats;
+        let _ = tx.blocking_send(StreamEvent::Chunk(ChatCompletionChunk::finish_chunk(
+            &id, &model, created, finish,
+        )));
+        let _ = tx.blocking_send(StreamEvent::Done);
+        log_stats("chat(stream)", &stats);
+    });
+
+    // Keep the generation task observable (log panics / join failures) without
+    // blocking the response.
+    tokio::spawn(async move {
+        if let Err(e) = handle.await {
+            eprintln!("chat(stream): generation task failed: {e}");
+        }
+    });
+
+    let stream = ReceiverStream::new(rx).map(|ev| -> std::result::Result<Event, Infallible> {
+        match ev {
+            StreamEvent::Chunk(c) => match serde_json::to_string(&c) {
+                Ok(s) => Ok(Event::default().data(s)),
+                Err(e) => {
+                    Ok(Event::default().data(format!(r#"{{"error":"chunk serialization: {e}"}}"#)))
+                }
+            },
+            StreamEvent::Err(msg) => {
+                match serde_json::to_string(&ErrorResponse::new(msg, SERVER)) {
+                    Ok(s) => Ok(Event::default().data(s)),
+                    Err(_) => Ok(Event::default().data(r#"{"error":"serialization failed"}"#)),
+                }
+            }
+            StreamEvent::Done => Ok(Event::default().data("[DONE]")),
+        }
+    });
+    Sse::new(stream).into_response()
+}
+
 /// `POST /v1/completions` — legacy raw-text completions (no chat template).
 pub async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
     if req.stream.unwrap_or(false) {
-        return error(StatusCode::NOT_IMPLEMENTED, "streaming is not supported yet", INVALID);
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "streaming is only supported for /v1/chat/completions",
+            INVALID,
+        );
     }
     let prompts = req.prompt.as_vec();
     if prompts.is_empty() {

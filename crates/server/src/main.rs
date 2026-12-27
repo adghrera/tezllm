@@ -15,6 +15,7 @@
 
 mod openai;
 mod server;
+mod stream;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -83,7 +84,8 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
     let names: Vec<String> = args.model.iter().map(|p| p.display().to_string()).collect();
     eprintln!("loading {} ...", names.join(", "));
     let engine = Engine::load(&args.model, args.ctx)?;
-    let chat_template = engine.tokenizer.chat_template().map(str::to_owned);
+    let tokenizer = engine.tokenizer.clone();
+    let chat_template = tokenizer.chat_template().map(str::to_owned);
     eprintln!(
         "loaded: {} layers, {} ctx positions, {:.2} GiB weights{}",
         engine.config.n_layer,
@@ -94,6 +96,7 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
 
     let state = server::AppState {
         engine: Arc::new(Mutex::new(engine)),
+        tokenizer,
         model_alias: alias.clone(),
         chat_template,
         defaults: GenParams {

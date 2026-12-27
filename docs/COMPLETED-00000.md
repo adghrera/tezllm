@@ -80,3 +80,28 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 - **Completed:** 2026-12-26
 - **Notes:** Added the standard MIT `LICENSE` (copyright 2026 adghrera, matching the repo owner)
   and pointed the README's License section at it. `Cargo.toml` already declared `license = "MIT"`.
+
+### T-004 · Streaming (SSE) responses for the serving API
+
+- **Priority:** Medium
+- **Phase:** P1 (serving)
+- **Added:** 2026-12-26
+- **Summary:** Return tokens incrementally via server-sent events.
+- **Description:** Add SSE streaming to the serving API so `/v1/chat/completions` supports
+  `stream: true`, matching the OpenAI streaming protocol (chunked `data:` frames ending in
+  `data: [DONE]`). Important for perceived latency in chat. Depends on T-001.
+- **Completed:** 2026-12-26
+- **Notes:** `Engine::generate_streamed` takes an `on_token: &mut dyn FnMut(i32) -> bool`
+  callback (returning `false` stops decoding early); the tokenizer is now an `Arc<Tokenizer>` on
+  the engine so the server's callback can decode without contending with the engine lock. New
+  `Tokenizer::decode_bytes` (byte-level view behind `decode`). Server-side `crates/server/src/
+  stream.rs` adds `StreamingDecoder` (buffers partial multi-byte UTF-8 across tokens, emits only
+  complete sequences — invalid bytes become one U+FFFD, matching `from_utf8_lossy`) and
+  `StopFilter` (holds back tails that could complete a request-level stop, latches on match).
+  `/v1/chat/completions` with `stream: true` returns axum `Sse` over a bounded mpsc channel:
+  role chunk → content chunks → finish chunk → `data: [DONE]`; a slow client backpressures
+  generation and a disconnect stops it. `finish_reason` is "length" iff max_tokens reached and no
+  stop matched. 12 new unit tests (chunk shapes, UTF-8 splitting, stop filtering). Live-verified
+  on Qwen3-4B: "Paris." streams token-by-token, `stop: ["Paris"]` truncates, max_tokens →
+  "length", Japanese "Tokyo" streams intact; `chat(stream)` speed logged per request. (Streaming
+  for `/v1/completions` remains a follow-on.)

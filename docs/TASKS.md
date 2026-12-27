@@ -16,16 +16,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 
 ## Medium priority
 
-### T-004 · Streaming (SSE) responses for the serving API
-
-- **Priority:** Medium
-- **Phase:** P1 (serving)
-- **Added:** 2026-12-26
-- **Summary:** Return tokens incrementally via server-sent events.
-- **Description:** Add SSE streaming to the serving API so `/v1/chat/completions` supports
-  `stream: true`, matching the OpenAI streaming protocol (chunked `data:` frames ending in
-  `data: [DONE]`). Important for perceived latency in chat. Depends on T-001.
-
 ### T-005 · Cargo.toml workspace metadata
 
 - **Priority:** Medium

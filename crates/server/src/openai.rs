@@ -2,8 +2,8 @@
 //!
 //! Only the fields tezllm can honour are parsed; unknown fields (logprobs,
 //! penalties, tools, …) are ignored so existing OpenAI clients keep working.
-//! Streaming (`stream: true`) is accepted by the parser but rejected by the
-//! handlers until SSE support lands (tracked separately).
+//! Streaming (`stream: true`) is served as server-sent events
+//! (`chat.completion.chunk` frames ending in `data: [DONE]`).
 
 use serde::{Deserialize, Serialize};
 
@@ -123,6 +123,77 @@ pub struct ChatChoice {
 pub struct AssistantMessage {
     pub role: &'static str,
     pub content: String,
+}
+
+// ---------------------------------------------------------------------------
+// /v1/chat/completions — streaming chunks (stream: true)
+// ---------------------------------------------------------------------------
+
+/// One server-sent `chat.completion.chunk`. The `delta` carries the new text
+/// (or the leading `role`); the final chunk has an empty delta and a
+/// `finish_reason`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatCompletionChunk {
+    pub id: String,
+    pub object: &'static str,
+    pub created: i64,
+    pub model: String,
+    pub choices: Vec<ChunkChoice>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChunkChoice {
+    pub index: usize,
+    pub delta: ChunkDelta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChunkDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+impl ChatCompletionChunk {
+    /// The leading chunk that announces the assistant role.
+    pub fn role_chunk(id: &str, model: &str, created: i64) -> Self {
+        Self::new(id, model, created, ChunkDelta { role: Some("assistant"), content: None }, None)
+    }
+
+    /// A content chunk carrying newly decoded text.
+    pub fn content_chunk(id: &str, model: &str, created: i64, text: &str) -> Self {
+        Self::new(
+            id,
+            model,
+            created,
+            ChunkDelta { role: None, content: Some(text.to_string()) },
+            None,
+        )
+    }
+
+    /// The terminal chunk: empty delta plus the finish reason.
+    pub fn finish_chunk(id: &str, model: &str, created: i64, finish_reason: &'static str) -> Self {
+        Self::new(id, model, created, ChunkDelta { role: None, content: None }, Some(finish_reason))
+    }
+
+    fn new(
+        id: &str,
+        model: &str,
+        created: i64,
+        delta: ChunkDelta,
+        finish_reason: Option<&'static str>,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            object: "chat.completion.chunk",
+            created,
+            model: model.to_string(),
+            choices: vec![ChunkChoice { index: 0, delta, finish_reason }],
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -337,5 +408,27 @@ mod tests {
         assert_eq!(v["error"]["message"], "boom");
         assert_eq!(v["error"]["type"], "invalid_request_error");
         assert!(v["error"]["code"].is_null());
+    }
+
+    #[test]
+    fn streaming_chunk_shapes() {
+        // Role chunk: delta has role, no content, no finish_reason.
+        let v = serde_json::to_value(ChatCompletionChunk::role_chunk("c", "m", 1)).unwrap();
+        assert_eq!(v["object"], "chat.completion.chunk");
+        assert_eq!(v["choices"][0]["delta"]["role"], "assistant");
+        assert!(v["choices"][0]["delta"].get("content").is_none());
+        assert!(v["choices"][0].get("finish_reason").is_none());
+
+        // Content chunk: delta has content, no role.
+        let v = serde_json::to_value(ChatCompletionChunk::content_chunk("c", "m", 1, "hi")).unwrap();
+        assert_eq!(v["choices"][0]["delta"]["content"], "hi");
+        assert!(v["choices"][0]["delta"].get("role").is_none());
+
+        // Finish chunk: empty delta + finish_reason.
+        let v =
+            serde_json::to_value(ChatCompletionChunk::finish_chunk("c", "m", 1, "stop")).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert!(v["choices"][0]["delta"].get("content").is_none());
+        assert!(v["choices"][0]["delta"].get("role").is_none());
     }
 }

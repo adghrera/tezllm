@@ -661,7 +661,7 @@ mod tests {
         }
 
         // rope: position 0 → identity (freq = 0, cos=1, sin=0)
-        let mut r = random_f32s(4 * 128, &mut seed);
+        let r = random_f32s(4 * 128, &mut seed);
         let expect0 = r.clone();
         let rbuf = Buffer::upload(&f32s_to_bytes(&r)).unwrap();
         unsafe { rope(rbuf.ptr().cast::<f32>(), 4, 128, 0, 5e6) }.unwrap();

@@ -9,6 +9,7 @@
 //! P0 correctness-first path; batching/prefill fusion is P4 work.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use tezllm_hip::{self as hip, Buffer, Device};
@@ -24,7 +25,9 @@ use crate::{bytes_to_f32s, CoreError, Result};
 pub struct Engine {
     pub device: Device,
     pub config: Qwen3Config,
-    pub tokenizer: Tokenizer,
+    /// Shared so the serving layer can tokenize/detokenize without contending
+    /// with the engine's mutable borrow during generation.
+    pub tokenizer: Arc<Tokenizer>,
     weights: Weights,
     kv: KvCache,
 
@@ -57,7 +60,7 @@ impl Engine {
     pub fn load<P: AsRef<Path>>(paths: &[P], ctx_len: usize) -> Result<Self> {
         let gguf = tezllm_gguf::GgufFile::open(paths)?;
         let config = Qwen3Config::from_gguf(&gguf)?;
-        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
         let device = Device::init(0)?;
         let weights = Weights::upload(&gguf, config.n_layer)?;
         let kv = KvCache::new(ctx_len, config.n_layer, config.n_head_kv, config.head_dim)?;
@@ -228,6 +231,20 @@ impl Engine {
     /// position 0). Returns only the generated ids (not the prompt), plus
     /// prefill/decode timing stats. Stops early on any `stop` token.
     pub fn generate(&mut self, prompt: &[i32], params: &GenParams, stop: &[i32]) -> Result<GenOutput> {
+        self.generate_streamed(prompt, params, stop, &mut |_| true)
+    }
+
+    /// Like [`Engine::generate`], but calls `on_token` for every generated
+    /// token id as it is produced (after the stop check, before the next
+    /// forward pass). If `on_token` returns `false`, generation stops early
+    /// (used by the serving API to honour request-level stop sequences).
+    pub fn generate_streamed(
+        &mut self,
+        prompt: &[i32],
+        params: &GenParams,
+        stop: &[i32],
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<GenOutput> {
         if prompt.is_empty() {
             return Err(CoreError::EmptyPrompt);
         }
@@ -241,7 +258,7 @@ impl Engine {
 
         let mut out: Vec<i32> = Vec::new();
         let t_decode = Instant::now();
-        self.decode_until_stop(logits, n, params, stop, &mut out)?;
+        self.decode_until_stop(logits, n, params, stop, &mut out, &mut |tok| on_token(tok))?;
         let decode_secs = t_decode.elapsed().as_secs_f64();
 
         let completion_tokens = out.len();
@@ -261,6 +278,8 @@ impl Engine {
     /// ends up containing exactly the tokens appended to `out` (at
     /// positions `pos`, `pos+1`, ...). `logits` must be the logits produced
     /// by the token at position `pos - 1` (or the prefill's last token).
+    /// `on_token` is invoked for each accepted token (streaming hook); if it
+    /// returns `false`, decoding stops before that token is forwarded.
     ///
     /// The sampler is re-seeded from `params.seed` on every call, so each
     /// generation is reproducible for a fixed seed.
@@ -271,6 +290,7 @@ impl Engine {
         params: &GenParams,
         stop: &[i32],
         out: &mut Vec<i32>,
+        on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<()> {
         let mut sampler = Sampler::new(params.seed);
         while out.len() < params.max_tokens {
@@ -280,6 +300,9 @@ impl Engine {
                 break;
             }
             out.push(next);
+            if !on_token(next) {
+                break;
+            }
             // Skip the logits GEMV when this is the final token.
             let need_logits = out.len() < params.max_tokens;
             logits = self.forward(next, pos, need_logits)?;
@@ -438,7 +461,8 @@ impl ChatSession {
         let stop = chat::stop_token_ids(self.engine.tokenizer.eos());
         let mut out: Vec<i32> = Vec::new();
         let t_decode = Instant::now();
-        self.engine.decode_until_stop(logits, pos, params, &stop, &mut out)?;
+        self.engine
+            .decode_until_stop(logits, pos, params, &stop, &mut out, &mut |_: i32| true)?;
         let decode_secs = t_decode.elapsed().as_secs_f64();
         self.fed.extend_from_slice(&out);
 
