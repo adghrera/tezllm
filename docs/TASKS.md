@@ -193,6 +193,20 @@ Unless told otherwise, work the highest-priority incomplete task first.
    Verified: full workspace suite, 13/13 `tezllm-hip --ignored` (Q5_K fast path vs refcpu), 2/2 core
    e2e, 5×64-token decode bit-identical. See `docs/BENCHMARKS.md` "Decode hot-path campaign".
 
+- **Note (2026-12-27, part 7):** *Performance round 2 — 18.9 → **24.1 tok/s** (64-tok greedy,
+   GPU), decode text identical throughout.* Pinned staging buffers (page-locked DMA instead of
+   pageable staging copies); split-K GEMV (deterministic partial+reduce, for occupancy-bound
+   small-row shapes) + 2-accumulator ILP unroll of the warp kernels; device-resident SSM step
+   (conv1d + L2-norm + warp-per-row gated-delta recurrence + gated RMSNorm, state on device,
+   25 µs/step isolated vs 298 µs for the first row-per-thread version); device `hc_mix`
+   (rmsnorm → down → lo → up → gated mean in one round trip); device-side MoE SwiGLU epilogue
+   via `gemv_batch_to_device`/`gemv_batch_from_device`. Kill switches: `TEZLLM_DEV_SSM=0`,
+   `TEZLLM_DEV_HC=0`, `TEZLLM_DEV_MOE=0`. **Remaining toward 50 tok/s:** per-launch host overhead
+   (~15-20 µs × ~200 launches/token) is now the dominant cost — HIP graphs / a persistent
+   kernel would attack it; MoE (76 GB/s) and hc (~45 GB/s) GEMV efficiency; MTP speculative
+   decoding from `blk.40.nextn` (draft + batched verification, llama.cpp reports ~1.7-2x) is the
+   multiplier needed to reach 50 tok/s. See `docs/BENCHMARKS.md`.
+
 - **Note (2026-12-27, part 6):** *CLI integration landed.* `Qwen4Engine` +
   `Qwen4ChatSession` (`crates/core/src/qwen4/engine.rs`) wrap the hybrid forward with the
   standard `GenParams` sampling loop (state reset + full re-prefill per `generate` call, since

@@ -551,3 +551,14 @@ tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo tes
 - [ ] Qwen4 remaining: split-K for the occupancy-bound single GEMVs (hc 29 GB/s, ssm_out 60 GB/s)
    and the on-device non-GEMV ops (SSM conv1d/scan, attention, MoE dispatch, PLE) — the path from
    ~58 GB/s effective toward the ~72 tok/s ceiling. hc GEMVs are a dependency chain (not batchable).
+- [x] Qwen4 performance campaign round 2 — **done** (2026-12-27): pinned staging buffers →
+   split-K GEMV (deterministic two-phase partial+reduce, occupancy-bound small rows) + 2-accumulator
+   ILP unroll of the warp kernels → device-resident SSM step (warp-per-row gated-delta recurrence,
+   25 µs/step isolated) → device `hc_mix` (one round trip per mixer) → device-side MoE SwiGLU
+   epilogue (`gemv_batch_to_device`/`gemv_batch_from_device`). 18.9 → **24.1 tok/s** (64-tok greedy,
+   Qwen4-35B-A3B-UD-Q4_K_XL GPU), decode text identical at every step. Per-phase profile (32 tok):
+   ssm 10.6 ms, moe 12.2 ms, hc 8.0 ms, attn 4.8 ms, head 2.8 ms per token. Remaining gap to 50
+   tok/s is launch/round-trip overhead (each launch ~15-20 µs host-side) plus MoE/hc GEMV
+   efficiency (76 / ~45 GB/s effective); MTP speculative decoding from `blk.40.nextn` is the
+   multiplier needed to close it. `TEZLLM_DEV_SSM=0` / `TEZLLM_DEV_HC=0` / `TEZLLM_DEV_MOE=0`
+   fall back to the host paths for A/B.
