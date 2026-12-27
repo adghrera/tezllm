@@ -259,6 +259,55 @@ port (SSM scan, conv1d, hyperconn ops, MoE dispatch, PLE gather, fused attention
 path. CPU reference baseline: **~0.8 tok/s** (1.2 s/token, 32 threads), which is the correctness
 floor, not a performance target.
 
+### Qwen4 GPU port — first end-to-end path LANDED (2026-12-27)
+
+**GPU-vs-CPU GEMV microbenchmark** (`examples/q4_gpu_gemv`, real Qwen4 weight shapes): the GPU
+GEMV is **60–1240× faster than the single-thread CPU path** on every dtype the model uses
+(cos = 1.000000 everywhere). Two findings shaped the port:
+
+- **Q6_K** (lm_head `output.weight`, [248320, 2048]) streams at **175 GB/s** — essentially the
+  DRAM roofline; the existing warp-per-row Q6_K kernel is the efficiency reference.
+- **Q8_0** was the unoptimized outlier: the generic block-per-row kernel managed only ~100 GB/s
+  (vs Q6_K's 175). Q8_0 is Qwen4's *single largest per-token cost* — `attn_qkv_gate`
+  [12288, 2048] × 30 SSM layers ≈ 800 MB/token.
+
+**Q8_0 warp-per-row GEMV kernel** (`gemv_q8_0_warp_kernel`, `e336a1c`): Q8_0 blocks are 34 B
+(fp16 scale + 32 int8) so quantized bytes are only 2-byte aligned — loaded as uint16 pairs like
+the Q6_K path; warp-per-row with 8 rows/block, shuffle butterfly reduction; falls back to the
+generic kernel when `cols % 128 != 0`. **3–3.8× faster on every Q8_0 shape**: attn_qkv_gate
+102 → **388 GB/s**, ssm_out 106 → 320, attn_q 110 → 371, attn_output 105 → 325 (L2-resident
+repeats; the DRAM-bound numbers are lower). Correctness unchanged (cos 1.000000, max|Δ| ~5e-6).
+
+**Hybrid GPU forward** (`bf3f9f4`): the verified CPU forward pass only touches matrix multiplies
+through `HostTensor::gemv`/`gemv_rows`, so the first GPU milestone moves *just the GEMVs* to the
+device and keeps the oracle-validated host logic (SSM recurrence, attention, hyperconnections,
+MoE routing, PLE) unchanged. `HostTensor` grows an optional `gpu: Option<GpuTensor>` (device
+weights + scratch in/out buffers); `Qwen4Weights::load_gpu` uploads every matrix tensor (norms,
+biases, conv weights and the two embedding tables stay host-resident — embeddings are gathered
+row-by-row, not GEMV'd). New `hip` primitives: `Buffer::copy_from_host` (per-launch scratch
+writes without a `hipMalloc` each) and `Buffer::download_partial` (one expert's GEMV rows out of
+a large per-expert matrix, avoiding a multi-MB copy per launch).
+
+**Results on gfx1151 (Radeon 8060S, Qwen4-35B-A3B-UD-Q4_K_XL, greedy):**
+
+| Path | tok/s | Speedup | Output |
+|---|---|---|---|
+| CPU refcpu (32 threads) | 0.8 | 1× | "Paris. The capital of" |
+| **GPU GEMV hybrid** | **10.7** (10.5 @16 tok) | **13×** | identical tokens; 16-tok run coherent |
+
+Decode tokens match the CPU baseline **exactly**; prefill top-1 = #11751 "Paris" (oracle-matched);
+one-time upload 9.4 s (23.5 GB of matrices). 74 workspace tests + 4/4 GPU `--ignored` pass; the
+CPU path is bit-identical (`gpu == None` ⇒ `refcpu`, verified by re-running `q4_generate`).
+
+**What's left on the path to the roofline:** ~1400 GEMV launches/token, each a host↔device round
+trip (upload x → launch → download y) with an explicit `Device::synchronize()` per call — at
+10.7 tok/s that's ~93 ms/token ≈ 1400 × ~65 µs of pure round-trip/launch overhead, while the
+weights themselves would stream in ~8–10 ms at roofline. Next: drop the redundant sync (the
+following synchronous `hipMemcpy` already orders the kernel), then batch GEMVs that share an
+input vector into single launches (grouped/multi-GEMV kernel), then move the non-GEMV ops to the
+device. The Q8_0/Q6_K/Q4_K kernels are already at 175–388 GB/s — the bandwidth is there; the
+launch structure is the bottleneck.
+
 ### Feasibility: is 100 tok/s physically possible on this box?
 
 Qwen4-35B-A3B activates ~3 B params/token (8 of 256 experts + shared + attention/SSM). At this
@@ -372,3 +421,9 @@ tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo tes
   GB/s effective vs 240 GB/s roofline ⇒ physically plausible with the T-009 port + remaining
   kernel work. CPU oracle (llama.cpp) established at 26.2 tok/s; ROCm build runs but does not
   offload to this iGPU (0% GPU use — llama.cpp APU gap, not hardware). See "Qwen4-35B-A3B status".
+- [x] Qwen4 Q8_0 warp-per-row GEMV — **done** (`e336a1c`): 3–3.8× on every Q8_0 shape
+  (attn_qkv_gate 102 → 388 GB/s), the model's largest per-token cost.
+- [x] Qwen4 first end-to-end GPU path — **done** (`bf3f9f4`): hybrid GEMV-on-device forward,
+  **10.7 tok/s = 13× the 0.8 tok/s CPU baseline**, tokens identical to CPU, oracle-matched
+  prefill top-1. Remaining: per-GEMV round-trip elimination (sync + batching), then on-device
+  non-GEMV ops, toward the 170–180 GB/s that 100 tok/s needs.

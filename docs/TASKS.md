@@ -133,6 +133,25 @@ Unless told otherwise, work the highest-priority incomplete task first.
   integration (CLI/chat/server for `qwen4exp`), then the GPU port (SSM scan, conv1d, hyperconn
   ops, MoE dispatch, PLE gather, fused attention) toward 100 tok/s — see BENCHMARKS.md.
 
+- **Note (2026-12-27, part 3):** *First end-to-end **GPU** path for Qwen4 - 13x the CPU baseline.*
+   1. **GPU-vs-CPU GEMV microbenchmark** (`examples/q4_gpu_gemv`): 60-1240x on every dtype;
+      Q6_K (lm_head) at 175 GB/s ~ roofline, but **Q8_0** (the model's largest per-token cost:
+      `attn_qkv_gate` x 30 SSM layers ~ 800 MB/token) only ~100 GB/s - the generic kernel was
+      unoptimized for it.
+   2. **Q8_0 warp-per-row GEMV kernel** (`e336a1c`): 34-B blocks loaded as uint16 pairs, warp/row
+      + shuffle butterfly, **3-3.8x on every Q8_0 shape** (attn_qkv_gate 102->388 GB/s), cos
+      1.000000 vs refcpu.
+   3. **Hybrid GPU forward** (`bf3f9f4`): `HostTensor` gains optional device backing
+      (`gpu: Option<GpuTensor>`); `Qwen4Weights::load_gpu` uploads every matrix tensor; `gemv`/
+      `gemv_rows` dispatch to the HIP kernels while all oracle-validated host logic (SSM,
+      attention, hyperconn, MoE routing, PLE) is unchanged. New `hip` primitives
+      `Buffer::copy_from_host` + `download_partial`. **10.7 tok/s vs 0.8 tok/s CPU (13x)**;
+      decoded tokens identical to CPU, prefill top-1 #11751 "Paris" (oracle), 16-tok run
+      coherent, upload 9.4 s. CPU path bit-identical (`gpu == None`); 74 tests + 4/4 GPU pass.
+   **Remaining:** kill the ~1400 per-token GEMV round trips (redundant per-launch sync; batch
+   GEMVs sharing an input into one launch), then move non-GEMV ops on-device - the path to the
+   ~170-180 GB/s that 100 tok/s needs. Engine integration (CLI/chat) still pending.
+
 ---
 
 ## Low priority
