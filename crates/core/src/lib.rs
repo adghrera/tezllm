@@ -18,11 +18,13 @@ pub mod config;
 pub mod cpu;
 pub mod engine;
 pub mod kv_cache;
+pub mod qwen4_config;
 pub mod sampler;
 pub mod weights;
 
 pub use backend::{Backend, BackendKind};
 pub use config::Qwen3Config;
+pub use qwen4_config::Qwen4Config;
 pub use engine::{ChatReply, ChatSession, Engine, GenOutput, GenStats};
 pub use sampler::{
     apply_logit_bias, apply_penalties, log_softmax_at, top_logprobs, GenParams, Sampler,
