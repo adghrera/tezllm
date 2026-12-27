@@ -185,3 +185,30 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   on Qwen3-4B) because `refcpu::gemv`/`dequant_at` is the scalar golden reference (it recomputes
   Q4_K block scales per element); the goal here is correctness/portability, and faster CPU kernels
   (block-wise dequant + SIMD) are future work.
+
+### T-010 · End-to-end integration tests
+
+- **Priority:** Medium
+- **Added:** 2026-12-26
+- **Summary:** Add generation-level tests that assert coherent output.
+- **Description:** Complement the existing unit and kernel tests with end-to-end tests that run
+  real prompts through the engine and assert expected completions (e.g. the capital-of-France
+  smoke test). Decide whether to gate on a small fixture model or the dev Qwen3-4B model, and keep
+  runtime reasonable.
+- **Completed:** 2026-12-26
+- **Notes:** New `crates/core/tests/e2e_generation.rs` with two generation-level tests: a raw
+  completion of "The capital of France is" (the classic P0 smoke test) asserting the output contains
+  "Paris", and a `ChatSession` turn answering "What is the capital of Japan? Answer in one word."
+  asserting "Tokyo". **Gating decision:** the real dev Qwen3-4B model, not a fixture — a
+  random-weight fixture could only prove the plumbing runs, not that the engine produces *correct*
+  completions; the tests skip gracefully when the model is absent (same pattern as the tokenizer
+  golden tests), so CI (no model) stays green. They are `#[ignore]`d (they need the multi-GB
+  gitignored model and real generation time) and run locally via `cargo test -p tezllm-core
+  --test e2e_generation -- --ignored`. To keep them runnable **and** linkable without ROCm, they
+  use a new `Engine::load_cpu` constructor (added with this task) that references only the pure-Rust
+  `CpuBackend` — a test touching `load_backend`/`load_auto` would statically pull in `GpuBackend`'s
+  kernel symbols and fail the `TEZLLM_KERNELS=0` link (verified empirically). Greedy decoding
+  (deterministic) + the model's EOS as a stop token keep the slow CPU path quick (~43 s for both
+  tests on 32 cores). Verified: both pass against the live model (raw → " Paris…", chat → "Tokyo"),
+  and the full CI-equivalent suite (`check --workspace --all-targets` + the 4-crate test set +
+  `cargo doc`) is green.

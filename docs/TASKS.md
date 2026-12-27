@@ -37,16 +37,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   against a reference at the gates. The 24.7 GB + 11.5 GB parts are already downloaded under
   `models/`.
 
-### T-010 · End-to-end integration tests
-
-- **Priority:** Medium
-- **Added:** 2026-12-26
-- **Summary:** Add generation-level tests that assert coherent output.
-- **Description:** Complement the existing unit and kernel tests with end-to-end tests that run
-  real prompts through the engine and assert expected completions (e.g. the capital-of-France
-  smoke test). Decide whether to gate on a small fixture model or the dev Qwen3-4B model, and keep
-  runtime reasonable.
-
 ---
 
 ## Low priority

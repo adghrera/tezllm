@@ -285,6 +285,20 @@ impl Engine {
         Ok(Self { config, tokenizer, backend })
     }
 
+    /// Load a model **strictly on the CPU backend**, never touching the GPU.
+    ///
+    /// Identical to [`Engine::load_backend`] with [`BackendKind::Cpu`], but
+    /// written so it references no GPU/kernel code at all — which lets CPU-only
+    /// consumers (e.g. the end-to-end generation tests, or a build without
+    /// ROCm) link and run without the HIP kernel library.
+    pub fn load_cpu<P: AsRef<Path>>(paths: &[P], ctx_len: usize) -> Result<Self> {
+        let gguf = GgufFile::open(paths)?;
+        let config = Qwen3Config::from_gguf(&gguf)?;
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
+        let backend: Box<dyn Backend> = Box::new(CpuBackend::load(&gguf, &config, ctx_len)?);
+        Ok(Self { config, tokenizer, backend })
+    }
+
     /// Load a model, choosing the backend automatically:
     /// - `TEZLLM_DEVICE=cpu|gpu` forces that backend exactly;
     /// - otherwise the GPU is preferred, falling back to the CPU when no GPU is
