@@ -54,13 +54,12 @@ pub struct GpuBackend {
     // Scratch activation buffers (device, fp32), reused across tokens/layers.
     x: Buffer,        // [n_embd]            residual stream
     h: Buffer,        // [n_embd]            normed input to a projection
-    q: Buffer,        // [n_head*head_dim]
-    k: Buffer,        // [n_kv*head_dim]
-    v: Buffer,        // [n_kv*head_dim]
+    // Fused projections: one GEMV each over the concatenated weight.
+    // qkv = [q | k | v] laid out contiguously; gu = [gate | up].
+    qkv: Buffer,      // [qdim + 2*kvdim]
+    gu: Buffer,       // [2*n_ffn]
     attn_out: Buffer, // [n_head*head_dim]
     o: Buffer,        // [n_embd]            o-proj output
-    gate: Buffer,     // [n_ffn]
-    up: Buffer,       // [n_ffn]
     act: Buffer,      // [n_ffn]             swiglu output
     down: Buffer,     // [n_embd]            ffn down output
     logits: Buffer,   // [vocab]
@@ -87,13 +86,12 @@ impl GpuBackend {
             kv,
             x: Buffer::alloc(e * 4)?,
             h: Buffer::alloc(e * 4)?,
-            q: Buffer::alloc(qdim * 4)?,
-            k: Buffer::alloc(kvdim * 4)?,
-            v: Buffer::alloc(kvdim * 4)?,
+            // One fused GEMV per projection: qkv holds q,k,v contiguously;
+            // gu holds gate then up.
+            qkv: Buffer::alloc((qdim + 2 * kvdim) * 4)?,
+            gu: Buffer::alloc(2 * ffn * 4)?,
             attn_out: Buffer::alloc(qdim * 4)?,
             o: Buffer::alloc(e * 4)?,
-            gate: Buffer::alloc(ffn * 4)?,
-            up: Buffer::alloc(ffn * 4)?,
             act: Buffer::alloc(ffn * 4)?,
             down: Buffer::alloc(e * 4)?,
             logits: Buffer::alloc(vocab * 4)?,
@@ -136,41 +134,36 @@ impl GpuBackend {
                     1, n_embd, n_embd, n_embd, c.rms_eps,
                 )?;
             }
-            // QKV projections.
+            // QKV projections — one fused GEMV over the concatenated weight.
+            // Rows of `qkv` are laid out q | k | v contiguously; q/k/v are
+            // pointer offsets into that one buffer.
+            let (q, k, v) = unsafe {
+                let qkv = fp(&self.qkv);
+                (qkv, qkv.add(qdim), qkv.add(qdim + kvdim))
+            };
             unsafe {
                 hip::gemv(
-                    lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.h), fp(&self.q),
+                    lw.attn_qkv.ptr(), lw.attn_qkv.dtype, qdim + 2 * kvdim, n_embd,
+                    fp(&self.h), q,
                 )?;
-                hip::gemv(
-                    lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.h), fp(&self.k),
-                )?;
-                hip::gemv(
-                    lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.h), fp(&self.v),
-                )?;
-            }
-            // Per-head QK RMSNorm (in place), then RoPE (in place).
-            unsafe {
+                // Per-head QK RMSNorm (in place), then RoPE (in place).
                 hip::rmsnorm(
-                    fp(&self.q), lw.attn_q_norm.f32_ptr(), fp(&self.q),
+                    q, lw.attn_q_norm.f32_ptr(), q,
                     n_head, head_dim, head_dim, head_dim, c.rms_eps,
                 )?;
                 hip::rmsnorm(
-                    fp(&self.k), lw.attn_k_norm.f32_ptr(), fp(&self.k),
+                    k, lw.attn_k_norm.f32_ptr(), k,
                     n_kv, head_dim, head_dim, head_dim, c.rms_eps,
                 )?;
-                hip::rope(fp(&self.q), n_head, head_dim, pos, c.rope_theta)?;
-                hip::rope(fp(&self.k), n_kv, head_dim, pos, c.rope_theta)?;
-            }
-            // KV cache write — into *this layer's* slice of the cache.
-            let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
-            unsafe {
-                hip::cache_write(k_base, fp(&self.k), pos, kvdim, kv_stride)?;
-                hip::cache_write(v_base, fp(&self.v), pos, kvdim, kv_stride)?;
-            }
-            // Causal attention over this layer's cache.
-            unsafe {
+                hip::rope(q, n_head, head_dim, pos, c.rope_theta)?;
+                hip::rope(k, n_kv, head_dim, pos, c.rope_theta)?;
+                // KV cache write — into *this layer's* slice of the cache.
+                let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                hip::cache_write(k_base, k, pos, kvdim, kv_stride)?;
+                hip::cache_write(v_base, v, pos, kvdim, kv_stride)?;
+                // Causal attention over this layer's cache.
                 hip::attn(
-                    fp(&self.q), k_base, v_base, fp(&self.attn_out),
+                    q, k_base, v_base, fp(&self.attn_out),
                     n_head, n_kv, head_dim, pos, scale, kv_stride,
                 )?;
             }
@@ -189,15 +182,18 @@ impl GpuBackend {
                     1, n_embd, n_embd, n_embd, c.rms_eps,
                 )?;
             }
-            // Gate / up projections, SwiGLU, down projection, residual.
+            // Gate / up projections — one fused GEMV over the concatenated
+            // weight (rows: gate block first, then up block), SwiGLU, down
+            // projection, residual.
             unsafe {
+                let gu = fp(&self.gu);
+                let gate = gu;
+                let up = gu.add(n_ffn);
                 hip::gemv(
-                    lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.h), fp(&self.gate),
+                    lw.ffn_gu.ptr(), lw.ffn_gu.dtype, 2 * n_ffn, n_embd,
+                    fp(&self.h), gate,
                 )?;
-                hip::gemv(
-                    lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.h), fp(&self.up),
-                )?;
-                hip::swiglu(fp(&self.gate), fp(&self.up), fp(&self.act), n_ffn)?;
+                hip::swiglu(gate, up, fp(&self.act), n_ffn)?;
                 hip::gemv(
                     lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn, fp(&self.act), fp(&self.down),
                 )?;
