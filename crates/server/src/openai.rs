@@ -83,6 +83,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<usize>,
@@ -208,6 +210,8 @@ pub struct CompletionRequest {
     pub prompt: Prompt,
     #[serde(default)]
     pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default, alias = "max_completion_tokens")]

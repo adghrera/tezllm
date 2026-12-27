@@ -212,3 +212,20 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   tests on 32 cores). Verified: both pass against the live model (raw → " Paris…", chat → "Tokyo"),
   and the full CI-equivalent suite (`check --workspace --all-targets` + the 4-crate test set +
   `cargo doc`) is green.
+
+### T-016 · Expose top_k in the OpenAI API
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** Let API clients override top-k sampling (the engine already supported it).
+- **Description:** The sampler has supported `top_k` since P0 and the CLI exposes `--top-k`, but the
+  HTTP API hardcoded the server default (`build_params` kept `defaults.top_k`), so API clients could
+  not control top-k. Add `top_k` to `/v1/chat/completions` and `/v1/completions` and honour it.
+- **Completed:** 2026-12-26
+- **Notes:** Added `top_k: Option<usize>` to `ChatCompletionRequest` and `CompletionRequest`;
+  `build_params` now takes `top_k` and uses `top_k.unwrap_or(defaults.top_k)` (the same
+  override-or-default pattern as temperature/top_p). Updated both call sites and the `build_params`
+  unit test (now asserts a request override is honoured and the default kept when absent).
+  Verified: 27/27 server tests pass; a live `/v1/chat/completions` request with `"top_k":5` returns
+  a valid completion, and the server log shows the per-turn prefill/decode speed lines.

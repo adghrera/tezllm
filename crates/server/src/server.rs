@@ -93,18 +93,19 @@ pub fn map_messages(msgs: &[ChatMessage]) -> Result<(Option<String>, Vec<Message
     Ok((system, out))
 }
 
-/// Build `GenParams` from request overrides + server defaults. OpenAI has no
-/// `top_k`, so the server default is kept.
+/// Build `GenParams` from request overrides + server defaults. `top_k` is a
+/// non-OpenAI extension ( honoured by most clients, e.g. llama.cpp / vLLM ).
 pub fn build_params(
     defaults: &GenParams,
     temperature: Option<f32>,
+    top_k: Option<usize>,
     top_p: Option<f32>,
     max_tokens: Option<usize>,
     seed: Option<u64>,
 ) -> GenParams {
     GenParams {
         temperature: temperature.unwrap_or(defaults.temperature),
-        top_k: defaults.top_k,
+        top_k: top_k.unwrap_or(defaults.top_k),
         top_p: top_p.unwrap_or(defaults.top_p),
         seed: seed.unwrap_or(defaults.seed),
         max_tokens: max_tokens.unwrap_or(defaults.max_tokens),
@@ -200,7 +201,7 @@ pub async fn chat_completions(
             }
         };
     let params =
-        build_params(&state.defaults, req.temperature, req.top_p, req.max_tokens, req.seed);
+        build_params(&state.defaults, req.temperature, req.top_k, req.top_p, req.max_tokens, req.seed);
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
 
@@ -407,7 +408,7 @@ pub async fn completions(
         return error(StatusCode::BAD_REQUEST, "prompt must not be empty", INVALID);
     }
     let params =
-        build_params(&state.defaults, req.temperature, req.top_p, req.max_tokens, req.seed);
+        build_params(&state.defaults, req.temperature, req.top_k, req.top_p, req.max_tokens, req.seed);
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
 
@@ -505,15 +506,16 @@ mod tests {
     #[test]
     fn build_params_overrides_and_defaults() {
         let d = GenParams { temperature: 0.6, top_k: 20, top_p: 0.95, seed: 7, max_tokens: 256 };
-        let p = build_params(&d, Some(0.0), None, Some(64), Some(99));
+        let p = build_params(&d, Some(0.0), Some(50), None, Some(64), Some(99));
         assert_eq!(p.temperature, 0.0);
+        assert_eq!(p.top_k, 50); // request override honoured
         assert_eq!(p.top_p, 0.95); // default kept
         assert_eq!(p.max_tokens, 64);
         assert_eq!(p.seed, 99);
-        assert_eq!(p.top_k, 20); // OpenAI has no top_k
 
-        let p2 = build_params(&d, None, None, None, None);
+        let p2 = build_params(&d, None, None, None, None, None);
         assert_eq!(p2.temperature, 0.6);
+        assert_eq!(p2.top_k, 20); // default kept when absent
         assert_eq!(p2.max_tokens, 256);
     }
 
