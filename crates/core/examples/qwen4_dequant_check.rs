@@ -9,7 +9,67 @@
 
 use std::path::PathBuf;
 use tezllm_gguf::GgufFile;
-use tezllm_hip::refcpu;
+use tezllm_hip::{refcpu, Buffer, Device};
+
+/// Deterministic activation vector (same on CPU and GPU paths).
+fn test_x(cols: usize) -> Vec<f32> {
+    let mut s = 0x9E37_79B9_7F4A_7C15_u64;
+    (0..cols)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u32 << 24) as f32 - 1.0
+        })
+        .collect()
+}
+
+/// Run the GPU GEMV kernel and the refcpu golden reference over the first `n`
+/// rows of a real tensor and compare (2e-3 rel, denominator floored at 1.0 —
+/// the same gate the synthetic kernel tests use). This is the *direct* check
+/// that the kernel's IQ4_NL / Q5_K dequant matches the real file's layout.
+fn gemv_check(name: &str, dtype: i32, bytes: &[u8], rows: usize, cols: usize, n: usize) {
+    let rb = refcpu::row_bytes(dtype, cols).unwrap();
+    let n = n.min(rows);
+    let slice = &bytes[..n * rb];
+    let x = test_x(cols);
+    let expected = refcpu::gemv(slice, dtype, n, cols, &x);
+
+    let _dev = match Device::init(0) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("{name:<34} dtype={dtype:<3} GPU GEMV: skipped ({e})");
+            return;
+        }
+    };
+    let wbuf = Buffer::upload(slice).unwrap();
+    let xbuf = Buffer::upload(&tezllm_core::f32s_to_bytes(&x)).unwrap();
+    let ybuf = Buffer::alloc(n * 4).unwrap();
+    unsafe {
+        tezllm_hip::gemv(wbuf.ptr(), dtype, n, cols, xbuf.ptr().cast(), ybuf.ptr().cast())
+    }
+    .unwrap();
+    Device::synchronize().unwrap();
+    let got = tezllm_core::bytes_to_f32s(&ybuf.download().unwrap());
+
+    let mut checked = 0;
+    let mut worst = 0f32;
+    for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+        if !e.is_finite() {
+            continue;
+        }
+        let scale = e.abs().max(1.0);
+        let rel = (g - e).abs() / scale;
+        worst = worst.max(rel);
+        assert!(rel < 2e-3, "{name} dtype {dtype} row {i}: gpu {g} vs cpu {e}");
+        checked += 1;
+    }
+    assert!(checked > n / 2, "{name}: too many non-finite results");
+    println!(
+        "{name:<34} dtype={dtype:<3} GPU GEMV vs refcpu over {n} rows x {cols} cols: OK \
+         (checked {checked}, worst rel err {worst:.2e})"
+    );
+}
 
 fn stats(name: &str, dtype: i32, bytes: &[u8], rows: usize, cols: usize) {
     let rb = refcpu::row_bytes(dtype, cols).unwrap();
@@ -73,5 +133,22 @@ fn main() {
         let bytes = f.tensor_data(t).unwrap();
         stats("blk.0.attn_qkv_gate", refcpu::Q8_0, bytes, rows as usize, cols as usize);
     }
-    println!("OK: all sampled tensors dequantize to finite values.");
+
+    // Direct GPU-vs-refcpu GEMV checks on real tensor data (the new dtypes).
+    if let Some(t) = f.tensor("token_embd.weight") {
+        let (rows, cols) = t.rows_cols().unwrap();
+        let bytes = f.tensor_data(t).unwrap();
+        gemv_check("token_embd[IQ4_NL]", refcpu::IQ4_NL, bytes, rows as usize, cols as usize, 64);
+    }
+    if let Some(t) = f.tensor("blk.0.ffn_down_exps.weight") {
+        let s = &t.shape;
+        let (rows, cols) = (s[1] as usize, s[2] as usize);
+        let bytes = f.tensor_data(t).unwrap();
+        // expert 0 slice: first rows*rb bytes
+        let rb = refcpu::row_bytes(refcpu::Q5_K, cols).unwrap();
+        let expert0 = &bytes[..rows * rb];
+        gemv_check("ffn_down_exps[Q5_K]", refcpu::Q5_K, expert0, rows, cols, 64);
+    }
+
+    println!("OK: all sampled tensors dequantize to finite values; GPU GEMV matches refcpu on real data.");
 }

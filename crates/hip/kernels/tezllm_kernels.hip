@@ -35,6 +35,15 @@
 #define MODE_Q8_0 4
 #define MODE_Q4_K 5
 #define MODE_Q6_K 6
+#define MODE_IQ4_NL 7
+#define MODE_Q5_K 8
+
+// IQ4_NL dequant lattice (ggml `kvalues_iq4nl`, 16 non-linear 4-bit values).
+// value = d * lattice[nib]; byte j holds the low nibble for value j and the
+// high nibble for value j+16 (32-value block, 18 B = fp16 d + 16 packed bytes).
+__device__ __constant__ int kIQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
 
 // ---------------------------------------------------------------------------
 // half-precision conversions (bit-exact, no cuda_fp16.h dependency)
@@ -111,6 +120,42 @@ TEZLLM_DEV __forceinline__ float dequant_at(const uint8_t* __restrict__ row, lon
         uint8_t byte = qs[g * 32 + (l & 31)];
         int nib = (l < 32) ? (byte & 0xF) : (byte >> 4);
         return d * (float)s * (float)nib - dmin * (float)m;
+    } else if constexpr (MODE == MODE_IQ4_NL) {
+        // 32-value non-linear 4-bit block: fp16 d + 16 packed-nibble bytes.
+        // Byte j holds the low nibble for value j, the high nibble for j+16.
+        long long b = i >> 5, r = i & 31;          // i/32, i%32
+        const uint8_t* blk = row + b * 18;
+        float d = fp16_to_fp32((uint16_t)(blk[0] | (blk[1] << 8)));
+        uint8_t byte = blk[2 + (r & 15)];          // r % 16
+        int nib = (r < 16) ? (byte & 0xF) : (byte >> 4);
+        return d * (float)kIQ4NL[nib];
+    } else if constexpr (MODE == MODE_Q5_K) {
+        // 256-value super-block: d, dmin, 12 B scales, qh[32] (5th bit),
+        // qs[128] (low 4 bits). Same scale/min unpack as Q4_K; each 64-value
+        // group reuses one qs[32] span (low nibbles -> even sub-block, high ->
+        // odd); the 5th bit is qh[l] bit (2g + sb&1). Values unsigned 0..31.
+        long long b = i / 256, r = i % 256;
+        const uint8_t* blk = row + b * 176;
+        float d = fp16_to_fp32((uint16_t)(blk[0] | (blk[1] << 8)));
+        float dmin = fp16_to_fp32((uint16_t)(blk[2] | (blk[3] << 8)));
+        const uint8_t* sc = blk + 4;
+        const uint8_t* qh = blk + 16;
+        const uint8_t* ql = blk + 48;
+        int sb = (int)(r / 32);                    // sub-block 0..7
+        uint8_t s, m;
+        if (sb < 4) {
+            s = sc[sb] & 63;
+            m = sc[sb + 4] & 63;
+        } else {
+            s = (uint8_t)((sc[sb + 4] & 0xF) | ((sc[sb - 4] >> 6) << 4));
+            m = (uint8_t)((sc[sb + 4] >> 4) | ((sc[sb] >> 6) << 4));
+        }
+        int l = (int)(r % 32);
+        int g = sb / 2;                            // 64-value group 0..3
+        uint8_t ql_byte = ql[g * 32 + l];
+        int bit = (qh[l] >> (2 * g + (sb & 1))) & 1;
+        int q = ((sb & 1) == 0 ? (ql_byte & 0xF) : (ql_byte >> 4)) + (bit ? 16 : 0);
+        return d * (float)s * (float)q - dmin * (float)m;
     } else {  // MODE_Q6_K
         long long b = i / 256, r = i % 256;
         const uint8_t* blk = row + b * 210;
@@ -669,7 +714,9 @@ static int mode_of(int32_t dtype, int* mode) {
         case 2:  *mode = MODE_Q4_0; return 0;
         case 8:  *mode = MODE_Q8_0; return 0;
         case 12: *mode = MODE_Q4_K; return 0;
+        case 13: *mode = MODE_Q5_K; return 0;
         case 14: *mode = MODE_Q6_K; return 0;
+        case 20: *mode = MODE_IQ4_NL; return 0;
         default: return -1;
     }
 }
@@ -683,7 +730,9 @@ static long long row_bytes_of(int32_t dtype, int64_t cols) {
         case 2:  return cols / 32 * 18;
         case 8:  return cols / 32 * 34;
         case 12: return cols / 256 * 144;
+        case 13: return cols / 256 * 176;
         case 14: return cols / 256 * 210;
+        case 20: return cols / 32 * 18;
         default: return -1;
     }
 }
@@ -734,6 +783,8 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
         case MODE_Q8_0: gemv_kernel<MODE_Q8_0><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
         case MODE_Q4_K: gemv_kernel<MODE_Q4_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
         case MODE_Q6_K: gemv_kernel<MODE_Q6_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q5_K: gemv_kernel<MODE_Q5_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_IQ4_NL: gemv_kernel<MODE_IQ4_NL><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
     }
     return launch_ok();
 }
@@ -753,6 +804,8 @@ int32_t tezllm_embed(const void* table, int32_t dtype, int32_t token,
         case MODE_Q8_0: embed_kernel<MODE_Q8_0><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
         case MODE_Q4_K: embed_kernel<MODE_Q4_K><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
         case MODE_Q6_K: embed_kernel<MODE_Q6_K><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
+        case MODE_Q5_K: embed_kernel<MODE_Q5_K><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
+        case MODE_IQ4_NL: embed_kernel<MODE_IQ4_NL><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
     }
     return launch_ok();
 }

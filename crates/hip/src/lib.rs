@@ -600,6 +600,27 @@ mod tests {
                     out[base + 208..base + 210].copy_from_slice(&FP16_ONE); // d
                 }
             }
+            refcpu::IQ4_NL => {
+                // 18 B/block: fp16 d + 16 packed-nibble bytes.
+                for b in 0..rows * (cols / 32) {
+                    let base = b * 18;
+                    for j in 2..18 {
+                        out[base + j] = (xorshift(seed) & 0xFF) as u8;
+                    }
+                    out[base..base + 2].copy_from_slice(&FP16_ONE); // d
+                }
+            }
+            refcpu::Q5_K => {
+                // 176 B/block: fp16 d, fp16 dmin, 12 B scales, 32 B qh, 128 B qs.
+                for b in 0..rows * (cols / 256) {
+                    let base = b * 176;
+                    for j in 4..176 {
+                        out[base + j] = (xorshift(seed) & 0xFF) as u8;
+                    }
+                    out[base..base + 2].copy_from_slice(&FP16_ONE);   // d
+                    out[base + 2..base + 4].copy_from_slice(&FP16_QTR); // dmin
+                }
+            }
             other => panic!("unsupported dtype {other}"),
         }
         out
@@ -658,6 +679,7 @@ mod tests {
         for dtype in [
             refcpu::F32, refcpu::F16, refcpu::BF16,
             refcpu::Q4_0, refcpu::Q8_0, refcpu::Q4_K, refcpu::Q6_K,
+            refcpu::IQ4_NL, refcpu::Q5_K,
         ] {
             let bytes = make_matrix(dtype, rows, cols, &mut seed);
             let expected = refcpu::gemv(&bytes, dtype, rows, cols, &x);
