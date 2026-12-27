@@ -5,6 +5,8 @@
 //! Streaming (`stream: true`) is served as server-sent events
 //! (`chat.completion.chunk` frames ending in `data: [DONE]`).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -114,6 +116,9 @@ pub struct ChatCompletionRequest {
     /// implies `logprobs`).
     #[serde(default)]
     pub top_logprobs: Option<usize>,
+    /// Additive per-token logit biases: token id (as a string) → bias.
+    #[serde(default)]
+    pub logit_bias: Option<HashMap<String, f32>>,
     /// Number of completions to generate per input (clamped to `[1, 16]`).
     /// Sample *i* uses `seed + i`, so samples differ but stay reproducible.
     /// Not supported with `stream: true`.
@@ -334,6 +339,9 @@ pub struct CompletionRequest {
     /// Choice indices run `prompt_index * n + sample`.
     #[serde(default)]
     pub n: Option<usize>,
+    /// Additive per-token logit biases: token id (as a string) → bias.
+    #[serde(default)]
+    pub logit_bias: Option<HashMap<String, f32>>,
 }
 
 /// Legacy-completions prompt: a string or a list of strings. (Token-id prompts

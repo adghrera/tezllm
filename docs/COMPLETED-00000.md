@@ -338,3 +338,23 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   (`completion(stream): prefill … | decode …`). Verified: 29 server tests (incl. new chunk
   shape test); live stream shows correct chunk sequence; multi-prompt stream → 400; chat
   stream regression intact.
+
+### T-022 · logit_bias
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** OpenAI-compatible additive per-token logit biases.
+- **Description:** Add `logit_bias` (map of token-id-string → bias) to both completion
+  endpoints; the bias is added to the logits before sampling (so it affects greedy too)
+  and is included in the recorded logprob distribution.
+- **Completed:** 2026-12-26
+- **Notes:** New pure helper `sampler::apply_logit_bias` (unit-tested: additive, range-
+  guarded, empty no-op); applied in `decode_until_stop` *after* penalties — the bias lands
+  on the final distribution the sampler (and logprob recording) sees. `GenParams.logit_bias:
+  Vec<(i32, f32)>` (sorted by id for determinism). **Decisions:** unparseable id keys are
+  dropped, out-of-range ids ignored at apply time (leniency, consistent with the rest of
+  the API); no CLI flag (map syntax is low-value there). `ParamOverrides` lost its `Copy`
+  derive (HashMap). Verified: 30 core + 29 server tests; live self-referential check —
+  bias +1000 on token 1108 forces "reak" (logprob 0.0), bias -1000 restores the natural
+  " Paris" (-0.409, identical to the unbiased baseline).

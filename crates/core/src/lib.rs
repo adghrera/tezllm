@@ -25,7 +25,8 @@ pub use backend::{Backend, BackendKind};
 pub use config::Qwen3Config;
 pub use engine::{ChatReply, ChatSession, Engine, GenOutput, GenStats};
 pub use sampler::{
-    apply_penalties, log_softmax_at, top_logprobs, GenParams, Sampler, TokenLogprob,
+    apply_logit_bias, apply_penalties, log_softmax_at, top_logprobs, GenParams, Sampler,
+    TokenLogprob,
 };
 pub use tezllm_tokenizer::Tokenizer;
 

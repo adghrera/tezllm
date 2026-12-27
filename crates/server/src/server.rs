@@ -5,6 +5,7 @@
 //! (GPU launches + a synchronising readback), so it runs in
 //! [`tokio::task::spawn_blocking`] to keep the async runtime free.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,7 +132,7 @@ pub fn map_messages(msgs: &[ChatMessage]) -> Result<(Option<String>, Vec<Message
 
 /// Sampling-parameter overrides carried by an API request (all optional;
 /// absent fields fall back to the server defaults).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct ParamOverrides {
     pub temperature: Option<f32>,
     pub top_k: Option<usize>,
@@ -144,6 +145,7 @@ pub struct ParamOverrides {
     pub seed: Option<u64>,
     pub logprobs: Option<bool>,
     pub top_logprobs: Option<usize>,
+    pub logit_bias: Option<HashMap<String, f32>>,
 }
 
 /// Build `GenParams` from request overrides + server defaults. `top_k`, `min_p`
@@ -165,6 +167,19 @@ pub fn build_params(defaults: &GenParams, o: &ParamOverrides) -> GenParams {
         logprobs: o.logprobs.unwrap_or(defaults.logprobs)
             || o.top_logprobs.unwrap_or(defaults.top_logprobs) > 0,
         top_logprobs: o.top_logprobs.unwrap_or(defaults.top_logprobs),
+        // Leniency: unparseable token-id keys are dropped; out-of-range ids
+        // are ignored at apply time (the engine guards them).
+        logit_bias: match &o.logit_bias {
+            Some(m) => {
+                let mut v: Vec<(i32, f32)> = m
+                    .iter()
+                    .filter_map(|(k, &b)| k.trim().parse::<i32>().ok().map(|id| (id, b)))
+                    .collect();
+                v.sort_by_key(|&(id, _)| id);
+                v
+            }
+            None => defaults.logit_bias.clone(),
+        },
     }
 }
 
@@ -265,6 +280,7 @@ pub async fn chat_completions(
             seed: req.seed,
             logprobs: req.logprobs,
             top_logprobs: req.top_logprobs,
+            logit_bias: req.logit_bias,
         },
     );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
@@ -618,6 +634,7 @@ pub async fn completions(
             seed: req.seed,
             logprobs: req.logprobs,
             top_logprobs: req.top_logprobs,
+            logit_bias: req.logit_bias,
         },
     );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
@@ -755,6 +772,7 @@ mod tests {
             presence_penalty: 0.0,
             logprobs: false,
             top_logprobs: 0,
+            logit_bias: Vec::new(),
             seed: 7,
             max_tokens: 256,
         };
@@ -767,6 +785,7 @@ mod tests {
             max_tokens: Some(64),
             seed: Some(99),
             top_logprobs: Some(5),
+            logit_bias: Some(HashMap::from([("10".to_string(), 0.5), ("bad".to_string(), 1.0)])),
             ..Default::default()
         };
         let p = build_params(&d, &o);
@@ -782,11 +801,14 @@ mod tests {
         // top_logprobs > 0 implies logprobs (OpenAI leniency).
         assert!(p.logprobs);
         assert_eq!(p.top_logprobs, 5);
+        // logit_bias: parseable keys kept, unparseable dropped.
+        assert_eq!(p.logit_bias, vec![(10, 0.5)]);
 
         let p2 = build_params(&d, &ParamOverrides::default());
         assert_eq!(p2.temperature, 0.6);
         assert_eq!(p2.top_k, 20); // default kept when absent
         assert_eq!(p2.max_tokens, 256);
+        assert!(p2.logit_bias.is_empty());
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub struct GenParams {
     /// Also record the top-N candidates per token (OpenAI `top_logprobs`,
     /// 0-20; implies [`Self::logprobs`]). `0` disables.
     pub top_logprobs: usize,
+    /// Additive per-token logit biases (OpenAI `logit_bias`), applied after
+    /// penalties and before sampling. Empty disables.
+    pub logit_bias: Vec<(i32, f32)>,
     /// llama.cpp-style repetition penalty (multiplicative on the logit):
     /// `logit > 0 → logit / rp`, `logit < 0 → logit * rp`. `1.0` disables.
     pub repetition_penalty: f32,
@@ -43,6 +46,7 @@ impl Default for GenParams {
             min_p: 0.0,
             logprobs: false,
             top_logprobs: 0,
+            logit_bias: Vec::new(),
             repetition_penalty: 1.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
@@ -211,6 +215,20 @@ pub fn apply_penalties(logits: &mut [f32], p: &GenParams, prompt: &[i32], genera
                 if pp != 0.0 {
                     *slot -= pp;
                 }
+            }
+        }
+    }
+}
+
+/// Add a per-token bias to `logits` in place (OpenAI `logit_bias`):
+/// `logits[id] += bias`, applied after penalties and before sampling (so it
+/// affects greedy decoding too). Out-of-range ids are ignored. An empty
+/// slice is a no-op.
+pub fn apply_logit_bias(logits: &mut [f32], bias: &[(i32, f32)]) {
+    for &(id, b) in bias {
+        if id >= 0 {
+            if let Some(slot) = logits.get_mut(id as usize) {
+                *slot += b;
             }
         }
     }
@@ -421,6 +439,20 @@ mod tests {
         apply_penalties(&mut logits, &p, &[5], &[1, 5]);
         assert_eq!(logits[0], 2.0); // untouched
         assert_eq!(logits[1], -2.0 * 2.0 - 0.5 - 0.5); // rp, then fp*1, then pp
+    }
+
+    #[test]
+    fn logit_bias_is_additive_and_range_guarded() {
+        let mut logits = vec![1.0f32, -2.0, 3.0];
+        apply_logit_bias(&mut logits, &[(0, 10.0), (2, -5.0), (7, 1.0), (-1, 1.0)]);
+        assert_eq!(logits[0], 11.0);
+        assert_eq!(logits[2], -2.0);
+        // id 7 out of range and id -1 negative: both ignored, no panic.
+        assert_eq!(logits.len(), 3);
+        // Empty bias is a no-op.
+        let before = logits.clone();
+        apply_logit_bias(&mut logits, &[]);
+        assert_eq!(logits, before);
     }
 
     #[test]

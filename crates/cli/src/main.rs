@@ -217,6 +217,7 @@ fn run_model(
         // The CLI has no logprob output channel; sampling is unaffected.
         logprobs: false,
         top_logprobs: 0,
+        logit_bias: Vec::new(),
         seed,
         max_tokens,
     };

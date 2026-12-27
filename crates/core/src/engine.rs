@@ -29,7 +29,10 @@ use crate::chat;
 use crate::config::Qwen3Config;
 use crate::cpu::CpuBackend;
 use crate::kv_cache::KvCache;
-use crate::sampler::{apply_penalties, log_softmax_at, top_logprobs, GenParams, Sampler, TokenLogprob};
+use crate::sampler::{
+    apply_logit_bias, apply_penalties, log_softmax_at, top_logprobs, GenParams, Sampler,
+    TokenLogprob,
+};
 use crate::weights::Weights;
 use crate::{bytes_to_f32s, CoreError, Result};
 
@@ -424,6 +427,9 @@ impl Engine {
         while out.len() < params.max_tokens {
             let mut lg = logits.take().ok_or_else(|| CoreError::Config("missing logits".into()))?;
             apply_penalties(&mut lg, params, prompt, out);
+            // logit_bias last: the bias lands on the final distribution the
+            // sampler (and any logprob recording) sees.
+            apply_logit_bias(&mut lg, &params.logit_bias);
             let next = sampler.sample(&lg, params);
             if stop.contains(&next) {
                 break;

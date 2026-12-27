@@ -126,6 +126,7 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
             presence_penalty: args.presence_penalty,
             logprobs: false,
             top_logprobs: 0,
+            logit_bias: Vec::new(),
             seed: args.seed,
             max_tokens: args.max_tokens,
         },
