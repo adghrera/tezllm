@@ -106,6 +106,14 @@ pub struct ChatCompletionRequest {
     pub stop: Option<Stop>,
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Return per-token log-probabilities (OpenAI `logprobs`). Non-streaming
+    /// only for now.
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    /// Return the top-N candidates per token (OpenAI `top_logprobs`, 0-20;
+    /// implies `logprobs`).
+    #[serde(default)]
+    pub top_logprobs: Option<usize>,
     #[serde(default)]
     pub n: Option<usize>,
 }
@@ -131,6 +139,26 @@ pub struct ChatChoice {
     pub index: usize,
     pub message: AssistantMessage,
     pub finish_reason: &'static str,
+    /// Per-token log-probabilities; present only when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Logprobs>,
+}
+
+/// OpenAI-shaped `logprobs` object: one entry per generated token.
+#[derive(Debug, Serialize)]
+pub struct Logprobs {
+    pub content: Option<Vec<LogprobEntry>>,
+}
+
+/// One token's log-probability, optionally with its top-N candidates.
+#[derive(Debug, Serialize)]
+pub struct LogprobEntry {
+    /// The token's text as decoded by the model's tokenizer.
+    pub token: String,
+    pub logprob: f32,
+    /// Top-N candidates (descending), present only when `top_logprobs` > 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<Vec<LogprobEntry>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -246,6 +274,13 @@ pub struct CompletionRequest {
     pub stop: Option<Stop>,
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Return per-token log-probabilities (OpenAI `logprobs`).
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    /// Return the top-N candidates per token (OpenAI `top_logprobs`, 0-20;
+    /// implies `logprobs`).
+    #[serde(default)]
+    pub top_logprobs: Option<usize>,
     /// One completion per prompt; `n>1` replication is not implemented.
     #[allow(dead_code)]
     pub n: Option<usize>,
@@ -284,6 +319,9 @@ pub struct CompletionChoice {
     pub index: usize,
     pub text: String,
     pub finish_reason: &'static str,
+    /// Per-token log-probabilities; present only when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Logprobs>,
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +457,7 @@ mod tests {
                 index: 0,
                 message: AssistantMessage { role: "assistant", content: "hi".into() },
                 finish_reason: "stop",
+                logprobs: None,
             }],
             usage: Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
         };
@@ -427,6 +466,40 @@ mod tests {
         assert_eq!(v["choices"][0]["message"]["role"], "assistant");
         assert_eq!(v["choices"][0]["finish_reason"], "stop");
         assert_eq!(v["usage"]["total_tokens"], 3);
+        // No logprobs requested => the key is absent entirely.
+        assert!(v["choices"][0].get("logprobs").is_none());
+    }
+
+    #[test]
+    fn logprobs_serializes_with_expected_shape() {
+        let resp = ChatCompletionResponse {
+            id: "chatcmpl-x".into(),
+            object: "chat.completion",
+            created: 1,
+            model: "m".into(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: AssistantMessage { role: "assistant", content: "hi".into() },
+                finish_reason: "stop",
+                logprobs: Some(Logprobs {
+                    content: Some(vec![LogprobEntry {
+                        token: "hi".into(),
+                        logprob: -0.25,
+                        top_logprobs: Some(vec![LogprobEntry {
+                            token: "hi".into(),
+                            logprob: -0.25,
+                            top_logprobs: None,
+                        }]),
+                    }]),
+                }),
+            }],
+            usage: Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        let lp = &v["choices"][0]["logprobs"];
+        assert_eq!(lp["content"][0]["token"], "hi");
+        assert_eq!(lp["content"][0]["logprob"], -0.25);
+        assert_eq!(lp["content"][0]["top_logprobs"][0]["token"], "hi");
     }
 
     #[test]

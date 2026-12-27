@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
 use tezllm_core::chat::{self, Message};
-use tezllm_core::{Engine, GenParams, GenStats, Tokenizer};
+use tezllm_core::{Engine, GenParams, GenStats, TokenLogprob, Tokenizer};
 
 use crate::openai::*;
 use crate::stream::{StreamingDecoder, StopFilter};
@@ -58,6 +58,37 @@ struct GenResult {
     stats: GenStats,
     text: String,
     finish_reason: &'static str,
+    /// Per-token log-probabilities (1:1 with the generated tokens), when the
+    /// request asked for them.
+    token_logprobs: Option<Vec<TokenLogprob>>,
+}
+
+/// Map engine logprobs to the OpenAI response shape, decoding token ids to
+/// their text with the model's tokenizer. `None` when not requested.
+fn build_logprobs(tokenizer: &Tokenizer, tlp: &Option<Vec<TokenLogprob>>) -> Option<Logprobs> {
+    let entries: Vec<LogprobEntry> = tlp.as_ref()?.iter().map(|e| build_logprob_entry(tokenizer, e)).collect();
+    Some(Logprobs { content: Some(entries) })
+}
+
+fn build_logprob_entry(tokenizer: &Tokenizer, e: &TokenLogprob) -> LogprobEntry {
+    LogprobEntry {
+        token: tokenizer.decode(&[e.token]),
+        logprob: e.logprob,
+        top_logprobs: if e.top.is_empty() {
+            None
+        } else {
+            Some(
+                e.top
+                    .iter()
+                    .map(|&(id, l)| LogprobEntry {
+                        token: tokenizer.decode(&[id]),
+                        logprob: l,
+                        top_logprobs: None,
+                    })
+                    .collect(),
+            )
+        },
+    }
 }
 
 /// An item pushed from the blocking generation task into the SSE stream.
@@ -106,6 +137,8 @@ pub struct ParamOverrides {
     pub presence_penalty: Option<f32>,
     pub max_tokens: Option<usize>,
     pub seed: Option<u64>,
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<usize>,
 }
 
 /// Build `GenParams` from request overrides + server defaults. `top_k`, `min_p`
@@ -122,6 +155,11 @@ pub fn build_params(defaults: &GenParams, o: &ParamOverrides) -> GenParams {
         presence_penalty: o.presence_penalty.unwrap_or(defaults.presence_penalty),
         seed: o.seed.unwrap_or(defaults.seed),
         max_tokens: o.max_tokens.unwrap_or(defaults.max_tokens),
+        // OpenAI requires `logprobs: true` for `top_logprobs`; be lenient and
+        // honour either (top_logprobs > 0 implies logprobs).
+        logprobs: o.logprobs.unwrap_or(defaults.logprobs)
+            || o.top_logprobs.unwrap_or(defaults.top_logprobs) > 0,
+        top_logprobs: o.top_logprobs.unwrap_or(defaults.top_logprobs),
     }
 }
 
@@ -225,6 +263,8 @@ pub async fn chat_completions(
             presence_penalty: req.presence_penalty,
             max_tokens: req.max_tokens,
             seed: req.seed,
+            logprobs: req.logprobs,
+            top_logprobs: req.top_logprobs,
         },
     );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
@@ -248,6 +288,7 @@ pub async fn chat_completions(
             stats: gen.stats,
             text,
             finish_reason: finish_reason(gen.tokens.len(), max_tokens),
+            token_logprobs: gen.token_logprobs,
         })
     });
 
@@ -264,6 +305,7 @@ pub async fn chat_completions(
                     index: 0,
                     message: AssistantMessage { role: "assistant", content: r.text },
                     finish_reason: r.finish_reason,
+                    logprobs: build_logprobs(&state.tokenizer, &r.token_logprobs),
                 }],
                 usage: Usage {
                     prompt_tokens: stats.prompt_tokens,
@@ -444,6 +486,8 @@ pub async fn completions(
             presence_penalty: req.presence_penalty,
             max_tokens: req.max_tokens,
             seed: req.seed,
+            logprobs: req.logprobs,
+            top_logprobs: req.top_logprobs,
         },
     );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
@@ -465,6 +509,7 @@ pub async fn completions(
                 stats: gen.stats,
                 text,
                 finish_reason: finish_reason(gen.tokens.len(), max_tokens),
+                token_logprobs: gen.token_logprobs,
             });
         }
         Ok(results)
@@ -481,7 +526,12 @@ pub async fn completions(
                     log_stats(&format!("completion[{i}]"), &r.stats);
                     total_p += r.stats.prompt_tokens;
                     total_c += r.stats.completion_tokens;
-                    CompletionChoice { index: i, text: r.text, finish_reason: r.finish_reason }
+                    CompletionChoice {
+                        index: i,
+                        text: r.text,
+                        finish_reason: r.finish_reason,
+                        logprobs: build_logprobs(&state.tokenizer, &r.token_logprobs),
+                    }
                 })
                 .collect();
             Json(CompletionResponse {
@@ -550,6 +600,8 @@ mod tests {
             repetition_penalty: 1.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
+            logprobs: false,
+            top_logprobs: 0,
             seed: 7,
             max_tokens: 256,
         };
@@ -561,6 +613,7 @@ mod tests {
             frequency_penalty: Some(0.3),
             max_tokens: Some(64),
             seed: Some(99),
+            top_logprobs: Some(5),
             ..Default::default()
         };
         let p = build_params(&d, &o);
@@ -573,6 +626,9 @@ mod tests {
         assert_eq!(p.presence_penalty, 0.0); // default kept
         assert_eq!(p.max_tokens, 64);
         assert_eq!(p.seed, 99);
+        // top_logprobs > 0 implies logprobs (OpenAI leniency).
+        assert!(p.logprobs);
+        assert_eq!(p.top_logprobs, 5);
 
         let p2 = build_params(&d, &ParamOverrides::default());
         assert_eq!(p2.temperature, 0.6);

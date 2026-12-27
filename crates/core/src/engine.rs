@@ -29,7 +29,7 @@ use crate::chat;
 use crate::config::Qwen3Config;
 use crate::cpu::CpuBackend;
 use crate::kv_cache::KvCache;
-use crate::sampler::{apply_penalties, GenParams, Sampler};
+use crate::sampler::{apply_penalties, log_softmax_at, top_logprobs, GenParams, Sampler, TokenLogprob};
 use crate::weights::Weights;
 use crate::{bytes_to_f32s, CoreError, Result};
 
@@ -368,8 +368,19 @@ impl Engine {
         let prefill_secs = t_prefill.elapsed().as_secs_f64();
 
         let mut out: Vec<i32> = Vec::new();
+        let mut lp: Vec<TokenLogprob> = Vec::new();
+        let want_lp = params.logprobs || params.top_logprobs > 0;
         let t_decode = Instant::now();
-        self.decode_until_stop(logits, n, params, prompt, stop, &mut out, &mut |tok| on_token(tok))?;
+        self.decode_until_stop(
+            logits,
+            n,
+            params,
+            prompt,
+            stop,
+            &mut out,
+            &mut lp,
+            &mut |tok| on_token(tok),
+        )?;
         let decode_secs = t_decode.elapsed().as_secs_f64();
 
         let completion_tokens = out.len();
@@ -381,6 +392,7 @@ impl Engine {
                 completion_tokens,
                 decode_secs,
             },
+            token_logprobs: if want_lp { Some(lp) } else { None },
         })
     }
 
@@ -404,15 +416,35 @@ impl Engine {
         prompt: &[i32],
         stop: &[i32],
         out: &mut Vec<i32>,
+        lp: &mut Vec<TokenLogprob>,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<()> {
         let mut sampler = Sampler::new(params.seed);
+        let want_lp = params.logprobs || params.top_logprobs > 0;
         while out.len() < params.max_tokens {
             let mut lg = logits.take().ok_or_else(|| CoreError::Config("missing logits".into()))?;
             apply_penalties(&mut lg, params, prompt, out);
             let next = sampler.sample(&lg, params);
             if stop.contains(&next) {
                 break;
+            }
+            // Record logprobs from the exact distribution we sampled from
+            // (penalties + temperature + filtering already applied). Kept
+            // 1:1 with `out` (stop tokens break above, before the push).
+            if want_lp && (next as usize) < lg.len() {
+                let top = if params.top_logprobs > 0 {
+                    top_logprobs(&lg, params.top_logprobs)
+                        .into_iter()
+                        .map(|(id, l)| (id as i32, l))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                lp.push(TokenLogprob {
+                    token: next,
+                    logprob: log_softmax_at(&lg, next as usize),
+                    top,
+                });
             }
             out.push(next);
             if !on_token(next) {
@@ -465,6 +497,9 @@ impl GenStats {
 pub struct GenOutput {
     pub tokens: Vec<i32>,
     pub stats: GenStats,
+    /// Per-token log-probabilities, 1:1 with `tokens`. `Some` only when
+    /// `GenParams::logprobs` (or `top_logprobs`) was requested.
+    pub token_logprobs: Option<Vec<TokenLogprob>>,
 }
 
 /// Result of one chat turn.
@@ -576,8 +611,18 @@ impl ChatSession {
         let stop = chat::stop_token_ids(self.engine.tokenizer.eos());
         let mut out: Vec<i32> = Vec::new();
         let t_decode = Instant::now();
-        self.engine
-            .decode_until_stop(logits, pos, params, &all, &stop, &mut out, &mut |_: i32| true)?;
+        self.engine.decode_until_stop(
+            logits,
+            pos,
+            params,
+            &all,
+            &stop,
+            &mut out,
+            // ChatSession has no logprob channel (the CLI never requests
+            // them); collection stays off for chat turns.
+            &mut Vec::new(),
+            &mut |_: i32| true,
+        )?;
         let decode_secs = t_decode.elapsed().as_secs_f64();
         self.fed.extend_from_slice(&out);
 

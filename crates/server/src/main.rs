@@ -124,6 +124,8 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
             repetition_penalty: args.repeat_penalty,
             frequency_penalty: args.freq_penalty,
             presence_penalty: args.presence_penalty,
+            logprobs: false,
+            top_logprobs: 0,
             seed: args.seed,
             max_tokens: args.max_tokens,
         },

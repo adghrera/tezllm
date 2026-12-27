@@ -14,6 +14,13 @@ pub struct GenParams {
     /// Min-p threshold in `[0, 1]`: drop tokens with prob < `min_p * p_max`
     /// (vLLM/llama.cpp extension). `0.0` disables.
     pub min_p: f32,
+    /// Collect per-token log-probabilities during generation (OpenAI
+    /// `logprobs`). Off by default; the engine records them in
+    /// [`crate::GenOutput::token_logprobs`].
+    pub logprobs: bool,
+    /// Also record the top-N candidates per token (OpenAI `top_logprobs`,
+    /// 0-20; implies [`Self::logprobs`]). `0` disables.
+    pub top_logprobs: usize,
     /// llama.cpp-style repetition penalty (multiplicative on the logit):
     /// `logit > 0 → logit / rp`, `logit < 0 → logit * rp`. `1.0` disables.
     pub repetition_penalty: f32,
@@ -34,6 +41,8 @@ impl Default for GenParams {
             top_k: 20,
             top_p: 0.95,
             min_p: 0.0,
+            logprobs: false,
+            top_logprobs: 0,
             repetition_penalty: 1.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
@@ -207,6 +216,40 @@ pub fn apply_penalties(logits: &mut [f32], p: &GenParams, prompt: &[i32], genera
     }
 }
 
+/// Log-probability info for one generated token.
+///
+/// `logprob` is the log-probability the sampler actually used (i.e. after any
+/// repetition/frequency/presence penalties, temperature, top-k/min-p/top-p
+/// filtering). `top` lists the N highest-probability candidates (id, logprob),
+/// descending; it is empty unless `top_logprobs` was requested.
+#[derive(Debug, Clone)]
+pub struct TokenLogprob {
+    pub token: i32,
+    pub logprob: f32,
+    pub top: Vec<(i32, f32)>,
+}
+
+/// Log-probability of `id` under the softmax of `logits` (computed stably).
+pub fn log_softmax_at(logits: &[f32], id: usize) -> f32 {
+    let maxv = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f32 = logits.iter().map(|&v| (v - maxv).exp()).sum();
+    (logits[id] - maxv) - sum.ln()
+}
+
+/// The `n` highest-logit token ids with their log-probabilities under the
+/// softmax of `logits`, descending by logit. `n` is clamped to `[1, len]` and
+/// to OpenAI's documented maximum of 20.
+pub fn top_logprobs(logits: &[f32], n: usize) -> Vec<(usize, f32)> {
+    let n = n.clamp(1, logits.len().min(20));
+    // Partial selection of the top-n by logit (softmax is monotone, so the
+    // top-n by logit is also the top-n by log-probability).
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.select_nth_unstable_by(n - 1, |&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    idx.truncate(n);
+    idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    idx.into_iter().map(|i| (i, log_softmax_at(logits, i))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +421,39 @@ mod tests {
         apply_penalties(&mut logits, &p, &[5], &[1, 5]);
         assert_eq!(logits[0], 2.0); // untouched
         assert_eq!(logits[1], -2.0 * 2.0 - 0.5 - 0.5); // rp, then fp*1, then pp
+    }
+
+    #[test]
+    fn log_softmax_at_is_stable_and_normalized() {
+        // Large logits: the naive exp would overflow; the stable form must not.
+        let logits = vec![1000.0f32, 999.0, 998.0];
+        let lp0 = log_softmax_at(&logits, 0);
+        let lp1 = log_softmax_at(&logits, 1);
+        // The highest logit must have the highest log-probability, and the
+        // gaps must match the logit gaps exactly (softmax is shift-invariant).
+        assert!(lp0 > lp1);
+        assert!((lp0 - lp1 - 1.0).abs() < 1e-4, "gap {lp0} - {lp1} != 1.0");
+        // All logprobs must sum (in probability) to 1.
+        let tot: f32 = (0..3).map(|i| log_softmax_at(&logits, i).exp()).sum();
+        assert!((tot - 1.0).abs() < 1e-5, "sum of probs {tot}");
+    }
+
+    #[test]
+    fn top_logprobs_orders_and_caps() {
+        let mut logits = vec![0.0f32; 30];
+        logits[7] = 5.0;
+        logits[3] = 4.0;
+        logits[11] = 3.0;
+        let top = top_logprobs(&logits, 3);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].0, 7);
+        assert_eq!(top[1].0, 3);
+        assert_eq!(top[2].0, 11);
+        assert!(top[0].1 > top[1].1 && top[1].1 > top[2].1);
+        // n is capped at 20 (OpenAI maximum) and at the vocab size.
+        assert_eq!(top_logprobs(&logits, 100).len(), 20);
+        assert_eq!(top_logprobs(&logits[..4], 10).len(), 4);
+        // n=0 clamps to 1.
+        assert_eq!(top_logprobs(&logits, 0).len(), 1);
     }
 }

@@ -271,3 +271,28 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   (min_p=0 noop / min_p=1 argmax-only; tail tokens never sampled at min_p=0.5); 27 core +
   27 server tests; CLI `--min-p 0.1` and an API request with `"min_p":0.2` both generate
   correctly.
+
+### T-019 · logprobs / top_logprobs in the API
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** OpenAI-compatible per-token log-probabilities on both completion endpoints.
+- **Description:** Add `logprobs` (bool) and `top_logprobs` (0-20) request fields to
+  `/v1/chat/completions` and `/v1/completions`; return the OpenAI-shaped
+  `choices[].logprobs.content[]` with `token` (decoded text), `logprob`, and optional
+  `top_logprobs` candidates.
+- **Completed:** 2026-12-26
+- **Notes:** Engine collects logprobs in `decode_until_stop` from the *exact* distribution
+  it sampled from (penalties/temperature/filtering applied — self-consistent with what the
+  client got), kept 1:1 with the output tokens (stop tokens break before recording). New
+  pure helpers `sampler::log_softmax_at` (stable, overflow-safe) and
+  `sampler::top_logprobs` (partial selection, clamped to OpenAI's max of 20) are
+  unit-tested without a model; `GenOutput::token_logprobs` carries them out. Leniency:
+  `top_logprobs > 0` implies `logprobs` even if the flag is absent. **Scope decision:**
+  non-streaming only — streaming chunks don't carry logprob data yet (documented in the
+  request-field docs); the CLI has no logprob output channel. Verified: 2 new helper tests
+  + 2 new response-shape serialization tests (incl. key-absent when not requested); 29
+  core + 28 server tests; live requests on both endpoints return correct shapes
+  (greedy "Hello" at logprob -0.228 with top-3; completions " Paris" -0.409, no
+  top_logprobs key when not requested).

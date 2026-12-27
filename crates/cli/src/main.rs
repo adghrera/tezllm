@@ -214,6 +214,9 @@ fn run_model(
         repetition_penalty: repeat_penalty,
         frequency_penalty: freq_penalty,
         presence_penalty,
+        // The CLI has no logprob output channel; sampling is unaffected.
+        logprobs: false,
+        top_logprobs: 0,
         seed,
         max_tokens,
     };
