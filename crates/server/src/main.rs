@@ -1,0 +1,117 @@
+//! `tezllm-server` — an OpenAI-compatible HTTP serving API for tezllm.
+//!
+//! ```text
+//! tezllm-server [OPTIONS] <MODEL>...
+//! ```
+//!
+//! Loads a Qwen3 GGUF (one or more parts) onto the GPU, then serves:
+//!
+//! - `GET  /v1/models`
+//! - `POST /v1/chat/completions`
+//! - `POST /v1/completions`
+//!
+//! The engine is single-flight (one generation at a time); requests serialise
+//! on a mutex and run on a blocking thread so the async runtime stays free.
+
+mod openai;
+mod server;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use clap::Parser;
+use tezllm_core::{Engine, GenParams};
+
+#[derive(Parser)]
+#[command(name = "tezllm-server", version, about = "OpenAI-compatible serving API for tezllm")]
+struct Args {
+    /// GGUF file(s); pass every part of a split model in order.
+    #[arg(required = true)]
+    model: Vec<PathBuf>,
+
+    /// Address to bind.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+
+    /// Port to bind.
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    /// KV cache context length (sequence positions).
+    #[arg(long, default_value_t = 8192)]
+    ctx: usize,
+
+    /// Model id reported by /v1/models (default: first file stem).
+    #[arg(long)]
+    model_alias: Option<String>,
+
+    // Default sampling params, used when a request omits them.
+    #[arg(long, default_value_t = 256)]
+    max_tokens: usize,
+    #[arg(long, default_value_t = 0.6)]
+    temp: f32,
+    #[arg(long, default_value_t = 20)]
+    top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f32,
+    #[arg(long, default_value_t = 0x5EED)]
+    seed: u64,
+}
+
+fn main() {
+    let args = Args::parse();
+    if let Err(e) = run(args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: Args) -> tezllm_core::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(async move { start(args).await })
+}
+
+async fn start(args: Args) -> tezllm_core::Result<()> {
+    let alias = args.model_alias.clone().unwrap_or_else(|| {
+        args.model
+            .first()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "tezllm".to_string())
+    });
+
+    let names: Vec<String> = args.model.iter().map(|p| p.display().to_string()).collect();
+    eprintln!("loading {} ...", names.join(", "));
+    let engine = Engine::load(&args.model, args.ctx)?;
+    eprintln!(
+        "loaded: {} layers, {} ctx positions, {:.2} GiB weights",
+        engine.config.n_layer,
+        engine.ctx_len(),
+        engine.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    let state = server::AppState {
+        engine: Arc::new(Mutex::new(engine)),
+        model_alias: alias.clone(),
+        defaults: GenParams {
+            temperature: args.temp,
+            top_k: args.top_k,
+            top_p: args.top_p,
+            seed: args.seed,
+            max_tokens: args.max_tokens,
+        },
+        created: server::now(),
+    };
+
+    let app = axum::Router::new()
+        .route("/v1/models", axum::routing::get(server::models))
+        .route("/v1/chat/completions", axum::routing::post(server::chat_completions))
+        .route("/v1/completions", axum::routing::post(server::completions))
+        .with_state(state);
+
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(tezllm_core::CoreError::Io)?;
+    eprintln!("tezllm-server listening on http://{addr} (model: {alias})");
+    axum::serve(listener, app).await.map_err(tezllm_core::CoreError::Io)?;
+    Ok(())
+}

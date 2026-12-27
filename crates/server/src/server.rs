@@ -1,0 +1,351 @@
+//! HTTP handlers and shared state for the OpenAI-compatible API.
+//!
+//! The [`Engine`] is GPU state and not concurrently usable, so it lives behind
+//! a [`Mutex`] and every request serialises on it. Generation is blocking
+//! (GPU launches + a synchronising readback), so it runs in
+//! [`tokio::task::spawn_blocking`] to keep the async runtime free.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+
+use tezllm_core::chat::{self, Message};
+use tezllm_core::{Engine, GenParams};
+
+use crate::openai::*;
+
+/// Shared server state (cheap to clone: the engine is behind an `Arc`).
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<Mutex<Engine>>,
+    pub model_alias: String,
+    /// Defaults used when a request omits a sampling field.
+    pub defaults: GenParams,
+    pub created: i64,
+}
+
+/// Unix seconds.
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A unique-ish completion id, OpenAI-style (`chatcmpl-…` / `cmpl-…`).
+fn gen_id(prefix: &str) -> String {
+    let n = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{:x}-{n:x}", now())
+}
+
+/// One generation result, ready to be turned into a response.
+struct GenResult {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    text: String,
+    finish_reason: &'static str,
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested without a GPU)
+// ---------------------------------------------------------------------------
+
+/// Map OpenAI chat messages onto engine `Message`s, splitting out `system`.
+pub fn map_messages(msgs: &[ChatMessage]) -> Result<(Option<String>, Vec<Message>), String> {
+    let mut system = None;
+    let mut out = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let text = m.content.as_text()?;
+        match m.role.as_str() {
+            "system" => {
+                // Last system message wins (matches common template behaviour).
+                system = Some(text);
+            }
+            "user" => out.push(Message::user(text)),
+            "assistant" => out.push(Message::assistant(text)),
+            other => return Err(format!("unsupported message role '{other}'")),
+        }
+    }
+    Ok((system, out))
+}
+
+/// Build `GenParams` from request overrides + server defaults. OpenAI has no
+/// `top_k`, so the server default is kept.
+pub fn build_params(
+    defaults: &GenParams,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    max_tokens: Option<usize>,
+    seed: Option<u64>,
+) -> GenParams {
+    GenParams {
+        temperature: temperature.unwrap_or(defaults.temperature),
+        top_k: defaults.top_k,
+        top_p: top_p.unwrap_or(defaults.top_p),
+        seed: seed.unwrap_or(defaults.seed),
+        max_tokens: max_tokens.unwrap_or(defaults.max_tokens),
+    }
+}
+
+/// Truncate `text` at the earliest occurrence of any stop string.
+pub fn apply_stops(text: &str, stops: &[String]) -> String {
+    let mut cut = text.len();
+    for s in stops {
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(p) = text.find(s.as_str()) {
+            if p < cut {
+                cut = p;
+            }
+        }
+    }
+    text[..cut].to_string()
+}
+
+/// `finish_reason`: "length" if we generated up to `max_tokens`, else "stop".
+fn finish_reason(completion_tokens: usize, max_tokens: usize) -> &'static str {
+    if max_tokens > 0 && completion_tokens >= max_tokens {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
+/// Error response in the OpenAI envelope.
+fn error(status: StatusCode, message: impl Into<String>, kind: impl Into<String>) -> Response {
+    (status, Json(ErrorResponse::new(message, kind))).into_response()
+}
+
+const INVALID: &str = "invalid_request_error";
+const SERVER: &str = "server_error";
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// `GET /v1/models` — list the loaded model.
+pub async fn models(State(state): State<AppState>) -> Json<ModelList> {
+    Json(ModelList {
+        object: "list",
+        data: vec![Model {
+            id: state.model_alias.clone(),
+            object: "model",
+            created: state.created,
+            owned_by: "tezllm",
+        }],
+    })
+}
+
+/// `POST /v1/chat/completions` — stateless chat (full history each request).
+pub async fn chat_completions(
+    State(state): State<AppState>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    if req.stream.unwrap_or(false) {
+        return error(StatusCode::NOT_IMPLEMENTED, "streaming is not supported yet", INVALID);
+    }
+    if let Some(n) = req.n {
+        if n != 1 {
+            return error(StatusCode::BAD_REQUEST, "only n=1 is supported", INVALID);
+        }
+    }
+    let (system, messages) = match map_messages(&req.messages) {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e, INVALID),
+    };
+    if messages.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "messages must not be empty", INVALID);
+    }
+
+    let prompt = chat::render(system.as_deref(), &messages);
+    let params =
+        build_params(&state.defaults, req.temperature, req.top_p, req.max_tokens, req.seed);
+    let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
+    let max_tokens = params.max_tokens;
+
+    let st = state.clone();
+    let handle = tokio::task::spawn_blocking(move || -> Result<GenResult, String> {
+        let mut guard = st.engine.lock().map_err(|_| "engine lock poisoned".to_string())?;
+        let toks = guard.tokenizer.encode(&prompt).map_err(|e| e.to_string())?;
+        if toks.is_empty() {
+            return Err("empty prompt after tokenization".to_string());
+        }
+        let stop_ids = chat::stop_token_ids(guard.tokenizer.eos());
+        let out = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
+        let text = apply_stops(&guard.tokenizer.decode(&out), &stops);
+        Ok(GenResult {
+            prompt_tokens: toks.len(),
+            completion_tokens: out.len(),
+            text,
+            finish_reason: finish_reason(out.len(), max_tokens),
+        })
+    });
+
+    match handle.await {
+        Ok(Ok(r)) => Json(ChatCompletionResponse {
+            id: gen_id("chatcmpl"),
+            object: "chat.completion",
+            created: now(),
+            model: state.model_alias.clone(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: AssistantMessage { role: "assistant", content: r.text },
+                finish_reason: r.finish_reason,
+            }],
+            usage: Usage {
+                prompt_tokens: r.prompt_tokens,
+                completion_tokens: r.completion_tokens,
+                total_tokens: r.prompt_tokens + r.completion_tokens,
+            },
+        })
+        .into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e, SERVER),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"), SERVER),
+    }
+}
+
+/// `POST /v1/completions` — legacy raw-text completions (no chat template).
+pub async fn completions(
+    State(state): State<AppState>,
+    Json(req): Json<CompletionRequest>,
+) -> Response {
+    if req.stream.unwrap_or(false) {
+        return error(StatusCode::NOT_IMPLEMENTED, "streaming is not supported yet", INVALID);
+    }
+    let prompts = req.prompt.as_vec();
+    if prompts.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "prompt must not be empty", INVALID);
+    }
+    let params =
+        build_params(&state.defaults, req.temperature, req.top_p, req.max_tokens, req.seed);
+    let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
+    let max_tokens = params.max_tokens;
+
+    let st = state.clone();
+    let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
+        let mut guard = st.engine.lock().map_err(|_| "engine lock poisoned".to_string())?;
+        let mut results = Vec::with_capacity(prompts.len());
+        for prompt in &prompts {
+            let toks = guard.tokenizer.encode(prompt).map_err(|e| e.to_string())?;
+            if toks.is_empty() {
+                return Err("empty prompt after tokenization".to_string());
+            }
+            let stop_ids = chat::stop_token_ids(guard.tokenizer.eos());
+            let out = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
+            let text = apply_stops(&guard.tokenizer.decode(&out), &stops);
+            results.push(GenResult {
+                prompt_tokens: toks.len(),
+                completion_tokens: out.len(),
+                text,
+                finish_reason: finish_reason(out.len(), max_tokens),
+            });
+        }
+        Ok(results)
+    });
+
+    match handle.await {
+        Ok(Ok(results)) => {
+            let mut total_p = 0;
+            let mut total_c = 0;
+            let choices: Vec<CompletionChoice> = results
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    total_p += r.prompt_tokens;
+                    total_c += r.completion_tokens;
+                    CompletionChoice { index: i, text: r.text, finish_reason: r.finish_reason }
+                })
+                .collect();
+            Json(CompletionResponse {
+                id: gen_id("cmpl"),
+                object: "text_completion",
+                created: now(),
+                model: state.model_alias.clone(),
+                choices,
+                usage: Usage {
+                    prompt_tokens: total_p,
+                    completion_tokens: total_c,
+                    total_tokens: total_p + total_c,
+                },
+            })
+            .into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e, SERVER),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"), SERVER),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure, no GPU)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tezllm_core::chat::Role;
+
+    fn msg(role: &str, content: &str) -> ChatMessage {
+        serde_json::from_str(&format!(r#"{{"role":"{role}","content":"{content}"}}"#)).unwrap()
+    }
+
+    #[test]
+    fn map_messages_splits_system() {
+        let msgs = vec![msg("system", "be nice"), msg("user", "hi"), msg("assistant", "hello")];
+        let (system, out) = map_messages(&msgs).unwrap();
+        assert_eq!(system.as_deref(), Some("be nice"));
+        assert_eq!(out.len(), 2);
+        assert!(matches!(out[0].role, Role::User));
+        assert!(matches!(out[1].role, Role::Assistant));
+    }
+
+    #[test]
+    fn map_messages_last_system_wins() {
+        let msgs = vec![msg("system", "a"), msg("system", "b"), msg("user", "hi")];
+        let (system, out) = map_messages(&msgs).unwrap();
+        assert_eq!(system.as_deref(), Some("b"));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn map_messages_rejects_unknown_role() {
+        let msgs = vec![msg("tool", "x")];
+        assert!(map_messages(&msgs).is_err());
+    }
+
+    #[test]
+    fn build_params_overrides_and_defaults() {
+        let d = GenParams { temperature: 0.6, top_k: 20, top_p: 0.95, seed: 7, max_tokens: 256 };
+        let p = build_params(&d, Some(0.0), None, Some(64), Some(99));
+        assert_eq!(p.temperature, 0.0);
+        assert_eq!(p.top_p, 0.95); // default kept
+        assert_eq!(p.max_tokens, 64);
+        assert_eq!(p.seed, 99);
+        assert_eq!(p.top_k, 20); // OpenAI has no top_k
+
+        let p2 = build_params(&d, None, None, None, None);
+        assert_eq!(p2.temperature, 0.6);
+        assert_eq!(p2.max_tokens, 256);
+    }
+
+    #[test]
+    fn apply_stops_truncates_at_earliest() {
+        let stops = vec!["END".to_string(), "STOP".to_string()];
+        assert_eq!(apply_stops("hello END world", &stops), "hello ");
+        assert_eq!(apply_stops("a STOP b END", &stops), "a ");
+        assert_eq!(apply_stops("no stops here", &stops), "no stops here");
+        assert_eq!(apply_stops("x", &[]), "x");
+        assert_eq!(apply_stops("x", &["".to_string()]), "x"); // empty stop ignored
+    }
+
+    #[test]
+    fn finish_reason_logic() {
+        assert_eq!(finish_reason(256, 256), "length");
+        assert_eq!(finish_reason(10, 256), "stop");
+        assert_eq!(finish_reason(0, 0), "stop");
+    }
+}

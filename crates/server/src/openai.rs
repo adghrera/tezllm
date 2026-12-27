@@ -1,0 +1,341 @@
+//! OpenAI-compatible REST API request/response types.
+//!
+//! Only the fields tezllm can honour are parsed; unknown fields (logprobs,
+//! penalties, tools, …) are ignored so existing OpenAI clients keep working.
+//! Streaming (`stream: true`) is accepted by the parser but rejected by the
+//! handlers until SSE support lands (tracked separately).
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Shared enums
+// ---------------------------------------------------------------------------
+
+/// Message content: either a plain string or a list of content parts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Content {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+impl Content {
+    /// Flatten to a single string. Non-text parts (images, …) are an error.
+    pub fn as_text(&self) -> Result<String, String> {
+        match self {
+            Content::Text(s) => Ok(s.clone()),
+            Content::Parts(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    match p.kind.as_str() {
+                        "text" => {
+                            if let Some(t) = &p.text {
+                                out.push_str(t);
+                            }
+                        }
+                        other => {
+                            return Err(format!("unsupported content part type '{other}'"))
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContentPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// `stop`: a single string or a list of strings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Stop {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Stop {
+    pub fn as_vec(&self) -> Vec<String> {
+        match self {
+            Stop::One(s) => vec![s.clone()],
+            Stop::Many(v) => v.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /v1/chat/completions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ChatCompletionRequest {
+    /// Accepted for API compatibility; a single-model server serves its loaded
+    /// model regardless, so this is parsed but not otherwise used.
+    #[allow(dead_code)]
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default, alias = "max_completion_tokens")]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub stop: Option<Stop>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub n: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: Content,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: i64,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatChoice {
+    pub index: usize,
+    pub message: AssistantMessage,
+    pub finish_reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssistantMessage {
+    pub role: &'static str,
+    pub content: String,
+}
+
+// ---------------------------------------------------------------------------
+// /v1/completions (legacy)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct CompletionRequest {
+    /// Accepted for API compatibility; see [`ChatCompletionRequest::model`].
+    #[allow(dead_code)]
+    pub model: String,
+    pub prompt: Prompt,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default, alias = "max_completion_tokens")]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub stop: Option<Stop>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// One completion per prompt; `n>1` replication is not implemented.
+    #[allow(dead_code)]
+    pub n: Option<usize>,
+}
+
+/// Legacy-completions prompt: a string or a list of strings. (Token-id prompts
+/// are not supported yet.)
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Prompt {
+    Str(String),
+    Strs(Vec<String>),
+}
+
+impl Prompt {
+    pub fn as_vec(&self) -> Vec<String> {
+        match self {
+            Prompt::Str(s) => vec![s.clone()],
+            Prompt::Strs(v) => v.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: i64,
+    pub model: String,
+    pub choices: Vec<CompletionChoice>,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompletionChoice {
+    pub index: usize,
+    pub text: String,
+    pub finish_reason: &'static str,
+}
+
+// ---------------------------------------------------------------------------
+// /v1/models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct ModelList {
+    pub object: &'static str,
+    pub data: Vec<Model>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Model {
+    pub id: String,
+    pub object: &'static str,
+    pub created: i64,
+    pub owned_by: &'static str,
+}
+
+// ---------------------------------------------------------------------------
+// Shared response pieces
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+}
+
+/// OpenAI-style error envelope: `{ "error": { message, type, code } }`.
+#[derive(Debug, Serialize)]
+pub struct ErrorResponse {
+    pub error: ErrorBody,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ErrorBody {
+    pub message: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl ErrorResponse {
+    pub fn new(message: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            error: ErrorBody { message: message.into(), kind: kind.into(), code: None },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure, no GPU)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_request_minimal() {
+        let json = r#"{
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}]
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.model, "test");
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, "user");
+        assert!(matches!(req.messages[0].content, Content::Text(ref s) if s == "hi"));
+        assert!(req.temperature.is_none());
+        assert!(req.stream.is_none());
+    }
+
+    #[test]
+    fn chat_request_full_fields() {
+        let json = r#"{
+            "model": "m", "messages": [], "temperature": 0.7, "top_p": 0.9,
+            "max_completion_tokens": 128, "stream": false, "seed": 42, "n": 1,
+            "stop": "END", "logprobs": true
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.temperature, Some(0.7));
+        assert_eq!(req.top_p, Some(0.9));
+        assert_eq!(req.max_tokens, Some(128));
+        assert_eq!(req.stream, Some(false));
+        assert_eq!(req.seed, Some(42));
+        assert_eq!(req.n, Some(1));
+        assert_eq!(req.stop.unwrap().as_vec(), vec!["END".to_string()]);
+    }
+
+    #[test]
+    fn content_parts_text() {
+        let json = r#"{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#;
+        let m: ChatMessage = serde_json::from_str(json).unwrap();
+        assert_eq!(m.content.as_text().unwrap(), "ab");
+    }
+
+    #[test]
+    fn content_parts_reject_image() {
+        let json = r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}"#;
+        let m: ChatMessage = serde_json::from_str(json).unwrap();
+        assert!(m.content.as_text().is_err());
+    }
+
+    #[test]
+    fn stop_single_and_many() {
+        let one: Stop = serde_json::from_str(r#""A""#).unwrap();
+        assert_eq!(one.as_vec(), vec!["A".to_string()]);
+        let many: Stop = serde_json::from_str(r#"["A","B"]"#).unwrap();
+        assert_eq!(many.as_vec(), vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn prompt_string_and_list() {
+        let p: Prompt = serde_json::from_str(r#""hello""#).unwrap();
+        assert_eq!(p.as_vec(), vec!["hello".to_string()]);
+        let p2: Prompt = serde_json::from_str(r#"["a","b"]"#).unwrap();
+        assert_eq!(p2.as_vec(), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn response_serializes_with_expected_shape() {
+        let resp = ChatCompletionResponse {
+            id: "chatcmpl-x".into(),
+            object: "chat.completion",
+            created: 1,
+            model: "m".into(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: AssistantMessage { role: "assistant", content: "hi".into() },
+                finish_reason: "stop",
+            }],
+            usage: Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["object"], "chat.completion");
+        assert_eq!(v["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["usage"]["total_tokens"], 3);
+    }
+
+    #[test]
+    fn error_envelope_shape() {
+        let e = ErrorResponse::new("boom", "invalid_request_error");
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["error"]["message"], "boom");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["code"].is_null());
+    }
+}

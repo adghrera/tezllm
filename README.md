@@ -6,9 +6,11 @@ tezllm loads GGUF-quantized models and runs the full transformer forward pass di
 ROCm/HIP, with **no dependency on llama.cpp or ggml**. The aim is a lightweight, high-performance
 inference engine that ultimately serves an OpenAI-compatible API on modern AMD hardware.
 
-> **Status — P0 complete.** The core forward pass and a CLI are implemented and validated
-> end-to-end against llama.cpp on Qwen3-4B (greedy output matches, coherent across prompts).
-> Builds are correctness-first; kernel performance tuning and the serving API are later phases.
+> **Status — P0 complete; P1 serving underway.** The core forward pass and a CLI are implemented
+> and validated end-to-end against llama.cpp on Qwen3-4B (greedy output matches, coherent across
+> prompts). An OpenAI-compatible serving API (`tezllm-server`) now works (non-streaming); Jinja
+> chat templates and SSE streaming are the next P1 steps. Kernel performance tuning is a later
+> phase.
 
 ## Features
 
@@ -122,6 +124,34 @@ You can also run without building first:
 cargo run --release -p tezllm-cli -- run models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --chat
 ```
 
+## Serve (OpenAI-compatible API)
+
+`tezllm-server` exposes the loaded model over an OpenAI-compatible REST API, so existing OpenAI
+SDKs and tooling work against it unchanged.
+
+```bash
+./target/release/tezllm-server models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --host 127.0.0.1 --port 8080
+```
+
+| Endpoint | Description |
+|---|---|
+| `GET /v1/models` | Lists the loaded model. |
+| `POST /v1/chat/completions` | Chat — stateless; the full `messages` history is rendered with the chat template on each request. |
+| `POST /v1/completions` | Legacy raw-text completion. |
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "Qwen3-4B-Instruct-2507-Q4_K_M",
+  "messages": [{"role": "user", "content": "The capital of France is"}],
+  "temperature": 0
+}'
+```
+
+Requests are serialised (single GPU, single model); `temperature`, `top_p`, `max_tokens`, `seed`,
+and string `stop` sequences are honoured. Streaming (`stream: true`) is **not** implemented yet
+(returns `501`) and is tracked as a follow-up.
+
 ## Architecture
 
 ```
@@ -131,6 +161,7 @@ crates/
   hip/         ROCm/HIP backend — Device/Buffer wrappers, FFI to compiled kernels, refcpu reference
   core/        inference runtime — config, weights, kv_cache, engine (forward), sampler, chat
   cli/         command-line interface (tezllm-cli)
+  server/      OpenAI-compatible HTTP serving API (tezllm-server)
 ```
 
 Per-token forward pass:
@@ -148,7 +179,8 @@ implementation was validated.
 ## Roadmap
 
 - [x] **P0** — core forward pass + CLI (Qwen3-4B), validated end-to-end against llama.cpp
-- [ ] **P1** — OpenAI-compatible serving API (`/v1/chat/completions`), Jinja chat templates
+- [ ] **P1** — OpenAI-compatible serving API — *non-streaming server done; SSE streaming + Jinja
+  chat templates remain*
 - [ ] **P2** — Glimmer 1.5 vision
 - [ ] **P3** — Qwen4-35B (multi-part model validation)
 - [ ] **P4** — kernel tuning + Radeon AI PRO R9700 (`gfx1201`)

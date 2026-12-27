@@ -16,17 +16,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 
 ## High priority
 
-### T-001 · OpenAI-compatible HTTP serving API
-
-- **Priority:** High
-- **Phase:** P1 (serving)
-- **Added:** 2026-12-26
-- **Summary:** Expose the engine over an OpenAI-compatible REST API.
-- **Description:** Implement an HTTP server (e.g. `axum`) that maps OpenAI-style requests onto
-  `Engine` / `ChatSession`. Required endpoints: `/v1/chat/completions` (streaming and
-  non-streaming), `/v1/completions`, and `/v1/models`. This is the P1 milestone and the primary
-  user-facing surface; existing OpenAI SDKs and tooling should work against tezllm unchanged.
-
 ### T-002 · Jinja chat-template support
 
 - **Priority:** High

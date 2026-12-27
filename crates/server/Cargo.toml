@@ -1,0 +1,18 @@
+[package]
+name = "tezllm-server"
+description = "OpenAI-compatible HTTP serving API for tezllm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tezllm-server"
+path = "src/main.rs"
+
+[dependencies]
+tezllm-core.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
