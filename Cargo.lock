@@ -633,6 +633,7 @@ name = "tezllm-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde_json",
  "tezllm-core",
 ]
 

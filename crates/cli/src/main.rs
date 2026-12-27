@@ -71,6 +71,46 @@ enum Cmd {
         #[arg(long, default_value = "auto")]
         device: String,
     },
+
+    /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
+    Bench {
+        /// GGUF file(s); pass every part of a split model in order.
+        #[arg(required = true)]
+        model: Vec<PathBuf>,
+
+        /// Compute backend: `auto`, `gpu`, or `cpu`.
+        #[arg(long, default_value = "auto")]
+        device: String,
+
+        /// KV cache context length (sequence positions).
+        #[arg(long, default_value_t = 2048)]
+        ctx: usize,
+
+        /// Base prompt text. Tokenized, then cycled to reach each prefill
+        /// length; also used (as-is) for the decode benchmark.
+        #[arg(long, default_value = "The capital of France is")]
+        prompt: String,
+
+        /// Comma-separated prompt lengths (in tokens) to benchmark prefill at.
+        #[arg(long, default_value = "32,128")]
+        prefill_lens: String,
+
+        /// Tokens to generate per decode-benchmark run.
+        #[arg(long, default_value_t = 64)]
+        max_tokens: usize,
+
+        /// Number of decode-benchmark repetitions (best and mean are reported).
+        #[arg(long, default_value_t = 3)]
+        iters: usize,
+
+        /// Skip the warmup generation.
+        #[arg(long)]
+        no_warmup: bool,
+
+        /// Emit machine-readable JSON on stdout instead of a human report.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() {
@@ -82,20 +122,52 @@ fn main() {
 }
 
 fn run(cli: Cli) -> tezllm_core::Result<()> {
-    let Cmd::Run {
-        model,
-        prompt,
-        chat,
-        system,
-        max_tokens,
-        temp,
-        top_k,
-        top_p,
-        seed,
-        ctx,
-        device,
-    } = cli.cmd;
+    match cli.cmd {
+        Cmd::Run {
+            model,
+            prompt,
+            chat,
+            system,
+            max_tokens,
+            temp,
+            top_k,
+            top_p,
+            seed,
+            ctx,
+            device,
+        } => run_model(
+            model, prompt, chat, system, max_tokens, temp, top_k, top_p, seed, ctx, device,
+        ),
+        Cmd::Bench {
+            model,
+            device,
+            ctx,
+            prompt,
+            prefill_lens,
+            max_tokens,
+            iters,
+            no_warmup,
+            json,
+        } => run_bench(
+            model, device, ctx, prompt, prefill_lens, max_tokens, iters, no_warmup, json,
+        ),
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn run_model(
+    model: Vec<PathBuf>,
+    prompt: Option<String>,
+    chat: bool,
+    system: Option<String>,
+    max_tokens: usize,
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    ctx: usize,
+    device: String,
+) -> tezllm_core::Result<()> {
     let params = GenParams {
         temperature: temp,
         top_k,
@@ -194,5 +266,210 @@ fn repl(session: &mut ChatSession, params: &GenParams) -> tezllm_core::Result<()
             }
         }
     }
+    Ok(())
+}
+
+/// One measured prefill run at a given prompt length.
+struct PrefillBench {
+    tokens: usize,
+    secs: f64,
+    tps: f64,
+    bw_gbs: f64,
+}
+
+/// One measured decode run.
+struct DecodeBench {
+    tokens: usize,
+    secs: f64,
+    tps: f64,
+    bw_gbs: f64,
+}
+
+/// Benchmark prefill/decode throughput and effective memory bandwidth.
+///
+/// This is the T-011 baseline tool. It loads the model once, then measures:
+/// - **prefill** tok/s at each requested prompt length. Note tezllm's prefill is
+///   a sequence of single-token forward passes (not yet a fused/batched matmul),
+///   so prefill tok/s tracks decode tok/s — the benchmark makes that visible.
+/// - **decode** tok/s over `--max-tokens` generated tokens, repeated `--iters`
+///   times (best and mean reported). The stop list is empty, so each run
+///   generates exactly `--max-tokens` tokens for a stable measurement.
+/// - **effective bandwidth** (GB/s) = weight bytes touched per second, i.e. how
+///   close the loop runs to the device memory roofline (decode reads every
+///   weight once per token, so `weight_bytes × tokens / seconds` approximates
+///   the memory traffic).
+#[allow(clippy::too_many_arguments)]
+fn run_bench(
+    model: Vec<PathBuf>,
+    device: String,
+    ctx: usize,
+    prompt: String,
+    prefill_lens: String,
+    max_tokens: usize,
+    iters: usize,
+    no_warmup: bool,
+    json: bool,
+) -> tezllm_core::Result<()> {
+    let names: Vec<String> = model.iter().map(|p| p.display().to_string()).collect();
+    eprintln!("loading {} ...", names.join(", "));
+    let t_load = Instant::now();
+    let mut engine = load_engine(&model, ctx, &device)?;
+    let load_secs = t_load.elapsed().as_secs_f64();
+    let weight_bytes = engine.weight_bytes();
+    let gib = weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+
+    let iters = iters.max(1);
+    // Greedy + deterministic; the empty stop list forces exactly max_tokens.
+    let no_stop: Vec<i32> = Vec::new();
+    let params = |max_tokens: usize| GenParams {
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 0x5EED,
+        max_tokens,
+    };
+
+    // Base prompt (encoded once); cycled to synthesize longer prefill prompts.
+    let base = engine.tokenizer.encode(&prompt)?;
+    if base.is_empty() {
+        return Err(tezllm_core::CoreError::EmptyPrompt);
+    }
+    let cycle = |n: usize| -> Vec<i32> {
+        let mut v = Vec::with_capacity(n);
+        while v.len() < n {
+            for &b in &base {
+                if v.len() == n {
+                    break;
+                }
+                v.push(b);
+            }
+        }
+        v
+    };
+
+    let mut lens: Vec<usize> = prefill_lens
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .collect();
+    if lens.is_empty() {
+        lens.push(32);
+    }
+    lens.sort_unstable();
+    lens.dedup();
+
+    // Warmup (stabilizes clocks / lazy allocator init); not measured.
+    if !no_warmup {
+        let w = cycle(16.min(ctx));
+        let _ = engine.generate(&w, &params(4), &no_stop)?;
+    }
+
+    // --- prefill: time the prompt-only phase at each length ---
+    let mut prefill = Vec::new();
+    for &n in &lens {
+        // Leave room for the single decode token `generate` appends.
+        let n = n.min(ctx.saturating_sub(1));
+        if n == 0 {
+            continue;
+        }
+        let p = cycle(n);
+        let out = engine.generate(&p, &params(1), &no_stop)?;
+        let secs = out.stats.prefill_secs;
+        prefill.push(PrefillBench {
+            tps: if secs > 0.0 { n as f64 / secs } else { 0.0 },
+            bw_gbs: if secs > 0.0 { weight_bytes as f64 * n as f64 / secs / 1e9 } else { 0.0 },
+            tokens: n,
+            secs,
+        });
+    }
+
+    // --- decode: generate max_tokens, repeated ---
+    let mut decode = Vec::new();
+    for _ in 0..iters {
+        let out = engine.generate(&base, &params(max_tokens), &no_stop)?;
+        let toks = out.stats.completion_tokens;
+        let secs = out.stats.decode_secs;
+        decode.push(DecodeBench {
+            tps: if secs > 0.0 { toks as f64 / secs } else { 0.0 },
+            bw_gbs: if secs > 0.0 { weight_bytes as f64 * toks as f64 / secs / 1e9 } else { 0.0 },
+            tokens: toks,
+            secs,
+        });
+    }
+
+    let mut best_decode = 0.0f64;
+    let mut best_bw = 0.0f64;
+    let mut sum_decode = 0.0f64;
+    for d in &decode {
+        best_decode = best_decode.max(d.tps);
+        best_bw = best_bw.max(d.bw_gbs);
+        sum_decode += d.tps;
+    }
+    let mean_decode = sum_decode / decode.len() as f64;
+
+    if json {
+        let runs = decode
+            .iter()
+            .map(|d| {
+                serde_json::json!({ "tokens": d.tokens, "secs": d.secs, "tok_s": d.tps, "bw_gbs": d.bw_gbs })
+            })
+            .collect::<Vec<_>>();
+        let pre = prefill
+            .iter()
+            .map(|p| {
+                serde_json::json!({ "tokens": p.tokens, "secs": p.secs, "tok_s": p.tps, "bw_gbs": p.bw_gbs })
+            })
+            .collect::<Vec<_>>();
+        let v = serde_json::json!({
+            "model": names,
+            "device": device,
+            "weight_gib": gib,
+            "load_secs": load_secs,
+            "prefill": pre,
+            "decode": {
+                "max_tokens": max_tokens,
+                "iters": iters,
+                "best_tok_s": best_decode,
+                "mean_tok_s": mean_decode,
+                "best_bw_gbs": best_bw,
+                "runs": runs,
+            },
+        });
+        let s = serde_json::to_string_pretty(&v)
+            .map_err(|e| tezllm_core::CoreError::Config(format!("json: {e}")))?;
+        println!("{s}");
+        return Ok(());
+    }
+
+    println!(
+        "tezllm bench — {} ({:.2} GiB weights, loaded in {:.1}s)",
+        names.join(", "),
+        gib,
+        load_secs
+    );
+    println!();
+    println!("prefill (single-token forward per prompt token; not yet fused):");
+    for p in &prefill {
+        println!(
+            "  {:>5} tok  {:8.2}s  {:8.1} tok/s  {:6.1} GB/s",
+            p.tokens, p.secs, p.tps, p.bw_gbs
+        );
+    }
+    println!();
+    println!("decode (greedy, {max_tokens} tokens × {iters} iters):");
+    for (i, d) in decode.iter().enumerate() {
+        println!(
+            "  run {}: {:>4} tok  {:8.2}s  {:8.1} tok/s  {:6.1} GB/s",
+            i + 1,
+            d.tokens,
+            d.secs,
+            d.tps,
+            d.bw_gbs
+        );
+    }
+    println!(
+        "  best {:.1} tok/s | mean {:.1} tok/s | peak {:.1} GB/s effective",
+        best_decode, mean_decode, best_bw
+    );
     Ok(())
 }
