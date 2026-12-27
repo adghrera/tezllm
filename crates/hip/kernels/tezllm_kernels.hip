@@ -999,16 +999,23 @@ TEZLLM_DEV float generic_warp_row_acc(const uint8_t* __restrict__ wrow,
 
 __global__ void gemv_multi_warp_kernel(const GemvMultiDesc* __restrict__ descs,
                                        const int* __restrict__ row_cum,
-                                       int total_rows) {
+                                       int n_groups, int total_rows) {
     int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
+    // Stage descriptors + prefix-sum in shared memory once per block: every
+    // warp then scans smem instead of re-reading global descriptors.
+    __shared__ GemvMultiDesc sdescs[32];
+    __shared__ int scum[33];
+    if (threadIdx.x < n_groups) sdescs[threadIdx.x] = descs[threadIdx.x];
+    if (threadIdx.x <= n_groups) scum[threadIdx.x] = row_cum[threadIdx.x];
+    __syncthreads();
     if (warp >= total_rows) return;
-    // Locate this warp's group: row_cum is the prefix sum of per-group rows and
-    // n_groups is small (<= ~20), so a linear scan is cheaper than a search.
+    // Locate this warp's group: row_cum is the prefix sum of per-group rows
+    // and n_groups is small (<= ~20), so a linear scan is cheaper than a search.
     int g = 0;
-    while (row_cum[g + 1] <= warp) ++g;
-    GemvMultiDesc d = descs[g];
-    int local = warp - row_cum[g];
+    while (scum[g + 1] <= warp) ++g;
+    GemvMultiDesc d = sdescs[g];
+    int local = warp - scum[g];
     const uint8_t* wrow = d.w + (long long)local * d.row_bytes;
     const float* x = d.x;
     bool xal = (reinterpret_cast<uintptr_t>(x) & 15) == 0;  // 16B for float4/2
@@ -1668,10 +1675,9 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
 // kernel launch replaces up to ~20 same-input GEMVs.
 int32_t tezllm_gemv_multi(const GemvMultiDesc* descs, const int* row_cum,
                           int32_t n_groups, int32_t total_rows) {
-    (void)n_groups;  // the kernel scans row_cum; n_groups is implicit
     if (total_rows <= 0) return 0;
     dim3 grid((unsigned)((total_rows + 7) / 8)), block(256);
-    gemv_multi_warp_kernel<<<grid, block>>>(descs, row_cum, total_rows);
+    gemv_multi_warp_kernel<<<grid, block>>>(descs, row_cum, n_groups, total_rows);
     return launch_ok();
 }
 
