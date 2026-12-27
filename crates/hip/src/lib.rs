@@ -327,9 +327,11 @@ pub mod refcpu {
     pub const F32: i32 = 0;
     pub const F16: i32 = 1;
     pub const Q4_0: i32 = 2;
+    pub const Q5_K: i32 = 13;
     pub const Q8_0: i32 = 8;
     pub const Q4_K: i32 = 12;
     pub const Q6_K: i32 = 14;
+    pub const IQ4_NL: i32 = 20;
     pub const BF16: i32 = 30;
 
     /// Bytes per row of `cols` elements in `dtype`.
@@ -341,9 +343,17 @@ pub mod refcpu {
                 assert_eq!(cols % 32, 0, "Q4_0/Q8_0 rows must be multiples of 32");
                 cols / 32 * if dtype == Q4_0 { 18 } else { 34 }
             }
-            Q4_K | Q6_K => {
+            IQ4_NL => {
+                assert_eq!(cols % 32, 0, "IQ4_NL rows must be multiples of 32");
+                cols / 32 * 18
+            }
+            Q4_K | Q6_K | Q5_K => {
                 assert_eq!(cols % 256, 0, "K-quants rows must be multiples of 256");
-                cols / 256 * if dtype == Q4_K { 144 } else { 210 }
+                cols / 256 * match dtype {
+                    Q4_K => 144,
+                    Q5_K => 176,
+                    _ => 210,
+                }
             }
             other => panic!("unsupported dtype {other}"),
         })
@@ -417,6 +427,51 @@ pub mod refcpu {
                 let high = (qh[n * 32 + l] >> (2 * g)) & 3;
                 let q = (low | (high << 4)) as i32 - 32;
                 d * sc[n * 8 + is + 2 * g] as i8 as f32 * q as f32
+            }
+            IQ4_NL => {
+                // 32-value non-linear 4-bit block: fp16 `d` + 16 packed-nibble
+                // bytes. Byte j holds the low nibble for value j and the high
+                // nibble for value j+16; each indexes a 16-entry lattice.
+                const LATTICE: [i32; 16] = [
+                    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+                ];
+                let b = i / 32;
+                let r = i % 32;
+                let blk = &row[b * 18..];
+                let d = fp16_at(blk, 0);
+                let byte = blk[2 + (r % 16)];
+                let nib = if r < 16 { byte & 0xF } else { byte >> 4 };
+                d * LATTICE[nib as usize] as f32
+            }
+            Q5_K => {
+                // 256-value super-block: d, dmin, 12 packed scale bytes, then
+                // qh[32] (5th bit) and qs[128] (low 4 bits). Same scale/min
+                // unpack as Q4_K. Each 64-value group reuses one qs[32] span:
+                // the low nibbles feed the even 32-value sub-block, the high
+                // nibbles the odd one; the 5th bit comes from qh[l] bit 2g /
+                // 2g+1 (g = sub-block pair). Values are unsigned 0..31.
+                let b = i / 256;
+                let r = i % 256;
+                let blk = &row[b * 176..];
+                let d = fp16_at(blk, 0);
+                let dmin = fp16_at(blk, 2);
+                let (sc, qh, ql) = (&blk[4..16], &blk[16..48], &blk[48..176]);
+                let sb = r / 32; // sub-block 0..7
+                let (s, m) = if sb < 4 {
+                    (sc[sb] & 63, sc[sb + 4] & 63)
+                } else {
+                    (
+                        (sc[sb + 4] & 0xF) | ((sc[sb - 4] >> 6) << 4),
+                        (sc[sb + 4] >> 4) | ((sc[sb] >> 6) << 4),
+                    )
+                };
+                let l = r % 32;
+                let g = sb / 2;
+                let ql_byte = ql[g * 32 + l];
+                let bit = (qh[l] >> (2 * g + (sb & 1))) & 1;
+                let q = (if sb & 1 == 0 { ql_byte & 0xF } else { ql_byte >> 4 })
+                    + if bit == 1 { 16 } else { 0 };
+                d * s as f32 * q as f32 - dmin * m as f32
             }
             other => panic!("unsupported dtype {other}"),
         }
@@ -548,6 +603,46 @@ mod tests {
             other => panic!("unsupported dtype {other}"),
         }
         out
+    }
+
+    #[test]
+    fn iq4_nl_dequant_matches_lattice() {
+        // One 32-value IQ4_NL block: fp16 d = 2.0, then 16 packed-nibble
+        // bytes. qs[0] = 0x21 -> low nibble 1 (value 0), high nibble 2
+        // (value 16). Lattice = [-127,-104,-83,...]; value = d * lattice[nib].
+        let mut row = vec![0u8; 18];
+        row[0..2].copy_from_slice(&f16::from_f32(2.0).to_le_bytes());
+        row[2] = 0x21;
+        assert_eq!(refcpu::dequant_at(refcpu::IQ4_NL, &row, 0), 2.0 * -104.0);
+        assert_eq!(refcpu::dequant_at(refcpu::IQ4_NL, &row, 16), 2.0 * -83.0);
+        // value 1 -> qs[1] = 0 -> nibble 0 -> lattice[0] = -127
+        assert_eq!(refcpu::dequant_at(refcpu::IQ4_NL, &row, 1), 2.0 * -127.0);
+        assert_eq!(refcpu::row_bytes(refcpu::IQ4_NL, 2048).unwrap(), 2048 / 32 * 18);
+    }
+
+    #[test]
+    fn q5_k_dequant_matches_spec() {
+        // Minimal 256-value block: d = 1, dmin = 0 (no min term), scales
+        // sc[0] = 5 (sub-block 0), sc[1] = 4 (sub-block 1); qh[0] = 0x03
+        // (5th bit set for both sb0 bit0 and sb1 bit1); qs[0] = 0x72 (low
+        // nibble 2, high nibble 7).
+        let mut row = vec![0u8; 176];
+        row[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        row[2..4].copy_from_slice(&f16::from_f32(0.0).to_le_bytes());
+        row[4] = 5;     // sc[0] -> s for sub-block 0
+        row[5] = 4;     // sc[1] -> s for sub-block 1
+        row[16] = 0x03; // qh[0]
+        row[48] = 0x72; // qs[0]
+        // sb0 (even -> low nibble), g=0, 5th bit = (qh[0]>>0)&1 = 1:
+        //   q = 2 + 16 = 18, val = 1*5*18 = 90
+        assert_eq!(refcpu::dequant_at(refcpu::Q5_K, &row, 0), 90.0);
+        // sb1 (odd -> high nibble), g=0, 5th bit = (qh[0]>>1)&1 = 1:
+        //   q = 7 + 16 = 23, val = 1*4*23 = 92
+        assert_eq!(refcpu::dequant_at(refcpu::Q5_K, &row, 32), 92.0);
+        // same with the 5th bit clear: q = 2, val = 1*5*2 = 10
+        row[16] = 0x00;
+        assert_eq!(refcpu::dequant_at(refcpu::Q5_K, &row, 0), 10.0);
+        assert_eq!(refcpu::row_bytes(refcpu::Q5_K, 512).unwrap(), 512 / 256 * 176);
     }
 
     #[test]
