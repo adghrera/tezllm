@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use crate::qwen4::weights::{HostTensor, Qwen4Weights};
+use crate::qwen4::weights::{GemvReq, HostTensor, Qwen4Weights};
 use crate::qwen4_config::Qwen4Config;
 use crate::{CoreError, Result};
 
@@ -360,13 +360,19 @@ impl Qwen4Forward {
         let d_inner = n_v_heads * d_state; // 4096
         let conv_channels = d_state * n_k_heads * 2 + d_inner; // 8192
 
-        // qkvz = attn_qkv_gate @ x  →  qkv [8192] + z [4096]
-        let qkvz = layer.attn_qkv_gate.as_ref().unwrap().gemv(x);
+        // qkvz = attn_qkv_gate @ x and ba = ssm_beta_alpha @ x share the input
+        // x → one batched launch (both Q8_0; the multi-kernel dispatches per row).
+        let qkvz_t = layer.attn_qkv_gate.as_ref().unwrap();
+        let ba_t = layer.ssm_beta_alpha.as_ref().unwrap();
+        let batched = self
+            .w
+            .gemv_batch(&[GemvReq::full(qkvz_t), GemvReq::full(ba_t)], &[x, x])?;
+        let qkvz = &batched[0];
+        let ba = &batched[1];
         let qkv_mixed = &qkvz[..conv_channels]; // 8192
         let z = &qkvz[conv_channels..]; // 4096
 
         // beta / alpha from ssm_beta_alpha [64, 2048]
-        let ba = layer.ssm_beta_alpha.as_ref().unwrap().gemv(x);
         let mut beta = vec![0.0f32; n_v_heads];
         let mut gate = vec![0.0f32; n_v_heads];
         for j in 0..n_v_heads {
@@ -492,10 +498,17 @@ impl Qwen4Forward {
         let head_dim = cfg.head_dim; // 256
         let kv_dim = n_head_kv * head_dim;
 
-        // q (gated: 2*head_dim per head), k, v
-        let q_full = layer.attn_q.as_ref().unwrap().gemv(x); // [n_head * 2 * head_dim]
-        let k_cur = layer.attn_k.as_ref().unwrap().gemv(x); // [kv_dim]
-        let v_cur = layer.attn_v.as_ref().unwrap().gemv(x); // [kv_dim]
+        // q (gated: 2*head_dim per head), k, v all share the input x → one
+        // batched launch (all Q8_0).
+        let q_t = layer.attn_q.as_ref().unwrap();
+        let k_t = layer.attn_k.as_ref().unwrap();
+        let v_t = layer.attn_v.as_ref().unwrap();
+        let qkv = self
+            .w
+            .gemv_batch(&[GemvReq::full(q_t), GemvReq::full(k_t), GemvReq::full(v_t)], &[x, x, x])?;
+        let q_full = &qkv[0]; // [n_head * 2 * head_dim]
+        let k_cur = &qkv[1]; // [kv_dim]
+        let v_cur = &qkv[2]; // [kv_dim]
 
         // per-head q norm (rms over head_dim) on the query half; gate is the
         // second half. The norm weight is shared across heads ([head_dim]).
@@ -619,32 +632,62 @@ impl Qwen4Forward {
         dump.dump(&format!("{il}.moe_topk"), &top.iter().map(|&x| x as f32).collect::<Vec<f32>>());
         dump.dump(&format!("{il}.moe_weights"), &weights);
 
-        // per-expert: down @ (silu(gate @ x) * (up @ x))
-        let mut moe_out = vec![0.0f32; e];
+        // Batch every expert gate/up GEMV: 8 experts × (gate, up) + shared
+        // (gate, up) = 18 groups, all consuming the same input x → one launch.
         let gate_experts = &layer.ffn_gate_exps;
         let up_experts = &layer.ffn_up_exps;
         let down_experts = &layer.ffn_down_exps;
         let ff = cfg.expert_ffn; // 512
-        for (slot, &e_id) in top.iter().enumerate() {
+        let mut gu_reqs: Vec<GemvReq> = Vec::with_capacity(2 * n_used + 2);
+        for &e_id in top.iter() {
+            gu_reqs.push(GemvReq { t: gate_experts, r0: e_id * ff, r1: (e_id + 1) * ff });
+            gu_reqs.push(GemvReq { t: up_experts, r0: e_id * ff, r1: (e_id + 1) * ff });
+        }
+        gu_reqs.push(GemvReq::full(&layer.ffn_gate_shexp));
+        gu_reqs.push(GemvReq::full(&layer.ffn_up_shexp));
+        let gu_xs: Vec<&[f32]> = std::iter::repeat(x).take(gu_reqs.len()).collect();
+        let gu = self.w.gemv_batch(&gu_reqs, &gu_xs)?;
+
+        // per-expert activation: silu(gate) * up (8 experts, then shared last).
+        let mut acts: Vec<Vec<f32>> = Vec::with_capacity(n_used + 1);
+        for slot in 0..n_used {
+            let g = &gu[2 * slot];
+            let u = &gu[2 * slot + 1];
+            acts.push(g.iter().zip(u.iter()).map(|(&gi, &ui)| silu(gi) * ui).collect());
+        }
+        acts.push(
+            gu[2 * n_used]
+                .iter()
+                .zip(gu[2 * n_used + 1].iter())
+                .map(|(&gi, &ui)| silu(gi) * ui)
+                .collect(),
+        );
+
+        // Batch every down GEMV: 8 experts × down + shared down = 9 groups,
+        // each consuming its own activation → one launch (per-group inputs).
+        let mut dn_reqs: Vec<GemvReq> = Vec::with_capacity(n_used + 1);
+        for slot in 0..n_used {
+            let e_id = top[slot];
+            dn_reqs.push(GemvReq { t: down_experts, r0: e_id * e, r1: (e_id + 1) * e });
+        }
+        dn_reqs.push(GemvReq::full(&layer.ffn_down_shexp));
+        let dn_xs: Vec<&[f32]> = acts.iter().map(|a| a.as_slice()).collect();
+        let downs = self.w.gemv_batch(&dn_reqs, &dn_xs)?;
+
+        // weighted accumulate over the selected experts.
+        let mut moe_out = vec![0.0f32; e];
+        for slot in 0..n_used {
             let wgt = weights[slot];
-            let g = gate_experts.gemv_rows(e_id * ff, (e_id + 1) * ff, x); // [512]
-            let u = up_experts.gemv_rows(e_id * ff, (e_id + 1) * ff, x); // [512]
-            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&gi, &ui)| silu(gi) * ui).collect();
-            let down = down_experts.gemv_rows(e_id * e, (e_id + 1) * e, &act); // [2048]
+            let down = &downs[slot];
             for i in 0..e {
                 moe_out[i] += wgt * down[i];
             }
         }
 
-        // shared expert: down_shexp @ (silu(gate_shexp @ x) * (up_shexp @ x))
-        let sg = layer.ffn_gate_shexp.gemv(x); // [512]
-        let su = layer.ffn_up_shexp.gemv(x); // [512]
-        let sact: Vec<f32> = sg.iter().zip(su.iter()).map(|(&gi, &ui)| silu(gi) * ui).collect();
-        let shared = layer.ffn_down_shexp.gemv(&sact); // [2048]
-        // shared gate: sigmoid(ffn_gate_inp_shexp @ x)
+        // shared expert: down_shexp @ sact, gated by sigmoid(ffn_gate_inp_shexp @ x)
         let shared_gate = sigmoid(dot(&layer.ffn_gate_inp_shexp, x));
         dump.dump(&format!("{il}.shared_gate"), &[shared_gate]);
-
+        let shared = &downs[n_used];
         for i in 0..e {
             moe_out[i] += shared[i] * shared_gate;
         }
@@ -702,11 +745,16 @@ impl Qwen4Forward {
             emb[h * ple_dim..(h + 1) * ple_dim].copy_from_slice(&r);
         }
 
-        // --- key / value projections ---
-        let key = layer.ple_key.as_ref().unwrap().gemv(&emb); // [hc_dim]
-        let value = layer.ple_value.as_ref().unwrap().gemv(&emb); // [e]
-        dump.dump(&format!("{il}.ple_key_proj"), &key);
-        dump.dump(&format!("{il}.ple_value_proj"), &value);
+        // --- key / value projections (share emb → one batched launch) ---
+        let key_t = layer.ple_key.as_ref().unwrap();
+        let value_t = layer.ple_value.as_ref().unwrap();
+        let kv = self
+            .w
+            .gemv_batch(&[GemvReq::full(key_t), GemvReq::full(value_t)], &[&emb, &emb])?;
+        let key = &kv[0]; // [hc_dim]
+        let value = &kv[1]; // [e]
+        dump.dump(&format!("{il}.ple_key_proj"), key);
+        dump.dump(&format!("{il}.ple_value_proj"), value);
 
         // grouped norms (per stream, * norm weight)
         let grouped = |x: &[f32], w: &[f32]| -> Vec<f32> {
@@ -717,7 +765,7 @@ impl Qwen4Forward {
             }
             t
         };
-        let key_n = grouped(&key, layer.ple_norm_key.as_ref().unwrap());
+        let key_n = grouped(key, layer.ple_norm_key.as_ref().unwrap());
         let query = grouped(res_hc, layer.ple_norm_query.as_ref().unwrap());
         dump.dump(&format!("{il}.ple_key_norm"), &key_n);
         dump.dump(&format!("{il}.ple_query_norm"), &query);

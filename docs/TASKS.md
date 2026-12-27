@@ -151,6 +151,26 @@ Unless told otherwise, work the highest-priority incomplete task first.
    **Remaining:** kill the ~1400 per-token GEMV round trips (redundant per-launch sync; batch
    GEMVs sharing an input into one launch), then move non-GEMV ops on-device - the path to the
    ~170-180 GB/s that 100 tok/s needs. Engine integration (CLI/chat) still pending.
+- **Note (2026-12-27, part 4):** *Multi-GEMV batching landed — hybrid GPU 10.7 → 13.3–13.4 tok/s;
+   the launch-structure chapter is closed, the on-device port is the remaining path to 100 tok/s.*
+   Dropped the redundant per-launch `Device::synchronize()` in `gpu_gemv` (the next synchronous
+   `hipMemcpy` already orders the kernel; ~9% win) and added a **multi-GEMV kernel**
+   (`gemv_multi_warp_kernel` + `GemvMultiDesc` + a row prefix-sum) that runs several independent
+   GEMV groups in one launch — the verified single-kernel fast paths (Q8_0/Q4_K/Q6_K warp-per-row)
+   duplicated in, generic warp-per-row dequant for the rest. New `Qwen4Weights::gemv_batch`
+   (persistent buffers, shared-x dedup, `TEZLLM_DEBUG_BATCH`-gated debug) + `forward.rs` batch every
+   independent group (SSM qkvz+ba, attn q/k/v, MoE gu+downs, PLE key+value); the router, 4 hc GEMVs,
+   block-out, head stay singles. **13.3–13.4 tok/s (64-tok steady, best/mean of 3)**, decode tokens
+   identical to the CPU oracle, prefill top-1 "Paris". First integration faulted (HIP 700, illegal
+   access): `row_cum` built as per-group counts instead of a prefix sum → the kernel's group scan ran
+   away past the last group → garbage descriptors; fixed, isolated via `examples/q4_batch_probe`,
+   locked in by `gemv_batch_uneven_groups_match_cpu` (reintroducing the bug reproduces the fault).
+   **Bottleneck now proven structural:** 13.3 tok/s ⇒ ~24 GB/s effective (~10% of the 240 GB/s
+   roofline) while an isolated Q8_0 GEMV hits 388 GB/s — the GPU idles ~85–90% of each token on
+   host↔device round trips + CPU-side SSM/attention/MoE/hyperconn/PLE. **Remaining for 100 tok/s:
+   the full on-device port** (SSM scan, conv1d, indexer/attn, MoE dispatch, hyperconn, PLE, HIP
+   graphs) — the multi-day core; engine integration (CLI/chat) also pending. 74 workspace tests +
+   7/7 `tezllm-hip --ignored` + the new regression test + 2 e2e (Qwen3-4B) all pass.
 
 ---
 

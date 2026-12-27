@@ -612,6 +612,193 @@ __global__ void gemv_q8_0_warp_kernel(const uint8_t* __restrict__ W,
 }
 
 // ---------------------------------------------------------------------------
+// Multi-GEMV: many independent row-blocks that SHARE one input vector x, in a
+// single launch. Each warp still owns one output row; a small device array of
+// per-group descriptors (weight base, per-group x, output base, rows/cols/
+// mode/row_bytes) plus a row prefix-sum tells each warp which group — and thus
+// which weight row, input, and dtype — it belongs to. This collapses the many
+// same-input GEMVs of one forward level (SSM qkvz+beta_alpha, full-attn
+// q+k+v, MoE 16 expert gate/up + 2 shared, the 9 expert+shared downs with
+// per-group activations) from ~24 launches to 1, which is the dominant win on
+// this APU where per-launch host<->device round trips, not bandwidth, bound
+// decode. The fast per-dtype row loops below are exact mirrors of the
+// single-matrix warp kernels above (kept separate so those stay untouched);
+// every other dtype falls back to a lane-strided dequant_at loop.
+// Requires: x 16B-aligned for the fast paths (hipMalloc buffers are 256B);
+// cols%128 (Q8_0) / cols%256 (Q4_K/Q6_K) for the fast paths, else generic.
+// ---------------------------------------------------------------------------
+struct GemvMultiDesc {
+    const uint8_t* w;   // device: row-major quantized weights for this group
+    const float*   x;   // device: this group's input (cols floats)
+    float*         y;   // device: this group's output (rows floats)
+    long long row_bytes;
+    int rows;
+    int cols;
+    int mode;      // MODE_* (internal dtype code)
+    int n_blocks;  // cols/256 for K-quants, else 0
+};
+
+TEZLLM_DEV __forceinline__ float q8_warp_row_acc(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int cols, int lane) {
+    float acc = 0.f;
+    int n_iter = cols >> 7;
+    for (int it = 0; it < n_iter; ++it) {
+        int v0 = (it << 7) + (lane << 2);
+        int b = v0 >> 5;
+        int r0 = v0 & 31;
+        const uint8_t* blk = wrow + (long long)b * 34;
+        float d = fp16_to_fp32(*(const uint16_t*)blk);
+        uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
+        uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
+        float4 xv = *reinterpret_cast<const float4*>(x + v0);
+        acc = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc);
+        acc = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc);
+        acc = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc);
+        acc = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc);
+    }
+    return acc;
+}
+
+TEZLLM_DEV __forceinline__ float q4k_warp_row_acc(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int n_blocks, int lane) {
+    int m = lane;
+    int g = m >> 3;
+    int b4 = (m & 7) << 2;
+    float acc = 0.f;
+    for (int sb = 0; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 144;
+        uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
+        uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+        uint32_t s0 = *reinterpret_cast<const uint32_t*>(blk + 4);
+        uint32_t s1 = *reinterpret_cast<const uint32_t*>(blk + 8);
+        uint32_t s2 = *reinterpret_cast<const uint32_t*>(blk + 12);
+        float d = fp16_to_fp32((uint16_t)(hd & 0xFFFF));
+        float dmin = fp16_to_fp32((uint16_t)(hd >> 16));
+        int j0 = g << 1;
+        auto byteat = [&](int j) -> uint8_t {
+            uint32_t w = j < 4 ? s0 : (j < 8 ? s1 : s2);
+            return (uint8_t)(w >> (8 * (j & 3)));
+        };
+        uint8_t sj0 = byteat(j0), sj1 = byteat(j0 + 1);
+        uint8_t sm0 = byteat(j0 + 4), sm1 = byteat(j0 + 5);
+        float A0, B0, A1, B1;
+        if (j0 < 4) {
+            A0 = d * (float)(sj0 & 63);  B0 = dmin * (float)(sm0 & 63);
+            A1 = d * (float)(sj1 & 63);  B1 = dmin * (float)(sm1 & 63);
+        } else {
+            A0 = d * (float)((sm0 & 0xF) | ((byteat(j0 - 4) >> 6) << 4));
+            B0 = dmin * (float)((sm0 >> 4) | ((sj0 >> 6) << 4));
+            A1 = d * (float)((sm1 & 0xF) | ((byteat(j0 - 3) >> 6) << 4));
+            B1 = dmin * (float)((sm1 >> 4) | ((sj1 >> 6) << 4));
+        }
+        int r = sb * 256 + (g << 6) + b4;
+        float4 xl = *reinterpret_cast<const float4*>(x + r);
+        float4 xh = *reinterpret_cast<const float4*>(x + r + 32);
+        acc = fmaf(fmaf(A0, (float)(u & 0xFu),         -B0), xl.x, acc);
+        acc = fmaf(fmaf(A0, (float)((u >> 8)  & 0xFu), -B0), xl.y, acc);
+        acc = fmaf(fmaf(A0, (float)((u >> 16) & 0xFu), -B0), xl.z, acc);
+        acc = fmaf(fmaf(A0, (float)((u >> 24) & 0xFu), -B0), xl.w, acc);
+        acc = fmaf(fmaf(A1, (float)((u >> 4)  & 0xFu), -B1), xh.x, acc);
+        acc = fmaf(fmaf(A1, (float)((u >> 12) & 0xFu), -B1), xh.y, acc);
+        acc = fmaf(fmaf(A1, (float)((u >> 20) & 0xFu), -B1), xh.z, acc);
+        acc = fmaf(fmaf(A1, (float)(u >> 28),          -B1), xh.w, acc);
+    }
+    return acc;
+}
+
+TEZLLM_DEV __forceinline__ float q6k_warp_row_acc(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int n_blocks, int lane) {
+    float acc = 0.f;
+    for (int sb = 0; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 210;
+        uint16_t sc[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) sc[i] = *(const uint16_t*)(blk + 192 + i);
+        float d = fp16_to_fp32(*(const uint16_t*)(blk + 208));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int c = lane + 32 * k;
+            int n = c >> 6, g = (c >> 4) & 3, m = c & 15, l = m << 1;
+            uint16_t ql = *(const uint16_t*)(blk + n*64 + l + ((g & 1) ? 32 : 0));
+            uint16_t qh = *(const uint16_t*)(blk + 128 + n*32 + l);
+            int v_off = n*128 + (g << 5) + l;
+            float2 xv = *reinterpret_cast<const float2*>(x + sb*256 + v_off);
+            int p_idx = n*8 + (m >> 3) + (g << 1);
+            float P = d * (float)(int8_t)(sc[p_idx] & 0xFF);
+            int sh = 2 * g;
+            bool low = g < 2;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint32_t qb = (ql >> (8*j)) & 0xFF;
+                uint32_t hb = (qh >> (8*j + sh)) & 3;
+                int q6 = (int)((low ? (qb & 0xF) : (qb >> 4)) | (hb << 4)) - 32;
+                acc = fmaf(P * (float)q6, j == 0 ? xv.x : xv.y, acc);
+            }
+        }
+    }
+    return acc;
+}
+
+// Lane-strided generic row: each of the 32 lanes accumulates cols/32 values
+// (i = lane, lane+32, …) with per-element dequant. Correct for every dtype and
+// any cols/alignment; slower than the fast paths, so only used when a group's
+// dtype has no warp fast path (Q5_K, BF16, …) or x is unaligned.
+template <int MODE>
+TEZLLM_DEV float generic_warp_row_acc(const uint8_t* __restrict__ wrow,
+                                      const float* __restrict__ x, int cols,
+                                      int lane) {
+    float acc = 0.f;
+    for (int i = lane; i < cols; i += 32)
+        acc = fmaf(dequant_at<MODE>(wrow, i), x[i], acc);
+    return acc;
+}
+
+__global__ void gemv_multi_warp_kernel(const GemvMultiDesc* __restrict__ descs,
+                                       const int* __restrict__ row_cum,
+                                       int total_rows) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= total_rows) return;
+    // Locate this warp's group: row_cum is the prefix sum of per-group rows and
+    // n_groups is small (<= ~20), so a linear scan is cheaper than a search.
+    int g = 0;
+    while (row_cum[g + 1] <= warp) ++g;
+    GemvMultiDesc d = descs[g];
+    int local = warp - row_cum[g];
+    const uint8_t* wrow = d.w + (long long)local * d.row_bytes;
+    const float* x = d.x;
+    bool xal = (reinterpret_cast<uintptr_t>(x) & 15) == 0;  // 16B for float4/2
+    float acc = 0.f;
+    if (d.mode == MODE_Q8_0 && (d.cols & 127) == 0 && xal) {
+        acc = q8_warp_row_acc(wrow, x, d.cols, lane);
+    } else if (d.mode == MODE_Q4_K && (d.cols & 255) == 0 && xal) {
+        acc = q4k_warp_row_acc(wrow, x, d.n_blocks, lane);
+    } else if (d.mode == MODE_Q6_K && (d.cols & 255) == 0 && xal) {
+        acc = q6k_warp_row_acc(wrow, x, d.n_blocks, lane);
+    } else {
+        switch (d.mode) {
+            case MODE_F32:    acc = generic_warp_row_acc<MODE_F32>(wrow, x, d.cols, lane); break;
+            case MODE_F16:    acc = generic_warp_row_acc<MODE_F16>(wrow, x, d.cols, lane); break;
+            case MODE_BF16:   acc = generic_warp_row_acc<MODE_BF16>(wrow, x, d.cols, lane); break;
+            case MODE_Q4_0:   acc = generic_warp_row_acc<MODE_Q4_0>(wrow, x, d.cols, lane); break;
+            case MODE_Q8_0:   acc = generic_warp_row_acc<MODE_Q8_0>(wrow, x, d.cols, lane); break;
+            case MODE_Q4_K:   acc = generic_warp_row_acc<MODE_Q4_K>(wrow, x, d.cols, lane); break;
+            case MODE_Q5_K:   acc = generic_warp_row_acc<MODE_Q5_K>(wrow, x, d.cols, lane); break;
+            case MODE_Q6_K:   acc = generic_warp_row_acc<MODE_Q6_K>(wrow, x, d.cols, lane); break;
+            case MODE_IQ4_NL: acc = generic_warp_row_acc<MODE_IQ4_NL>(wrow, x, d.cols, lane); break;
+            default:          acc = 0.f; break;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+    if (lane == 0) d.y[local] = acc;
+}
+
+// ---------------------------------------------------------------------------
 // embedding gather: out[0..cols) = dequant(table[token])
 // ---------------------------------------------------------------------------
 template <int MODE>
@@ -839,6 +1026,19 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
         case MODE_Q5_K: gemv_kernel<MODE_Q5_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
         case MODE_IQ4_NL: gemv_kernel<MODE_IQ4_NL><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
     }
+    return launch_ok();
+}
+
+// Batched GEMV: `total_rows` output rows spread over `n_groups` descriptor
+// entries (row_cum is the prefix sum, row_cum[n_groups] == total_rows). All
+// groups share nothing but the launch; each carries its own x/y/weight. One
+// kernel launch replaces up to ~20 same-input GEMVs.
+int32_t tezllm_gemv_multi(const GemvMultiDesc* descs, const int* row_cum,
+                          int32_t n_groups, int32_t total_rows) {
+    (void)n_groups;  // the kernel scans row_cum; n_groups is implicit
+    if (total_rows <= 0) return 0;
+    dim3 grid((unsigned)((total_rows + 7) / 8)), block(256);
+    gemv_multi_warp_kernel<<<grid, block>>>(descs, row_cum, total_rows);
     return launch_ok();
 }
 

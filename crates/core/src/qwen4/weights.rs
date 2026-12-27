@@ -6,10 +6,11 @@
 //! are stored as the equivalent 2-D matrix (leading dims collapsed into rows),
 //! which is exactly their contiguous byte layout.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 use tezllm_gguf::{GGUFType, GgufFile};
-use tezllm_hip::{refcpu, Buffer, Device};
+use tezllm_hip::{gemv_mode_of, GemvMultiDesc, refcpu, Buffer};
 
 use crate::weights::hip_dtype;
 use crate::{CoreError, Result};
@@ -113,6 +114,11 @@ impl HostTensor {
     /// into the scratch input, launch the kernel over the row slice, then copy
     /// the `r1-r0` outputs back. The weight base is offset by `r0*rb` so the
     /// kernel's per-row addressing matches a standalone `[r1-r0, cols]` matrix.
+    ///
+    /// No explicit `Device::synchronize()`: both copies are synchronous
+    /// `hipMemcpy` on the default stream, so the H2D copy is ordered before the
+    /// kernel and the D2H copy after it — a pipeline drain per launch (~1400
+    /// launches/token) would cost more than the kernels themselves.
     fn gpu_gemv(&self, g: &GpuTensor, r0: usize, r1: usize, x: &[f32]) -> Vec<f32> {
         let rows = r1 - r0;
         let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
@@ -125,7 +131,6 @@ impl HostTensor {
             )
         }
         .expect("gpu gemv: launch");
-        Device::synchronize().expect("gpu gemv: sync");
         let yb = g.y.download_partial(rows * 4).expect("gpu gemv: download y");
         bytes_to_f32_slice(&yb)
     }
@@ -352,6 +357,37 @@ impl Q4Head {
     }
 }
 
+/// Persistent device buffers for [`Qwen4Weights::gemv_batch`], allocated once
+/// on first use and reused across every batch (contents overwritten per call).
+struct BatchBufs {
+    /// Concatenated (deduplicated) batch inputs, `MAX_BATCH_X` floats.
+    xbuf: Buffer,
+    /// Batch outputs, `MAX_BATCH_Y` floats.
+    ybuf: Buffer,
+    /// Per-group descriptors, `MAX_BATCH_GROUPS` entries.
+    descs: Buffer,
+    /// Row prefix-sum, `MAX_BATCH_GROUPS + 1` i32s.
+    row_cum: Buffer,
+}
+
+const MAX_BATCH_GROUPS: usize = 32;
+const MAX_BATCH_X: usize = 16384; // 64 KiB
+const MAX_BATCH_Y: usize = 32768; // 128 KiB
+
+/// One GEMV in a batch: rows `[r0, r1)` of a tensor, driven by one input.
+pub struct GemvReq<'a> {
+    pub t: &'a HostTensor,
+    pub r0: usize,
+    pub r1: usize,
+}
+
+impl<'a> GemvReq<'a> {
+    /// A whole tensor (rows `0..t.rows`).
+    pub fn full(t: &'a HostTensor) -> Self {
+        Self { t, r0: 0, r1: t.rows }
+    }
+}
+
 /// All Qwen4 weights in host memory.
 pub struct Qwen4Weights {
     pub token_embd: HostTensor,
@@ -359,6 +395,9 @@ pub struct Qwen4Weights {
     pub head: Q4Head,
     /// Trunk layers (blk.0 .. blk.n_trunk-1). The MTP block (last) is skipped.
     pub layers: Vec<Q4Layer>,
+    /// Persistent device buffers for batched GEMVs, allocated on first use
+    /// (GPU path only). Interior mutability so [`Self::gemv_batch`] stays `&self`.
+    batch: RefCell<Option<BatchBufs>>,
 }
 
 impl Qwen4Weights {
@@ -378,6 +417,7 @@ impl Qwen4Weights {
             per_layer_token_embd: HostTensor::load(f, "per_layer_token_embd.weight")?,
             head,
             layers,
+            batch: RefCell::new(None),
         })
     }
 
@@ -393,5 +433,282 @@ impl Qwen4Weights {
         }
         w.head.upload_gpu()?;
         Ok(w)
+    }
+
+    /// Run a batch of independent GEMVs. `reqs[i]` is a row-slice of a tensor;
+    /// `xs[i]` is that group's input (exactly `reqs[i].t.cols` floats). Groups
+    /// may have **different dtypes and different inputs** — the GPU path issues
+    /// a single [`tezllm_hip::gemv_multi`] launch (one warp per output row,
+    /// per-row dtype dispatch), collapsing up to ~20 same-level GEMVs into one
+    /// host↔device round trip. The CPU path (any tensor lacks device backing)
+    /// runs individual [`HostTensor::gemv_rows`] calls — bit-identical to
+    /// calling them one at a time, so the reference forward is unchanged.
+    ///
+    /// Groups sharing the same input buffer (the common case: every GEMV of one
+    /// forward level reads the same activation) upload it once.
+    pub fn gemv_batch(&self, reqs: &[GemvReq], xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+        assert_eq!(reqs.len(), xs.len(), "one input per request");
+        let n = reqs.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // CPU fallback: any group without device backing → individual calls.
+        if reqs.iter().any(|r| r.t.gpu.is_none()) {
+            return reqs
+                .iter()
+                .zip(xs.iter())
+                .map(|(r, x)| Ok(r.t.gemv_rows(r.r0, r.r1, x)))
+                .collect();
+        }
+        // Single group: the tuned single-matrix dispatch beats the multi-kernel.
+        if n == 1 {
+            return Ok(vec![reqs[0].t.gemv_rows(reqs[0].r0, reqs[0].r1, xs[0])]);
+        }
+        for (r, x) in reqs.iter().zip(xs.iter()) {
+            assert_eq!(x.len(), r.t.cols, "batch input length must equal tensor cols");
+        }
+
+        let total_rows: usize = reqs.iter().map(|r| r.r1 - r.r0).sum();
+        assert!(n <= MAX_BATCH_GROUPS, "batch of {n} exceeds {MAX_BATCH_GROUPS}");
+        assert!(total_rows <= MAX_BATCH_Y, "batch of {total_rows} rows exceeds {MAX_BATCH_Y}");
+
+        // Concatenate inputs, deduplicating groups that share one buffer. The
+        // stored offset is the group's *start* byte offset (recorded before the
+        // copy extends the buffer), so every group sharing a buffer points at
+        // the same copy of the input.
+        let mut x_bytes: Vec<u8> = Vec::new();
+        let mut x_off = vec![0usize; n];
+        let mut seen: Vec<(*const f32, usize)> = Vec::new();
+        for (gi, x) in xs.iter().enumerate() {
+            let ptr = x.as_ptr();
+            match seen.iter().find(|&&(p, _)| p == ptr) {
+                Some(&(_, off)) => x_off[gi] = off,
+                None => {
+                    let off = x_bytes.len();
+                    x_off[gi] = off;
+                    seen.push((ptr, off));
+                    x_bytes.extend_from_slice(&f32_slice_to_bytes(x));
+                }
+            }
+        }
+        assert!(x_bytes.len() / 4 <= MAX_BATCH_X, "batch input exceeds {MAX_BATCH_X} floats");
+
+        // Lazy-allocate the persistent buffers.
+        let mut state = self.batch.borrow_mut();
+        if state.is_none() {
+            *state = Some(BatchBufs {
+                xbuf: Buffer::alloc(MAX_BATCH_X * 4)?,
+                ybuf: Buffer::alloc(MAX_BATCH_Y * 4)?,
+                descs: Buffer::alloc(MAX_BATCH_GROUPS * std::mem::size_of::<GemvMultiDesc>())?,
+                row_cum: Buffer::alloc((MAX_BATCH_GROUPS + 1) * 4)?,
+            });
+        }
+        let bufs = state.as_ref().unwrap();
+
+        // Build descriptors + row prefix-sum (host side; pointers are device).
+        let mut descs: Vec<GemvMultiDesc> = Vec::with_capacity(n);
+        let mut row_cum: Vec<i32> = Vec::with_capacity(n + 1);
+        row_cum.push(0);
+        for (gi, r) in reqs.iter().enumerate() {
+            let t = r.t;
+            let gpu = t.gpu.as_ref().unwrap();
+            let rb = refcpu::row_bytes(t.dtype, t.cols).expect("row_bytes");
+            let mode = gemv_mode_of(t.dtype)
+                .ok_or_else(|| CoreError::Config(format!("gemv_batch: unsupported dtype {}", t.dtype)))?;
+            let rows = (r.r1 - r.r0) as i32;
+            let w_dev = unsafe { (gpu.w.ptr() as *mut u8).add(r.r0 * rb) } as *const c_void;
+            let x_dev = unsafe { (bufs.xbuf.ptr() as *const f32).add(x_off[gi] / 4) };
+            let y_dev = unsafe { (bufs.ybuf.ptr() as *mut f32).add(*row_cum.last().unwrap() as usize) };
+            descs.push(GemvMultiDesc {
+                w: w_dev,
+                x: x_dev,
+                y: y_dev,
+                row_bytes: rb as i64,
+                rows,
+                cols: t.cols as i32,
+                mode,
+                n_blocks: if t.cols % 256 == 0 && matches!(t.dtype, 12 | 14) {
+                    (t.cols / 256) as i32
+                } else {
+                    0
+                },
+            });
+            // row_cum is the PREFIX SUM of rows: row_cum[g] = first row of
+            // group g, row_cum[g+1] = one past the last row of group g. The
+            // kernel locates a warp's group via `while (row_cum[g+1] <= warp)`,
+            // which requires it to be monotonically increasing. (Pushing the
+            // per-group count instead makes the scan run away past the last
+            // group and read garbage descriptors → illegal memory access.)
+            row_cum.push(*row_cum.last().unwrap() + rows);
+        }
+
+        // Upload x + descriptors + row_cum, launch, download outputs. Both
+        // copies are synchronous hipMemcpy on the default stream, so the H2D
+        // copies order before the kernel and the D2H copy after it — no
+        // explicit synchronize needed.
+        bufs.xbuf.copy_from_host(&x_bytes)?;
+        let desc_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr() as *const u8,
+                descs.len() * std::mem::size_of::<GemvMultiDesc>(),
+            )
+        };
+        bufs.descs.copy_from_host(desc_bytes)?;
+        let cum_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(row_cum.as_ptr() as *const u8, row_cum.len() * 4) };
+        bufs.row_cum.copy_from_host(cum_bytes)?;
+
+        let debug = std::env::var_os("TEZLLM_DEBUG_BATCH").is_some();
+        if debug {
+            eprintln!("[gemv_batch] n={n} total_rows={total_rows} x_bytes={}", x_bytes.len());
+            for (gi, r) in reqs.iter().enumerate() {
+                eprintln!(
+                    "  g{gi}: dtype={} rows={} cols={} x_off={} mode={} nblk={}",
+                    r.t.dtype,
+                    r.r1 - r.r0,
+                    r.t.cols,
+                    x_off[gi],
+                    descs[gi].mode,
+                    descs[gi].n_blocks,
+                );
+            }
+        }
+
+        let launch = unsafe {
+            tezllm_hip::gemv_multi(
+                bufs.descs.ptr() as *const GemvMultiDesc,
+                bufs.row_cum.ptr() as *const i32,
+                n,
+                total_rows,
+            )
+        };
+        if let Err(e) = launch {
+            if debug {
+                eprintln!("[gemv_batch] LAUNCH FAILED n={n} total_rows={total_rows}: {e:?}");
+            }
+            return Err(CoreError::Hip(e));
+        }
+        let y_all = bytes_to_f32_slice(&bufs.ybuf.download_partial(total_rows * 4)?);
+        if debug {
+            eprintln!("[gemv_batch] done n={n} total_rows={total_rows}");
+        }
+
+        // Split the flat output into one Vec per group.
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(n);
+        let mut off = 0;
+        for r in reqs.iter() {
+            let rows = r.r1 - r.r0;
+            out.push(y_all[off..off + rows].to_vec());
+            off += rows;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tezllm_hip::Device;
+
+    fn gpu_or_skip() -> Option<Device> {
+        match Device::init(0) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                None
+            }
+        }
+    }
+
+    fn xorshift(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn rand_unit(seed: &mut u64) -> f32 {
+        (xorshift(seed) >> 40) as f32 / (1u32 << 24) as f32 - 1.0
+    }
+
+    /// rows×cols F32 matrix as little-endian f32 bytes.
+    fn f32_matrix(rows: usize, cols: usize, seed: &mut u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * cols * 4);
+        for _ in 0..rows * cols {
+            out.extend_from_slice(&rand_unit(seed).to_le_bytes());
+        }
+        out
+    }
+
+    fn dummy_tensor() -> HostTensor {
+        HostTensor { bytes: vec![], dtype: 0, rows: 0, cols: 0, gpu: None }
+    }
+
+    /// Regression test for [`Qwen4Weights::gemv_batch`]'s row prefix-sum. The
+    /// batch must build a *monotonically increasing* `row_cum` (each group's
+    /// start row). Two groups with **different** row counts is the shape that
+    /// triggered the original bug: pushing each group's row *count* instead of
+    /// the running total produced `[0, R0, R1]` (non-monotonic when R1 < R0),
+    /// so the kernel's group scan `while (row_cum[g+1] <= warp)` ran away past
+    /// the last group and read garbage descriptors → illegal memory access.
+    /// Uses F32 (no quantization needed) and checks the batched outputs match
+    /// the CPU reference.
+    #[test]
+    #[ignore]
+    fn gemv_batch_uneven_groups_match_cpu() {
+        let Some(_dev) = gpu_or_skip() else { return };
+
+        // A weights instance whose only used field (the batch buffers) is empty.
+        let w = Qwen4Weights {
+            token_embd: dummy_tensor(),
+            per_layer_token_embd: dummy_tensor(),
+            head: Q4Head {
+                hc_norm: vec![],
+                hc_up: dummy_tensor(),
+                hc_down: dummy_tensor(),
+                output: dummy_tensor(),
+            },
+            layers: vec![],
+            batch: RefCell::new(None),
+        };
+
+        let cols = 64usize;
+        let group_rows = [256usize, 64usize]; // uneven — the regression shape
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let x: Vec<f32> = (0..cols).map(|_| rand_unit(&mut seed)).collect();
+
+        let mut tensors: Vec<HostTensor> = Vec::new();
+        let mut expected: Vec<Vec<f32>> = Vec::new();
+        for &rows in group_rows.iter() {
+            let bytes = f32_matrix(rows, cols, &mut seed);
+            // CPU reference (gpu == None → refcpu).
+            expected.push(
+                HostTensor { bytes: bytes.clone(), dtype: 0, rows, cols, gpu: None }.gemv(&x),
+            );
+            // GPU-backed tensor for the batch (gemv_batch reads only `gpu.w`).
+            let mut gpu_t = HostTensor { bytes, dtype: 0, rows, cols, gpu: None };
+            gpu_t.gpu = Some(GpuTensor {
+                w: Buffer::upload(&gpu_t.bytes).unwrap(),
+                x: Buffer::alloc(cols * 4).unwrap(),
+                y: Buffer::alloc(rows * 4).unwrap(),
+            });
+            tensors.push(gpu_t);
+        }
+
+        let reqs: Vec<GemvReq> = tensors.iter().map(|t| GemvReq::full(t)).collect();
+        let xs: Vec<&[f32]> = vec![x.as_slice(); tensors.len()];
+        let out = w.gemv_batch(&reqs, &xs).expect("gemv_batch");
+
+        assert_eq!(out.len(), expected.len());
+        for (gi, (got, exp)) in out.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got.len(), exp.len(), "group {gi} output length");
+            for (i, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+                let scale = e.abs().max(1.0);
+                assert!(
+                    (g - e).abs() < 1e-3 * scale,
+                    "group {gi} row {i}: gpu {g} vs cpu {e}"
+                );
+            }
+        }
     }
 }

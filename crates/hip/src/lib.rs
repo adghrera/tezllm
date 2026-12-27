@@ -99,9 +99,52 @@ extern "C" {
 // kernel entry points (libtezllm_kernels.a)
 // ---------------------------------------------------------------------------
 
+/// One GEMV group in a batched [`gemv_multi`] launch (must match the C++
+/// `GemvMultiDesc` in `tezllm_kernels.hip` exactly: 3 pointers, an i64, then
+/// four i32 — 48 bytes, 8-byte aligned, no padding).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GemvMultiDesc {
+    /// Device: row-major quantized weights for this group.
+    pub w: *const c_void,
+    /// Device: this group's input vector (`cols` floats).
+    pub x: *const f32,
+    /// Device: this group's output (`rows` floats).
+    pub y: *mut f32,
+    /// Bytes per weight row for this group's dtype/cols.
+    pub row_bytes: i64,
+    pub rows: i32,
+    pub cols: i32,
+    /// Internal dtype code (see [`gemv_mode_of`]).
+    pub mode: i32,
+    /// `cols / 256` for K-quants, else 0.
+    pub n_blocks: i32,
+}
+
+/// Map a GGUF dtype code to the kernel's internal MODE constant (mirrors
+/// `mode_of` in `tezllm_kernels.hip`). Returns `None` for unknown dtypes.
+pub fn gemv_mode_of(gguf_dtype: i32) -> Option<i32> {
+    // internal: F32=0 F16=1 BF16=2 Q4_0=3 Q8_0=4 Q4_K=5 Q6_K=6 IQ4_NL=7 Q5_K=8
+    Some(match gguf_dtype {
+        0 => 0,   // F32
+        1 => 1,   // F16
+        30 => 2,  // BF16
+        2 => 3,   // Q4_0
+        8 => 4,   // Q8_0
+        12 => 5,  // Q4_K
+        14 => 6,  // Q6_K
+        20 => 7,  // IQ4_NL
+        13 => 8,  // Q5_K
+        _ => return None,
+    })
+}
+
 extern "C" {
     fn tezllm_gemv(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
+    ) -> i32;
+    fn tezllm_gemv_multi(
+        descs: *const GemvMultiDesc, row_cum: *const i32, n_groups: i32, total_rows: i32,
     ) -> i32;
     fn tezllm_embed(
         table: *const c_void, dtype: i32, token: i32, cols: i32, out: *mut f32,
@@ -292,6 +335,16 @@ pub unsafe fn gemv(
     w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
 ) -> Result<()> {
     finish(tezllm_gemv(w, dtype, rows as i32, cols as i32, x, y))
+}
+
+/// Batched GEMV: run `descs.len()` independent row-groups in ONE launch.
+/// `row_cum` is the prefix sum of per-group `rows` (len = groups+1, last entry
+/// = total rows); `descs`/`row_cum` must be **device** memory. Each group's
+/// `x`/`y`/`w` are device pointers (see [`GemvMultiDesc`]).
+pub unsafe fn gemv_multi(
+    descs: *const GemvMultiDesc, row_cum: *const i32, n_groups: usize, total_rows: usize,
+) -> Result<()> {
+    finish(tezllm_gemv_multi(descs, row_cum, n_groups as i32, total_rows as i32))
 }
 
 /// out[0..cols) = dequant(table[token, :]).
@@ -746,6 +799,297 @@ mod tests {
             }
             assert!(checked > rows / 2, "dtype {dtype}: too many non-finite results");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_multi_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+
+        let cols = 512usize; // %128 and %256 → exercises both fast paths
+        let mut seed = 0xDEAD_BEEF_CAFE_1234_u64;
+
+        // Four groups of mixed dtype, batched into ONE launch. Q8_0 + Q4_K hit
+        // the warp fast paths; Q5_K + BF16 hit the generic dequant path.
+        let groups: [(i32, usize); 4] = [
+            (refcpu::Q8_0, 64),
+            (refcpu::Q4_K, 32),
+            (refcpu::Q5_K, 16),
+            (refcpu::BF16, 8),
+        ];
+
+        // Per-group weights, inputs, and expected outputs (from refcpu).
+        let mut wbufs = Vec::new();
+        let mut xs: Vec<Vec<f32>> = Vec::new();
+        let mut expected: Vec<Vec<f32>> = Vec::new();
+        for &(dtype, rows) in groups.iter() {
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            let x = random_f32s(cols, &mut seed);
+            let exp = refcpu::gemv(&bytes, dtype, rows, cols, &x);
+            wbufs.push(Buffer::upload(&bytes).unwrap());
+            xs.push(x);
+            expected.push(exp);
+        }
+
+        // row prefix-sum + total.
+        let mut row_cum = vec![0i32];
+        for &(_, rows) in groups.iter() {
+            row_cum.push(row_cum.last().unwrap() + rows as i32);
+        }
+        let total_rows = *row_cum.last().unwrap() as usize;
+
+        // Concatenate all inputs into one x buffer (16B-aligned group offsets).
+        let mut x_all = Vec::with_capacity(cols * groups.len());
+        let mut x_off = vec![0usize; groups.len()];
+        for (gi, x) in xs.iter().enumerate() {
+            x_off[gi] = x_all.len();
+            x_all.extend_from_slice(x);
+        }
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x_all)).unwrap();
+        let ybuf = Buffer::alloc(total_rows * 4).unwrap();
+
+        // Build the descriptor array (device pointers into xbuf/ybuf/wbufs).
+        let descs: Vec<GemvMultiDesc> = groups
+            .iter()
+            .enumerate()
+            .map(|(gi, &(dtype, rows))| {
+                let mode = gemv_mode_of(dtype).expect("known dtype");
+                let rb = refcpu::row_bytes(dtype, cols).unwrap() as i64;
+                GemvMultiDesc {
+                    w: wbufs[gi].ptr(),
+                    x: unsafe { (xbuf.ptr() as *const f32).add(x_off[gi]) },
+                    y: unsafe { (ybuf.ptr() as *mut f32).add(row_cum[gi] as usize) },
+                    row_bytes: rb,
+                    rows: rows as i32,
+                    cols: cols as i32,
+                    mode,
+                    n_blocks: if cols % 256 == 0 && (dtype == refcpu::Q4_K || dtype == refcpu::Q6_K) {
+                        (cols / 256) as i32
+                    } else {
+                        0
+                    },
+                }
+            })
+            .collect();
+
+        let desc_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr() as *const u8,
+                descs.len() * std::mem::size_of::<GemvMultiDesc>(),
+            )
+        };
+        let descs_buf = Buffer::upload(desc_bytes).unwrap();
+        let cum_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                row_cum.as_ptr() as *const u8,
+                row_cum.len() * 4,
+            )
+        };
+        let cum_buf = Buffer::upload(cum_bytes).unwrap();
+
+        unsafe {
+            gemv_multi(
+                descs_buf.ptr() as *const GemvMultiDesc,
+                cum_buf.ptr() as *const i32,
+                groups.len(),
+                total_rows,
+            )
+        }
+        .unwrap();
+        Device::synchronize().unwrap();
+        let got = bytes_to_f32s(&ybuf.download().unwrap());
+        assert_eq!(got.len(), total_rows);
+
+        // Compare each group's slice against its refcpu reference.
+        for (gi, &(dtype, rows)) in groups.iter().enumerate() {
+            let slice = &got[row_cum[gi] as usize..row_cum[gi + 1] as usize];
+            let mut checked = 0;
+            for (i, (g, e)) in slice.iter().zip(expected[gi].iter()).enumerate() {
+                if !e.is_finite() {
+                    continue;
+                }
+                let scale = e.abs().max(1.0);
+                assert!(
+                    (g - e).abs() < 2e-3 * scale,
+                    "group {gi} dtype {dtype} row {i}: gpu {g} vs cpu {e}"
+                );
+                checked += 1;
+            }
+            assert!(checked > rows / 2, "group {gi} dtype {dtype}: too many non-finite");
+        }
+    }
+
+    /// Repro for the real-model first batch: two Q8_0 groups sharing ONE input
+    /// (x_off == 0 for both) at cols=2048 (the isolated test above used cols=512
+    /// with a distinct x per group). Mirrors `Qwen4Weights::gemv_batch`'s
+    /// shared-x dedup + persistent-buffer layout.
+    #[test]
+    #[ignore]
+    fn gemv_multi_shared_x_cols2048() {
+        let Some(_dev) = gpu_or_skip() else { return };
+
+        let cols = 2048usize;
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+        let groups: [(i32, usize); 2] = [(refcpu::Q8_0, 256), (refcpu::Q8_0, 64)];
+
+        // One shared input for both groups.
+        let x = random_f32s(cols, &mut seed);
+
+        // Generate each group's weights ONCE (make_matrix advances the seed).
+        let mut wbufs = Vec::new();
+        let mut expected: Vec<Vec<f32>> = Vec::new();
+        for &(dtype, rows) in groups.iter() {
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            expected.push(refcpu::gemv(&bytes, dtype, rows, cols, &x));
+            wbufs.push(Buffer::upload(&bytes).unwrap());
+        }
+
+        let mut row_cum = vec![0i32];
+        for &(_, rows) in groups.iter() {
+            row_cum.push(row_cum.last().unwrap() + rows as i32);
+        }
+        let total_rows = *row_cum.last().unwrap() as usize;
+
+        // Shared x: single copy at offset 0; both descs point at it.
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let ybuf = Buffer::alloc(total_rows * 4).unwrap();
+
+        let descs: Vec<GemvMultiDesc> = groups
+            .iter()
+            .enumerate()
+            .map(|(gi, &(dtype, rows))| {
+                let mode = gemv_mode_of(dtype).expect("known dtype");
+                let rb = refcpu::row_bytes(dtype, cols).unwrap() as i64;
+                GemvMultiDesc {
+                    w: wbufs[gi].ptr(),
+                    x: unsafe { (xbuf.ptr() as *const f32).add(0) },
+                    y: unsafe { (ybuf.ptr() as *mut f32).add(row_cum[gi] as usize) },
+                    row_bytes: rb,
+                    rows: rows as i32,
+                    cols: cols as i32,
+                    mode,
+                    n_blocks: 0,
+                }
+            })
+            .collect();
+
+        let desc_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr() as *const u8,
+                descs.len() * std::mem::size_of::<GemvMultiDesc>(),
+            )
+        };
+        let descs_buf = Buffer::upload(desc_bytes).unwrap();
+        let cum_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(row_cum.as_ptr() as *const u8, row_cum.len() * 4) };
+        let cum_buf = Buffer::upload(cum_bytes).unwrap();
+
+        unsafe {
+            gemv_multi(
+                descs_buf.ptr() as *const GemvMultiDesc,
+                cum_buf.ptr() as *const i32,
+                groups.len(),
+                total_rows,
+            )
+        }
+        .unwrap();
+        Device::synchronize().unwrap();
+        let got = bytes_to_f32s(&ybuf.download().unwrap());
+        assert_eq!(got.len(), total_rows);
+
+        for (gi, &(dtype, rows)) in groups.iter().enumerate() {
+            let slice = &got[row_cum[gi] as usize..row_cum[gi + 1] as usize];
+            for (i, (g, e)) in slice.iter().zip(expected[gi].iter()).enumerate() {
+                if !e.is_finite() {
+                    continue;
+                }
+                let scale = e.abs().max(1.0);
+                assert!(
+                    (g - e).abs() < 2e-3 * scale,
+                    "group {gi} dtype {dtype} row {i}: gpu {g} vs cpu {e}"
+                );
+            }
+        }
+    }
+
+    /// Faithful repro of the real model's first batch: persistent over-allocated
+    /// buffers with partial upload (like `BatchBufs`), shared x, two Q8_0 groups
+    /// `[12288, 2048]` + `[64, 2048]` (total_rows=12352). Checks the launch does
+    /// not fault at the real row count (correctness is covered by the small test
+    /// above; this one targets a row-count / buffer-size dependent fault).
+    #[test]
+    #[ignore]
+    fn gemv_multi_large_rows_no_fault() {
+        let Some(_dev) = gpu_or_skip() else { return };
+
+        let cols = 2048usize;
+        let mut seed = 0xCAFE_F00D_1234_5678_u64;
+        let x = random_f32s(cols, &mut seed);
+
+        // Large group (qkvz-like) + small group (ba-like).
+        let big = make_matrix(refcpu::Q8_0, 12288, cols, &mut seed);
+        let small = make_matrix(refcpu::Q8_0, 64, cols, &mut seed);
+        let w_big = Buffer::upload(&big).unwrap();
+        let w_small = Buffer::upload(&small).unwrap();
+
+        let total_rows = 12288 + 64;
+        let row_cum = [0i32, 12288, 12352];
+
+        // Persistent-style over-allocated buffers with PARTIAL upload.
+        let xbuf = Buffer::alloc(16384 * 4).unwrap();
+        xbuf.copy_from_host(&f32s_to_bytes(&x)).unwrap();
+        let ybuf = Buffer::alloc(32768 * 4).unwrap();
+        let descs_buf = Buffer::alloc(32 * std::mem::size_of::<GemvMultiDesc>()).unwrap();
+        let cum_buf = Buffer::alloc(33 * 4).unwrap();
+
+        let descs = [
+            GemvMultiDesc {
+                w: w_big.ptr(),
+                x: unsafe { (xbuf.ptr() as *const f32).add(0) },
+                y: unsafe { (ybuf.ptr() as *mut f32).add(0) },
+                row_bytes: refcpu::row_bytes(refcpu::Q8_0, cols).unwrap() as i64,
+                rows: 12288,
+                cols: cols as i32,
+                mode: gemv_mode_of(refcpu::Q8_0).unwrap(),
+                n_blocks: 0,
+            },
+            GemvMultiDesc {
+                w: w_small.ptr(),
+                x: unsafe { (xbuf.ptr() as *const f32).add(0) },
+                y: unsafe { (ybuf.ptr() as *mut f32).add(12288) },
+                row_bytes: refcpu::row_bytes(refcpu::Q8_0, cols).unwrap() as i64,
+                rows: 64,
+                cols: cols as i32,
+                mode: gemv_mode_of(refcpu::Q8_0).unwrap(),
+                n_blocks: 0,
+            },
+        ];
+        let desc_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr() as *const u8,
+                descs.len() * std::mem::size_of::<GemvMultiDesc>(),
+            )
+        };
+        descs_buf.copy_from_host(desc_bytes).unwrap();
+        let cum_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(row_cum.as_ptr() as *const u8, row_cum.len() * 4) };
+        cum_buf.copy_from_host(cum_bytes).unwrap();
+
+        unsafe {
+            gemv_multi(
+                descs_buf.ptr() as *const GemvMultiDesc,
+                cum_buf.ptr() as *const i32,
+                2,
+                total_rows,
+            )
+        }
+        .unwrap();
+        // This synchronize is where an illegal access would surface.
+        Device::synchronize().expect("gemv_multi large-rows launch faulted");
+        let got = bytes_to_f32s(&ybuf.download_partial(total_rows * 4).unwrap());
+        assert_eq!(got.len(), total_rows);
+        let finite = got.iter().filter(|v| v.is_finite()).count();
+        assert!(finite > total_rows / 2, "too many non-finite: {finite}/{total_rows}");
     }
 
     #[test]

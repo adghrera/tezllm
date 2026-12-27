@@ -308,6 +308,50 @@ input vector into single launches (grouped/multi-GEMV kernel), then move the non
 device. The Q8_0/Q6_K/Q4_K kernels are already at 175–388 GB/s — the bandwidth is there; the
 launch structure is the bottleneck.
 
+### Multi-GEMV batching + sync removal — LANDED (2026-12-27)
+
+Both launch-structure fixes flagged above landed. **(1) Sync removal:** `gpu_gemv` no longer calls
+`Device::synchronize()` after every launch — the *next* operation is a synchronous `hipMemcpy` on
+the default stream, which already orders the kernel, so the per-launch sync was pure overhead
+(~9% win). **(2) Multi-GEMV batching:** a new `gemv_multi_warp_kernel` runs several *independent*
+GEMV groups in one launch. Each group is a `GemvMultiDesc` (weight/input/output pointers, row
+count, dtype mode, K-quant block count); a per-group **row prefix-sum** (`row_cum`) lets each warp
+find its group (`while (row_cum[g+1] <= warp) ++g`). The kernel keeps the verified single-kernel
+fast paths (Q8_0/Q4_K/Q6_K warp-per-row — loop bodies *duplicated* in, so the shipped single
+kernels are untouched) and falls back to a generic warp-per-row dequant for the rest (Q5_K, BF16,
+…). `Qwen4Weights::gemv_batch` manages persistent device buffers, dedups groups that share an
+input (x uploaded once), and is env-gated (`TEZLLM_DEBUG_BATCH`); the CPU path stays bit-identical
+(`gpu == None`).
+
+`forward.rs` batches every truly independent group: SSM `qkvz`+`ba` (share x), full-attn `q/k/v`
+(share x), MoE `gu` (16×Q4_K experts + 2×Q8_0 shared, share x, mixed dtype), MoE `downs`
+(8×Q5_K + 1×Q8_0, per-group x, mixed dtype), PLE `key`+`value` (share emb). The router, the 4
+hyper-connection GEMVs, block-out, and the head stay sequential singles (they depend on prior
+results). Of the ~1400 per-token GEMV launches the independent ones now run as batches.
+
+**Results (gfx1151, 64-token greedy, best/mean of 3):**
+
+| Path | tok/s | vs prior |
+|---|---|---|
+| GPU hybrid (`bf3f9f4`) | 10.7 | — |
+| + sync removal | 11.5 | 1.07× |
+| **+ multi-GEMV batching** | **13.3–13.4** | **~1.25× vs hybrid** |
+
+Decode tokens are **identical to the CPU oracle**; prefill top-1 = #11751 "Paris". The batching
+gain is real but well below the ~34 tok/s the launch-count projection suggested — because launch
+overhead was never the dominant cost. At 13.3 tok/s the engine moves ~1.8 GB/token in ~75 ms ⇒
+**~24 GB/s effective, ~10% of the 240 GB/s roofline**, while a single Q8_0 GEMV in isolation runs
+at 388 GB/s. The GPU idles ~85–90% of each token: the bottleneck is the **host↔device round trip
+per layer component + the CPU-side SSM/attention/MoE/hyperconn/PLE logic**, not the kernels. The
+only way past it is the full on-device port.
+
+**A bug batching surfaced + a regression test:** first integration faulted (illegal memory access,
+HIP error 700). Root cause: `row_cum` was built as per-group row *counts* (`[0,12288,64]`) instead
+of a prefix sum — the kernel's group scan then ran away past the last group and read garbage
+descriptors. Fixed to push the running cumulative total. Isolated with a new `examples/q4_batch_probe`
+(real layer-0 tensors: single vs manual-multi vs `gemv_batch`); locked in by
+`gemv_batch_uneven_groups_match_cpu` (verified: reintroducing the bug reproduces the fault).
+
 ### Feasibility: is 100 tok/s physically possible on this box?
 
 Qwen4-35B-A3B activates ~3 B params/token (8 of 256 experts + shared + attention/SSM). At this
@@ -425,5 +469,10 @@ tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo tes
   (attn_qkv_gate 102 → 388 GB/s), the model's largest per-token cost.
 - [x] Qwen4 first end-to-end GPU path — **done** (`bf3f9f4`): hybrid GEMV-on-device forward,
   **10.7 tok/s = 13× the 0.8 tok/s CPU baseline**, tokens identical to CPU, oracle-matched
-  prefill top-1. Remaining: per-GEMV round-trip elimination (sync + batching), then on-device
-  non-GEMV ops, toward the 170–180 GB/s that 100 tok/s needs.
+  prefill top-1. Per-GEMV round-trip elimination (sync + batching) since LANDED — see
+  "Multi-GEMV batching" above; on-device non-GEMV ops remain, toward the 170–180 GB/s 100 tok/s needs.
+- [x] Qwen4 multi-GEMV batching + sync removal — **done** (2026-12-27): 10.7 → **13.3–13.4 tok/s**
+  (64-tok steady, best/mean of 3), decode tokens identical to CPU, prefill top-1 "Paris". ~24 GB/s
+  effective (~10% of roofline) while an isolated Q8_0 GEMV hits 388 GB/s ⇒ the GPU idles ~85–90% of
+  each token; the bottleneck is the host↔device round trip + CPU-side logic, not the kernels.
+  Remaining for 100 tok/s: full on-device port + engine integration.
