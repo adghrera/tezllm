@@ -625,7 +625,7 @@ __global__ void gemv_q8_0_warp_kernel(const uint8_t* __restrict__ W,
 // single-matrix warp kernels above (kept separate so those stay untouched);
 // every other dtype falls back to a lane-strided dequant_at loop.
 // Requires: x 16B-aligned for the fast paths (hipMalloc buffers are 256B);
-// cols%128 (Q8_0) / cols%256 (Q4_K/Q6_K) for the fast paths, else generic.
+// cols%128 (Q8_0) / cols%256 (Q4_K/Q5_K/Q6_K) for the fast paths, else generic.
 // ---------------------------------------------------------------------------
 struct GemvMultiDesc {
     const uint8_t* w;   // device: row-major quantized weights for this group
@@ -708,6 +708,67 @@ TEZLLM_DEV __forceinline__ float q4k_warp_row_acc(
     return acc;
 }
 
+// Q5_K fast path — same lane mapping and scale unpack as q4k_warp_row_acc
+// (identical 12-byte scale block at blk+4). Differences: ql lives at blk+48
+// (not blk+16), a 32-byte qh at blk+16 carries the 5th bit — value at group
+// g, position l has bit (qh[l] >> (2g + sub-block parity)) & 1 — and the
+// quant is UNSIGNED 0..31: q = nibble + 16*bit. Every product stays exact in
+// fp32 (d*s: 17 bits, *q: 22 bits, dmin*m: 17 bits), so fmaf(A, q, -B) is the
+// single rounding of the exact value — the same value dequant_at computes as
+// ((d*s)*q) - (dmin*m). Only the accumulation ORDER differs from the generic
+// lane-strided loop (same relaxation the Q4_K/Q6_K fast paths make).
+TEZLLM_DEV __forceinline__ float q5k_warp_row_acc(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int n_blocks, int lane) {
+    int m = lane;
+    int g = m >> 3;
+    int b4 = (m & 7) << 2;
+    float acc = 0.f;
+    for (int sb = 0; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 176;
+        uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 48 + (m << 2));       // ql
+        uint32_t uh = *reinterpret_cast<const uint32_t*>(blk + 16 + ((m & 7) << 2)); // qh
+        uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+        uint32_t s0 = *reinterpret_cast<const uint32_t*>(blk + 4);
+        uint32_t s1 = *reinterpret_cast<const uint32_t*>(blk + 8);
+        uint32_t s2 = *reinterpret_cast<const uint32_t*>(blk + 12);
+        float d = fp16_to_fp32((uint16_t)(hd & 0xFFFF));
+        float dmin = fp16_to_fp32((uint16_t)(hd >> 16));
+        int j0 = g << 1;
+        auto byteat = [&](int j) -> uint8_t {
+            uint32_t w = j < 4 ? s0 : (j < 8 ? s1 : s2);
+            return (uint8_t)(w >> (8 * (j & 3)));
+        };
+        uint8_t sj0 = byteat(j0), sj1 = byteat(j0 + 1);
+        uint8_t sm0 = byteat(j0 + 4), sm1 = byteat(j0 + 5);
+        float A0, B0, A1, B1;
+        if (j0 < 4) {
+            A0 = d * (float)(sj0 & 63);  B0 = dmin * (float)(sm0 & 63);
+            A1 = d * (float)(sj1 & 63);  B1 = dmin * (float)(sm1 & 63);
+        } else {
+            A0 = d * (float)((sm0 & 0xF) | ((byteat(j0 - 4) >> 6) << 4));
+            B0 = dmin * (float)((sm0 >> 4) | ((sj0 >> 6) << 4));
+            A1 = d * (float)((sm1 & 0xF) | ((byteat(j0 - 3) >> 6) << 4));
+            B1 = dmin * (float)((sm1 >> 4) | ((sj1 >> 6) << 4));
+        }
+        int r = sb * 256 + (g << 6) + b4;
+        float4 xl = *reinterpret_cast<const float4*>(x + r);
+        float4 xh = *reinterpret_cast<const float4*>(x + r + 32);
+        // 5th bit for the 4 even-sub-block values (xl) and 4 odd ones (xh):
+        // byte j of uh is qh[b4 + j]; bit = (qh[l] >> (2g + parity)) & 1.
+        int sh_e = 2 * g, sh_o = 2 * g + 1;
+        acc = fmaf(fmaf(A0, (float)((u & 0xFu)          + (((uh >> sh_e      ) & 1u) << 4)), -B0), xl.x, acc);
+        acc = fmaf(fmaf(A0, (float)(((u >>  8) & 0xFu)  + (((uh >> (sh_e +  8)) & 1u) << 4)), -B0), xl.y, acc);
+        acc = fmaf(fmaf(A0, (float)(((u >> 16) & 0xFu)  + (((uh >> (sh_e + 16)) & 1u) << 4)), -B0), xl.z, acc);
+        acc = fmaf(fmaf(A0, (float)(((u >> 24) & 0xFu)  + (((uh >> (sh_e + 24)) & 1u) << 4)), -B0), xl.w, acc);
+        acc = fmaf(fmaf(A1, (float)(((u >>  4) & 0xFu)  + (((uh >> sh_o      ) & 1u) << 4)), -B1), xh.x, acc);
+        acc = fmaf(fmaf(A1, (float)(((u >> 12) & 0xFu)  + (((uh >> (sh_o +  8)) & 1u) << 4)), -B1), xh.y, acc);
+        acc = fmaf(fmaf(A1, (float)(((u >> 20) & 0xFu)  + (((uh >> (sh_o + 16)) & 1u) << 4)), -B1), xh.z, acc);
+        acc = fmaf(fmaf(A1, (float)(((u >> 28) & 0xFu)  + (((uh >> (sh_o + 24)) & 1u) << 4)), -B1), xh.w, acc);
+    }
+    return acc;
+}
+
 TEZLLM_DEV __forceinline__ float q6k_warp_row_acc(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
     int n_blocks, int lane) {
@@ -745,7 +806,7 @@ TEZLLM_DEV __forceinline__ float q6k_warp_row_acc(
 // Lane-strided generic row: each of the 32 lanes accumulates cols/32 values
 // (i = lane, lane+32, …) with per-element dequant. Correct for every dtype and
 // any cols/alignment; slower than the fast paths, so only used when a group's
-// dtype has no warp fast path (Q5_K, BF16, …) or x is unaligned.
+// dtype has no warp fast path (BF16, …) or x is unaligned.
 template <int MODE>
 TEZLLM_DEV float generic_warp_row_acc(const uint8_t* __restrict__ wrow,
                                       const float* __restrict__ x, int cols,
@@ -774,9 +835,11 @@ __global__ void gemv_multi_warp_kernel(const GemvMultiDesc* __restrict__ descs,
     float acc = 0.f;
     if (d.mode == MODE_Q8_0 && (d.cols & 127) == 0 && xal) {
         acc = q8_warp_row_acc(wrow, x, d.cols, lane);
-    } else if (d.mode == MODE_Q4_K && (d.cols & 255) == 0 && xal) {
+    } else if (d.mode == MODE_Q4_K && (d.cols & 255) == 0 && d.n_blocks > 0 && xal) {
         acc = q4k_warp_row_acc(wrow, x, d.n_blocks, lane);
-    } else if (d.mode == MODE_Q6_K && (d.cols & 255) == 0 && xal) {
+    } else if (d.mode == MODE_Q5_K && (d.cols & 255) == 0 && d.n_blocks > 0 && xal) {
+        acc = q5k_warp_row_acc(wrow, x, d.n_blocks, lane);
+    } else if (d.mode == MODE_Q6_K && (d.cols & 255) == 0 && d.n_blocks > 0 && xal) {
         acc = q6k_warp_row_acc(wrow, x, d.n_blocks, lane);
     } else {
         switch (d.mode) {

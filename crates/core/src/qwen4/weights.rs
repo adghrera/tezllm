@@ -744,7 +744,7 @@ impl Qwen4Weights {
                 rows,
                 cols: t.cols as i32,
                 mode,
-                n_blocks: if t.cols % 256 == 0 && matches!(t.dtype, 12 | 14) {
+                n_blocks: if t.cols % 256 == 0 && matches!(t.dtype, 12 | 13 | 14) {
                     (t.cols / 256) as i32
                 } else {
                     0

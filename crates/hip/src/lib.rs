@@ -811,8 +811,8 @@ mod tests {
         let cols = 512usize; // %128 and %256 → exercises both fast paths
         let mut seed = 0xDEAD_BEEF_CAFE_1234_u64;
 
-        // Four groups of mixed dtype, batched into ONE launch. Q8_0 + Q4_K hit
-        // the warp fast paths; Q5_K + BF16 hit the generic dequant path.
+        // Four groups of mixed dtype, batched into ONE launch. Q8_0 + Q4_K +
+        // Q5_K hit the warp fast paths; BF16 hits the generic dequant path.
         let groups: [(i32, usize); 4] = [
             (refcpu::Q8_0, 64),
             (refcpu::Q4_K, 32),
@@ -865,7 +865,7 @@ mod tests {
                     rows: rows as i32,
                     cols: cols as i32,
                     mode,
-                    n_blocks: if cols % 256 == 0 && (dtype == refcpu::Q4_K || dtype == refcpu::Q6_K) {
+                    n_blocks: if cols % 256 == 0 && (dtype == refcpu::Q4_K || dtype == refcpu::Q6_K || dtype == refcpu::Q5_K) {
                         (cols / 256) as i32
                     } else {
                         0
