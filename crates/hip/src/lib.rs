@@ -177,6 +177,7 @@ extern "C" {
     #[allow(clippy::too_many_arguments)]
     fn tezllm_attn(
         q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
+        partial: *mut f32, ml: *mut f32,
         n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos: i32, scale: f32,
         kv_row_stride: i64,
     ) -> i32;
@@ -615,18 +616,25 @@ pub unsafe fn cache_write(
 }
 
 /// Causal single-query attention with online softmax over the KV cache.
+/// `partial`/`ml` are scratch for the split-K path (long contexts): they
+/// must hold at least `MAX_ATTN_SPLITS * n_heads_q * head_dim` and
+/// `MAX_ATTN_SPLITS * n_heads_q * 2` floats respectively.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn attn(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
+    partial: *mut f32, ml: *mut f32,
     n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos: usize, scale: f32,
     kv_row_stride: usize,
 ) -> Result<()> {
     finish(tezllm_attn(
-        q, k_cache, v_cache, out,
+        q, k_cache, v_cache, out, partial, ml,
         n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos as i32, scale,
         kv_row_stride as i64,
     ))
 }
+
+/// Maximum position tiles the split-K attention kernel uses per head.
+pub const MAX_ATTN_SPLITS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // CPU reference dequantization (golden values for kernel tests)
@@ -1952,9 +1960,12 @@ mod tests {
         let kbuf = Buffer::upload(&f32s_to_bytes(&k_cache)).unwrap();
         let vbuf = Buffer::upload(&f32s_to_bytes(&v_cache)).unwrap();
         let obuf = Buffer::alloc(nq * hd * 4).unwrap();
+        let pbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * hd * 4).unwrap();
+        let mbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * 2 * 4).unwrap();
         unsafe {
             attn(
                 qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
+                pbuf.ptr().cast(), mbuf.ptr().cast(),
                 nq, nkv, hd, seq - 1, scale, nkv * hd,
             )
         }
@@ -1965,6 +1976,64 @@ mod tests {
             assert!(
                 (got[i] - expected[i]).abs() < 1e-4 * expected[i].abs().max(1.0),
                 "attn {i}: {} vs {}",
+                got[i], expected[i]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn attention_split_k_long_context() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // 300 positions (split-K path), head_dim 128, GQA 4:1.
+        let (nq, nkv, hd, seq) = (8usize, 2usize, 128usize, 300usize);
+        let mut seed = 0xB16B_00B5_CAFE_1234_u64;
+        let q: Vec<f32> = random_f32s(nq * hd, &mut seed);
+        let k_cache: Vec<f32> = random_f32s(seq * nkv * hd, &mut seed);
+        let v_cache: Vec<f32> = random_f32s(seq * nkv * hd, &mut seed);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut expected = vec![0f32; nq * hd];
+        for h in 0..nq {
+            let hkv = h / (nq / nkv);
+            let scores: Vec<f32> = (0..seq)
+                .map(|j| {
+                    (0..hd)
+                        .map(|t| q[h * hd + t] * k_cache[j * nkv * hd + hkv * hd + t])
+                        .sum::<f32>()
+                        * scale
+                })
+                .collect();
+            let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+            let l: f32 = exps.iter().sum();
+            for t in 0..hd {
+                let mut acc = 0.0;
+                for j in 0..seq {
+                    acc += exps[j] / l * v_cache[j * nkv * hd + hkv * hd + t];
+                }
+                expected[h * hd + t] = acc;
+            }
+        }
+        let qbuf = Buffer::upload(&f32s_to_bytes(&q)).unwrap();
+        let kbuf = Buffer::upload(&f32s_to_bytes(&k_cache)).unwrap();
+        let vbuf = Buffer::upload(&f32s_to_bytes(&v_cache)).unwrap();
+        let obuf = Buffer::alloc(nq * hd * 4).unwrap();
+        let pbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * hd * 4).unwrap();
+        let mbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * 2 * 4).unwrap();
+        unsafe {
+            attn(
+                qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
+                pbuf.ptr().cast(), mbuf.ptr().cast(),
+                nq, nkv, hd, seq - 1, scale, nkv * hd,
+            )
+        }
+        .unwrap();
+        Device::synchronize().unwrap();
+        let got = bytes_to_f32s(&obuf.download().unwrap());
+        for i in 0..nq * hd {
+            assert!(
+                (got[i] - expected[i]).abs() < 1e-4 * expected[i].abs().max(1.0),
+                "attn split-k {i}: {} vs {}",
                 got[i], expected[i]
             );
         }

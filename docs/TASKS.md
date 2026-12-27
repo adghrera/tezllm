@@ -218,6 +218,14 @@ Unless told otherwise, work the highest-priority incomplete task first.
   tests + new ignored GPU smoke test pass. **Remaining:** server integration for Qwen4,
   split-K, on-device non-GEMV ops.
 
+- **Note (2026-12-27, part 8):** *Chat slowdown fixed.* Qwen4 chat now reuses the recurrent
+  state across turns (only the new suffix is forwarded; full reset on re-encoding divergence),
+  and replies are split at `</think>` into `Message::reasoning` + content so re-rendering
+  reproduces the fed tokens. Prefill per turn drops from 29→233 tokens to a steady 19
+  (~0.72 s). Qwen3's GPU attention was also split-K rewritten (warp-per-tile, warp-shuffle
+  reductions, deterministic combine) — decode now holds 40.6 → 36.3 tok/s over five turns
+  instead of 38.3 → 17.7. See `docs/BENCHMARKS.md` "Chat slowdown".
+
 ---
 
 ## Low priority

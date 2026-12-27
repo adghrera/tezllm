@@ -515,6 +515,36 @@ Each step must keep the `refcpu` golden reference within the 2e-3 tolerance gate
 and warp-per-row kernels change accumulation order by ~1 ulp — accepted) and pass the E2E smoke
 tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo test --workspace`.
 
+## Chat slowdown with growing context
+
+Measured with `tezllm-cli run … --chat --max-tokens 128 --temp 0` and five
+story prompts (Qwen3) / capital prompts (Qwen4, `--max-tokens 32`):
+
+| | Before | After |
+|---|---|---|
+| Qwen3 decode tok/s, turns 1→5 | 38.3 → 17.7 | 40.6 → 36.3 |
+| Qwen3 prefill tok/s, turns 1→5 | 52.5 → 18.9 | 52.7 → 39.8 |
+| Qwen4 prefill tokens/turn | 29 → 233 (1.0 → 8.8 s) | 29 → 19 (1.0 → 0.72 s) |
+| Qwen4 decode tok/s, turns 1→5 | 27.0 → 25.6 | 27.0 → 25.7 |
+
+Qwen3: `attn_kernel` did a full-block `wave_block_sum2` reduction
+(two `__syncthreads`) for every cache position, so attention cost grew
+linearly per token. The replacement splits the position range into up to
+16 tiles, one warp per (head, tile), lanes striding over `head_dim` with
+warp-shuffle reductions and an online-softmax partial per tile; a second
+warp-per-head kernel merges the partials in tile order. Correctness is
+covered by `attention_online_softmax` (short path) and the new
+`attention_split_k_long_context` (300 positions, head_dim 128, GQA 4:1).
+
+Qwen4: `Qwen4ChatSession` reset and re-prefilled the whole conversation
+each turn. It now tracks the fed token stream and forwards only the new
+suffix (full reset only on re-encoding divergence), forwarding every
+generated token so the recurrent state stays in sync. The think/answer
+split matters: the template renders assistant turns as
+`<think>{reasoning}</think>{content}`, so storing the reply as plain
+content inserted a `</think>` the model never generated and broke the
+prefix match; `Message::reasoning` preserves the split.
+
 ## Status
 
 - [x] Baseline benchmark harness (`tezllm bench`) — **done**.
@@ -551,6 +581,17 @@ tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo tes
 - [ ] Qwen4 remaining: split-K for the occupancy-bound single GEMVs (hc 29 GB/s, ssm_out 60 GB/s)
    and the on-device non-GEMV ops (SSM conv1d/scan, attention, MoE dispatch, PLE) — the path from
    ~58 GB/s effective toward the ~72 tok/s ceiling. hc GEMVs are a dependency chain (not batchable).
+- [x] Chat slowdown with context — **done** (2026-12-27): two causes. (1) Qwen3 GPU
+  attention was one 256-thread block per head with a `__syncthreads` reduction per
+  cache position, so decode fell 38.3 → 17.7 tok/s over five 128-token turns; replaced
+  with split-K warp attention (one warp per head/tile, warp-shuffle reductions, a
+  deterministic combine kernel; the block kernel remains for `pos ≤ 32`) — decode now
+  holds **40.6 → 36.3 tok/s** over the same five turns, prefill 52.7 → 39.8 tok/s.
+  (2) Qwen4 chat re-prefilled the whole conversation every turn (prefill 29 → 233
+  tokens, 1.0 → 8.8 s); `Qwen4ChatSession` now keeps the recurrent state across turns
+  and forwards only the new suffix (19 tokens, ~0.72 s per turn, decode steady at
+  ~26 tok/s), splitting replies at `</think>` so re-rendering reproduces the fed
+  tokens exactly. See "Chat slowdown" below.
 - [x] Qwen4 performance campaign round 2 — **done** (2026-12-27): pinned staging buffers →
    split-K GEMV (deterministic two-phase partial+reduce, occupancy-bound small rows) + 2-accumulator
    ILP unroll of the warp kernels → device-resident SSM step (warp-per-row gated-delta recurrence,

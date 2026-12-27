@@ -1,13 +1,13 @@
 //! Qwen4-35B (`qwen4exp`) engine: the CLI-facing generation loop over the
 //! hybrid [`Qwen4Forward`] (GEMVs on the GPU, the rest on the host).
 //!
-//! This mirrors [`crate::Engine`] for the Qwen3 architecture, but the Qwen4
+//! This mirrors [`crate::Engine`] for the Qwen3 architecture. The Qwen4
 //! forward pass carries recurrent state (SSM state, conv histories, PLE
 //! token window) that only advances forward, so [`Qwen4Engine::generate`]
 //! resets the state and re-prefills from position 0 on every call — exactly
-//! what the `q4_*` examples do. Chat turns therefore re-render and
-//! re-prefill the whole conversation; correct, at the cost of prefill work
-//! on later turns.
+//! what the `q4_*` examples do. [`Qwen4ChatSession`] instead keeps the
+//! state across turns and forwards only the new suffix, re-prefilling from
+//! position 0 only when the re-encoded conversation diverges.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -98,6 +98,11 @@ impl Qwen4Engine {
     /// Sequence positions the state can hold.
     pub fn ctx_len(&self) -> usize {
         self.ctx_len
+    }
+
+    /// Number of tokens currently resident in the recurrent state.
+    pub(crate) fn state_len(&self) -> usize {
+        self.state.n_tok
     }
 
     /// Drop all recurrent / cache state, back to position 0.
@@ -198,17 +203,85 @@ impl Qwen4Engine {
             token_logprobs: if want_lp { Some(lp) } else { None },
         })
     }
+
+    /// Sample from `logits` until a stop token or `max_tokens` is reached,
+    /// forwarding **every** accepted token (including the last one) so the
+    /// recurrent state ends up holding exactly `prompt` + `out`. Unlike
+    /// [`Self::generate_streamed`], which skips the final forward, this
+    /// leaves the state ready for the next incremental chat turn.
+    ///
+    /// Returns the raw (pre-penalty) logits produced by forwarding the last
+    /// accepted token — or `logits` unchanged when no token was accepted —
+    /// so the caller can seed the next turn without re-forwarding.
+    fn decode_until_stop(
+        &mut self,
+        mut logits: Vec<f32>,
+        params: &GenParams,
+        prompt: &[i32],
+        stop: &[i32],
+        out: &mut Vec<i32>,
+        lp: &mut Vec<TokenLogprob>,
+    ) -> Result<Vec<f32>> {
+        let mut sampler = Sampler::new(params.seed);
+        let want_lp = params.logprobs || params.top_logprobs > 0;
+        // Raw logits from the last forwarded token (or the seed `logits`
+        // when nothing has been forwarded yet).
+        let mut last_raw = logits.clone();
+        while out.len() < params.max_tokens {
+            let mut lg = std::mem::take(&mut logits);
+            apply_penalties(&mut lg, params, prompt, out);
+            apply_logit_bias(&mut lg, &params.logit_bias);
+            let next = sampler.sample(&lg, params);
+            if stop.contains(&next) {
+                return Ok(last_raw);
+            }
+            if want_lp && (next as usize) < lg.len() {
+                let top = if params.top_logprobs > 0 {
+                    top_logprobs(&lg, params.top_logprobs)
+                        .into_iter()
+                        .map(|(id, l)| (id as i32, l))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                lp.push(TokenLogprob {
+                    token: next,
+                    logprob: log_softmax_at(&lg, next as usize),
+                    top,
+                });
+            }
+            out.push(next);
+            // Forward every accepted token, including the last, so the
+            // state (SSM/conv/PLE/KV) matches `fed` for the next turn.
+            logits = self.forward_token(next)?;
+            last_raw = logits.clone();
+        }
+        Ok(logits)
+    }
 }
 
 /// Stateful multi-turn chat over a [`Qwen4Engine`].
 ///
-/// Unlike the Qwen3 session, there is no incremental KV-cache reuse: the
-/// Qwen4 state is recurrent, so each turn re-renders the whole conversation
-/// and [`Qwen4Engine::generate`] re-prefills it from position 0.
+/// Incremental, like the Qwen3 session: [`Qwen4Forward::forward_token`]
+/// advances the recurrent state (SSM/conv/PLE/KV) one position at a time,
+/// so the state left by a previous turn can simply continue at the next
+/// position. Each turn re-renders and re-encodes the whole conversation
+/// (cheap), then forwards only the suffix that is new relative to the
+/// cached token stream `fed` — the previous turn's prompt plus every
+/// generated token, all forwarded into the state. If the re-encoding
+/// diverges from `fed` (template or BPE-seam effects), the state is reset
+/// and the whole conversation is re-prefilled from position 0, which is
+/// always correct.
 pub struct Qwen4ChatSession {
     engine: Qwen4Engine,
     system: Option<String>,
     history: Vec<chat::Message>,
+    /// Token ids currently resident in the recurrent state (positions
+    /// `0..len`); invariant: `engine.state_len() == fed.len()` between turns.
+    fed: Vec<i32>,
+    /// Raw logits from forwarding the last token in `fed`; seeds the next
+    /// turn when the new encoding adds no tokens.
+    last_logits: Option<Vec<f32>>,
 }
 
 impl Qwen4ChatSession {
@@ -217,6 +290,8 @@ impl Qwen4ChatSession {
             engine,
             system: system.map(str::to_owned),
             history: Vec::new(),
+            fed: Vec::new(),
+            last_logits: None,
         }
     }
 
@@ -228,9 +303,12 @@ impl Qwen4ChatSession {
         &self.history
     }
 
-    /// Forget the conversation. State is reset on the next turn anyway.
+    /// Forget the conversation and the cached token stream. The state is
+    /// reset on the next turn (its prefix is 0 against the cleared `fed`).
     pub fn reset(&mut self) {
         self.history.clear();
+        self.fed.clear();
+        self.last_logits = None;
     }
 
     /// Append a user message and generate the assistant reply.
@@ -247,16 +325,132 @@ impl Qwen4ChatSession {
             &self.history,
         )?;
         let all = self.engine.tokenizer.encode(&text)?;
+        if all.is_empty() {
+            return Err(CoreError::EmptyPrompt);
+        }
+        // Longest common prefix with the cached token stream.
+        let mut prefix = 0;
+        while prefix < self.fed.len() && prefix < all.len() && self.fed[prefix] == all[prefix] {
+            prefix += 1;
+        }
+        if std::env::var("TEZLLM_CHAT_DEBUG").is_ok() {
+            let show = |ids: &[i32]| -> Vec<String> {
+                ids.iter()
+                    .map(|&id| {
+                        self.engine
+                            .tokenizer
+                            .token_to_string(id)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("<{id}>"))
+                    })
+                    .collect()
+            };
+            eprintln!(
+                "[chat] fed={} all={} common_prefix={} fed_at_prefix={:?} all_at_prefix={:?}",
+                self.fed.len(),
+                all.len(),
+                prefix,
+                show(&self.fed[prefix..prefix.saturating_add(8).min(self.fed.len())]),
+                show(&all[prefix..prefix.saturating_add(8).min(all.len())]),
+            );
+        }
+        // Divergence inside already-cached content: re-prefill from 0.
+        if prefix < self.fed.len() {
+            prefix = 0;
+        }
+        if prefix == 0 {
+            // Fresh sequence: reset host + device recurrent state. The
+            // device SSM reset also happens on the pos-0 forward, but the
+            // host state (SSM/conv/PLE) must be cleared here.
+            self.engine.reset_state();
+            self.last_logits = None;
+        } else {
+            debug_assert_eq!(self.engine.state_len(), prefix);
+        }
+        self.fed.truncate(prefix);
+
+        // Forward only the new tokens, keeping the last one's logits.
+        let t_prefill = Instant::now();
+        let mut logits: Option<Vec<f32>> = None;
+        for &tok in &all[prefix..] {
+            logits = Some(self.engine.forward_token(tok)?);
+        }
+        let prefill_secs = t_prefill.elapsed().as_secs_f64();
+        let prefill_tokens = all.len().saturating_sub(prefix);
+        self.fed.extend_from_slice(&all[prefix..]);
+        // No new tokens (the encoding is fully cached): reuse the logits
+        // from the last forwarded token instead of re-forwarding it — the
+        // recurrent state is not idempotent, so a duplicate forward would
+        // advance it twice.
+        let logits = match logits {
+            Some(l) => l,
+            None => match self.last_logits.take() {
+                Some(l) => l,
+                None => {
+                    // Should not happen (prefix == 0 forwards everything);
+                    // fall back to a full re-prefill.
+                    self.engine.reset_state();
+                    self.fed.clear();
+                    let mut l = Vec::new();
+                    for &tok in &all {
+                        l = self.engine.forward_token(tok)?;
+                    }
+                    self.fed.extend_from_slice(&all);
+                    l
+                }
+            },
+        };
+
         let stop = stop_token_ids(&self.engine.tokenizer);
-        let out = self.engine.generate(&all, params, &stop)?;
-        let reply_text = self.engine.tokenizer.decode(&out.tokens);
-        self.history.push(chat::Message::assistant(reply_text.clone()));
+        let mut out: Vec<i32> = Vec::new();
+        let mut lp: Vec<TokenLogprob> = Vec::new();
+        let t_decode = Instant::now();
+        self.last_logits = Some(
+            self.engine
+                .decode_until_stop(logits, params, &all, &stop, &mut out, &mut lp)?,
+        );
+        let decode_secs = t_decode.elapsed().as_secs_f64();
+        self.fed.extend_from_slice(&out);
+
+        // Split the reply at `</think>`: the generation prompt opens a
+        // `<think>` block, so text before `</think>` is reasoning and text
+        // after it is the visible answer. Keeping the split lets the next
+        // turn's re-render reproduce the exact tokens fed (prefix match),
+        // instead of inserting a `</think>` the model never generated —
+        // which would force a full re-prefill every turn.
+        let reply_text = self.engine.tokenizer.decode(&out);
+        let think_end = think_end_id(&self.engine.tokenizer);
+        let msg = match think_end.and_then(|id| out.iter().position(|&t| t == id)) {
+            Some(i) => chat::Message::assistant_with_reasoning(
+                self.engine.tokenizer.decode(&out[i + 1..]),
+                self.engine.tokenizer.decode(&out[..i]),
+            ),
+            // No `</think>` yet (truncated inside the think block, or the
+            // model answered without one): everything is reasoning so far.
+            None => chat::Message::assistant_with_reasoning(String::new(), reply_text.clone()),
+        };
+        self.history.push(msg);
         Ok(ChatReply {
             text: reply_text,
-            n_tokens: out.tokens.len(),
-            stats: out.stats,
+            n_tokens: out.len(),
+            stats: GenStats {
+                prompt_tokens: prefill_tokens,
+                prefill_secs,
+                completion_tokens: out.len(),
+                decode_secs,
+            },
         })
     }
+}
+
+/// The `</think>` token id, looked up by name (ids differ across exports).
+fn think_end_id(tokenizer: &Tokenizer) -> Option<i32> {
+    let mut s = String::with_capacity(8);
+    s.push('<');
+    s.push('/');
+    s.push_str("think");
+    s.push('>');
+    (0..tokenizer.n_vocab() as i32).find(|&id| tokenizer.token_to_string(id) == Some(s.as_str()))
 }
 
 /// Stop token ids for Qwen4 chat generation: the model's EOS plus the
@@ -328,6 +522,56 @@ mod tests {
         assert!(
             text.contains("Paris"),
             "expected 'Paris' in continuation, got {text:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the Qwen4 GGUF parts in models/ and a GPU; run with --ignored"]
+    fn qwen4_chat_incremental_two_turns() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let root = std::path::Path::new(root)
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .to_path_buf();
+        let p1 = root.join("models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        let p2 = root.join("models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf");
+        if !p1.exists() || !p2.exists() {
+            eprintln!("skipping: Qwen4 model parts not present");
+            return;
+        }
+        let engine = Qwen4Engine::load(&[p1, p2], 512).expect("load gpu");
+        let mut session = Qwen4ChatSession::new(engine, None);
+        let params = GenParams {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 0x5EED,
+            max_tokens: 32,
+            ..Default::default()
+        };
+        let r1 = session
+            .send("What is the capital of France?", &params)
+            .expect("turn 1");
+        assert!(
+            r1.text.contains("Paris"),
+            "turn 1 should mention Paris, got {:?}",
+            r1.text
+        );
+        // Second turn reuses the recurrent state: only the new suffix is
+        // forwarded (prompt_tokens << full conversation length).
+        let r2 = session
+            .send("And what is the capital of Germany?", &params)
+            .expect("turn 2");
+        assert!(
+            r2.text.contains("Berlin"),
+            "turn 2 should mention Berlin, got {:?}",
+            r2.text
+        );
+        assert!(
+            r2.stats.prompt_tokens < r1.stats.prompt_tokens + r1.n_tokens + 32,
+            "turn 2 should prefill only the new suffix: {:?}",
+            r2.stats
         );
     }
 }

@@ -39,14 +39,28 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// Reasoning text generated inside a `<think>…</think>` block, when the
+    /// model produced one. Templates that support `reasoning_content`
+    /// (Qwen4's) re-render it inside the think block; other templates
+    /// ignore it.
+    pub reasoning: Option<String>,
 }
 
 impl Message {
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: Role::User, content: content.into() }
+        Self { role: Role::User, content: content.into(), reasoning: None }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, content: content.into() }
+        Self { role: Role::Assistant, content: content.into(), reasoning: None }
+    }
+    /// Assistant message split at the think/answer boundary: `content` is
+    /// the visible answer, `reasoning` the text generated inside
+    /// `<think>…</think>`.
+    pub fn assistant_with_reasoning(
+        content: impl Into<String>,
+        reasoning: impl Into<String>,
+    ) -> Self {
+        Self { role: Role::Assistant, content: content.into(), reasoning: Some(reasoning.into()) }
     }
 }
 
@@ -157,7 +171,11 @@ pub fn render_jinja(
         msgs.push(serde_json::json!({ "role": "system", "content": sys }));
     }
     for m in messages {
-        msgs.push(serde_json::json!({ "role": role_name(m.role), "content": m.content }));
+        let mut entry = serde_json::json!({ "role": role_name(m.role), "content": m.content });
+        if let Some(reasoning) = &m.reasoning {
+            entry["reasoning_content"] = serde_json::json!(reasoning);
+        }
+        msgs.push(entry);
     }
 
     let add_generation_prompt = messages.last().map_or(true, |m| m.role != Role::Assistant);

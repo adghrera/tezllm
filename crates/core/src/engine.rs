@@ -59,6 +59,10 @@ pub struct GpuBackend {
     qkv: Buffer,      // [qdim + 2*kvdim]
     gu: Buffer,       // [2*n_ffn]
     attn_out: Buffer, // [n_head*head_dim]
+    /// Split-K attention partials: [MAX_ATTN_SPLITS][n_head][head_dim].
+    attn_partial: Buffer,
+    /// Split-K attention (m, l) per tile/head: [MAX_ATTN_SPLITS][n_head][2].
+    attn_ml: Buffer,
     o: Buffer,        // [n_embd]            o-proj output
     act: Buffer,      // [n_ffn]             swiglu output
     down: Buffer,     // [n_embd]            ffn down output
@@ -91,6 +95,8 @@ impl GpuBackend {
             qkv: Buffer::alloc((qdim + 2 * kvdim) * 4)?,
             gu: Buffer::alloc(2 * ffn * 4)?,
             attn_out: Buffer::alloc(qdim * 4)?,
+            attn_partial: Buffer::alloc(hip::MAX_ATTN_SPLITS * qdim * 4)?,
+            attn_ml: Buffer::alloc(hip::MAX_ATTN_SPLITS * config.n_head * 2 * 4)?,
             o: Buffer::alloc(e * 4)?,
             act: Buffer::alloc(ffn * 4)?,
             down: Buffer::alloc(e * 4)?,
@@ -163,6 +169,7 @@ impl GpuBackend {
                 // Causal attention over this layer's cache.
                 hip::attn(
                     q, k_base, v_base, fp(&self.attn_out),
+                    fp(&self.attn_partial), fp(&self.attn_ml),
                     n_head, n_kv, head_dim, pos, scale, kv_stride,
                 )?;
             }

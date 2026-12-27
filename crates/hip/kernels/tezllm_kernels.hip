@@ -1555,6 +1555,103 @@ __global__ void attn_kernel(const float* __restrict__ q,
     if (t < head_dim) out[(long long)h * head_dim + t] = acc / l;
 }
 
+// Split-K attention: one warp per (query head, position tile). Each warp
+// owns the whole head_dim (lanes stride over dims, 4 dims/lane at
+// head_dim 128) and runs the online-softmax loop over its tile only, using
+// warp-shuffle reductions — no __syncthreads, so a tile of ~32 positions
+// costs a fraction of the old one-block-per-head loop, and up to 16 tiles
+// run concurrently per head. A second warp-per-head kernel combines the
+// partials deterministically in tile order. Partials are stored as
+// (unnormalized weighted sum, m, l) per tile, so the combine is a plain
+// online-softmax merge: out = Σ exp(m_i − M)·acc_i / Σ exp(m_i − M)·l_i.
+__global__ void attn_partial_kernel(const float* __restrict__ q,
+                                    const float* __restrict__ k_cache,
+                                    const float* __restrict__ v_cache,
+                                    float* __restrict__ partial,
+                                    float* __restrict__ ml,
+                                    int n_heads_q, int n_heads_kv,
+                                    int head_dim, int pos, float scale,
+                                    long long kv_row_stride, int n_tiles,
+                                    int chunk) {
+    int lane = threadIdx.x;
+    int tile = blockIdx.x % n_tiles;
+    int h = blockIdx.x / n_tiles;
+    if (h >= n_heads_q) return;
+    int gqa = n_heads_q / n_heads_kv;
+    int hkv = h / gqa;
+    const float* qrow = q + (long long)h * head_dim;
+    int j0 = tile * chunk;
+    int j1 = min(j0 + chunk, pos + 1);
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m = -INFINITY, l = 0.f;
+    for (int j = j0; j < j1; ++j) {
+        const float* krow = k_cache + (long long)j * kv_row_stride + (long long)hkv * head_dim;
+        const float* vrow = v_cache + (long long)j * kv_row_stride + (long long)hkv * head_dim;
+        float dsum = 0.f;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            int d = lane + 32 * n;
+            if (d < head_dim) dsum += qrow[d] * krow[d];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            dsum += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, dsum, off);
+        float s = dsum * scale;
+        float m_new = fmaxf(m, s);
+        float corr = __expf(m - m_new);
+        float e = __expf(s - m_new);
+        l = l * corr + e;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            int d = lane + 32 * n;
+            if (d < head_dim) acc[n] = acc[n] * corr + e * vrow[d];
+        }
+        m = m_new;
+    }
+    float* prow = partial + ((long long)tile * n_heads_q + h) * head_dim;
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        int d = lane + 32 * n;
+        if (d < head_dim) prow[d] = acc[n];
+    }
+    if (lane == 0) {
+        ml[((long long)tile * n_heads_q + h) * 2] = m;
+        ml[((long long)tile * n_heads_q + h) * 2 + 1] = l;
+    }
+}
+
+__global__ void attn_combine_kernel(const float* __restrict__ partial,
+                                    const float* __restrict__ ml,
+                                    float* __restrict__ out,
+                                    int n_heads_q, int head_dim, int n_tiles) {
+    int lane = threadIdx.x;
+    int h = blockIdx.x;
+    if (h >= n_heads_q) return;
+    float M = -INFINITY;
+    for (int t = 0; t < n_tiles; ++t)
+        M = fmaxf(M, ml[((long long)t * n_heads_q + h) * 2]);
+    float num[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float den = 0.f;
+    for (int t = 0; t < n_tiles; ++t) {
+        float mi = ml[((long long)t * n_heads_q + h) * 2];
+        float li = ml[((long long)t * n_heads_q + h) * 2 + 1];
+        float w = __expf(mi - M);
+        den += w * li;
+        const float* prow = partial + ((long long)t * n_heads_q + h) * head_dim;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            int d = lane + 32 * n;
+            if (d < head_dim) num[n] += w * prow[d];
+        }
+    }
+    float* orow = out + (long long)h * head_dim;
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        int d = lane + 32 * n;
+        if (d < head_dim) orow[d] = num[n] / den;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // host API
 // ---------------------------------------------------------------------------
@@ -1779,12 +1876,30 @@ int32_t tezllm_cache_write(float* cache, const float* src, int32_t pos,
 }
 
 int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
-                    float* out, int32_t n_heads_q, int32_t n_heads_kv,
+                    float* out, float* partial, float* ml,
+                    int32_t n_heads_q, int32_t n_heads_kv,
                     int32_t head_dim, int32_t pos, float scale,
                     int64_t kv_row_stride) {
-    dim3 grid((unsigned)n_heads_q), block(256);
-    attn_kernel<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
-                                 head_dim, pos, scale, kv_row_stride);
+    // Short contexts: the single-launch block kernel is cheaper than two
+    // launches. Longer contexts: split-K (see attn_partial_kernel) — the
+    // block kernel's per-position __syncthreads made decode slow down
+    // linearly with context length.
+    if (head_dim > 256 || pos + 1 <= 32) {
+        dim3 grid((unsigned)n_heads_q), block(256);
+        attn_kernel<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
+                                     head_dim, pos, scale, kv_row_stride);
+        return launch_ok();
+    }
+    int n_tiles = (pos + 1 + 31) / 32;
+    if (n_tiles > 16) n_tiles = 16;
+    int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
+    attn_partial_kernel<<<dim3((unsigned)n_heads_q * (unsigned)n_tiles), dim3(32)>>>(
+        q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos,
+        scale, kv_row_stride, n_tiles, chunk);
+    int32_t rc = launch_ok();
+    if (rc != 0) return rc;
+    attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32)>>>(
+        partial, ml, out, n_heads_q, head_dim, n_tiles);
     return launch_ok();
 }
 
