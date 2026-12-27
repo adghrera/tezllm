@@ -73,6 +73,23 @@ Unless told otherwise, work the highest-priority incomplete task first.
   56 workspace tests, CI check, GPU+CPU generation smoke tests. **Remaining** (roadmap items 2–5
   in `docs/BENCHMARKS.md`): fused/batched prefill (biggest structural win; also T-013/T-014's
   prerequisite), flash-attention tiling, vectorized loads, GEMV reduction.
+- **Note (2026-12-26, part 2):** *Vectorization + reduction campaign done; 17.1 → 45 tok/s.*
+  From the 17.1 tok/s interim baseline (`fd9374b`): **opt 2** vectorized Q4_K/Q6_K loads (uint32
+  = 8 values; uint16 ql/qh pairs for the 210 B-aligned Q6_K; float4/float2 activations) →
+  **32.1 tok/s** (`fc4cdf6`); **opt 3** wave-shuffle block reduction (8 barriers → 1, via
+  `__builtin_amdgcn_wavefrontsize()`; `wave_block_sum2` for the attention per-position loop);
+  **opt 4** warp-per-row GEMV (one warp/row, 8 rows/block, no smem/barriers/setup — scales
+  recomputed per lane from broadcast header loads; 32-lane shuffle butterfly) →
+  **44.7–45.6 tok/s best / 109–114 GB/s effective** (raw streaming roofline measured at
+  240–246 GB/s; in-sequence GEMV ~130 GB/s). Dispatch: Q4_K always warp-per-row; Q6_K warp when
+  n_blocks ≤ 16 (lm_head 1.4×; ffn_down nb=38 keeps the block-per-row kernel). Dead block-per-row
+  Q4_K kernel removed. All within the 2e-3 tolerance gate (~1 ulp accumulation-order differences;
+  verified vs an exact double reference to ~1e-6 rel). Verified: 71 workspace tests, 4/4
+  `tezllm-hip --ignored`, E2E smoke unchanged. Full numbers + analysis in `docs/BENCHMARKS.md`
+  (incl. the Qwen4-35B-A3B projection: ~55–75 tok/s at current efficiency, 100+ needs the
+  remaining items). **Remaining** (roadmap items 2–3, 6–7): fused/batched prefill (biggest
+  structural win; also T-013/T-014's prerequisite), flash-attention tiling, fused multi-pointer
+  GEMV launches (q/k/v + gate/up; the main in-sequence L2/launch-overhead win), HIP graphs.
 
 ### T-012 · Radeon AI PRO R9700 (gfx1201) support
 

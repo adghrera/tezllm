@@ -2,9 +2,11 @@
 
 This is the **performance record** for the P4 milestone (T-011). It records the baseline
 throughput and memory traffic of the correctness-first engine, profiles where the time and bytes
-go, and tracks the optimization roadmap. **Roadmap item 1 (shared-memory scale-cache GEMV) has
-landed: a bit-identical ~1.9× speedup** — see "Optimization 1" below. The baseline numbers are
-kept as the reference point: **measure against them, don't regress them.**
+go, and tracks the optimization roadmap. **Four optimizations have landed — shared-memory scale
+cache (~1.9×), vectorized loads (17.1 → 32.1 tok/s), wave-shuffle reduction, and warp-per-row
+GEMV (→ 44.7–45.6 tok/s, 2.65× vs the 17.1 tok/s interim baseline; ~111 GB/s effective, raw
+roofline 240–246 GB/s).** The baseline numbers are kept as the reference point: **measure against
+them, don't regress them.**
 
 ## How to run
 
@@ -92,6 +94,85 @@ tests ("The capital of France is" → "Paris", chat → "Tokyo") all pass.
 Effective bandwidth roughly doubled (~20 → ~37 GB/s) but is still ~15% of the ~250 GB/s memory
 roofline, so decode remains compute/latency-bound — the remaining roadmap items below still apply.
 
+## Interim baseline: 17.1 tok/s (commit `fd9374b`)
+
+After the T-016…T-025 feature work, the measured starting point for the kernel campaign was:
+**decode 17.0–17.1 tok/s** (58.4–58.8 ms/token; `TEZLLM_PHASES=1` shows forward = 100% of token
+time, sample = 0.08 ms), **prefill 18.6–18.9 tok/s**. Profiling at this point:
+
+- Per-shape GEMV microbench: only 47–82 GB/s; a full decode step sim (`step_sim`, a replica of
+  the 687-kernel launch sequence) reproduced the engine exactly (58.5 ms vs 58.8 ms), with GEMVs
+  = 57.0 ms of it (97%). In-sequence GEMVs ran ~1.5× slower than isolated (L2/MALL thrash between
+  shapes, not thermal: sustained ≈ short).
+- Launch overhead was *not* the bottleneck: 687 null launches = 1.19 ms total.
+- **Raw DRAM streaming roofline on this box: 240–246 GB/s** (pure `uint4` grid-stride read, 64 MB
+  – 1 GB buffers). Everything below is measured against that.
+
+## Optimization 2: vectorized K-quant loads — LANDED (commit `fc4cdf6`)
+
+`gemv_kernel` loaded 1 byte/thread/iter (~80 KB in flight → latency-bound). New
+`gemv_q4k_kernel`/`gemv_q6k_kernel` (256 threads, 1 block/row): Q4_K loads a `uint32` (8 values:
+4 low + 4 high nibbles of one 32 B group) with `float4` activation loads; Q6_K loads `uint16`
+ql/qh pairs (210 B blocks are only 2 B-aligned) with `float2` activations. Same dequant math and
+shared-memory scale cache; ~1 ulp accumulation-order difference (tolerance gate is 2e-3 rel).
+
+| phase | 17.1 baseline | opt 2 | speedup |
+|---|---|---|---|
+| decode (best of 2) | 17.1 tok/s / 42.7 GB/s | **32.2 tok/s / 80.3 GB/s** | **1.89×** |
+| prefill 32 | 18.9 tok/s | **35.5 tok/s / 88.4 GB/s** | **1.88×** |
+
+Isolated per-shape GEMV: 47–82 → 116–184 GB/s (small buffers cache-inflated; in-sequence ≈ 100).
+
+## Optimizations 3 + 4: wave-shuffle reduction + warp-per-row GEMV — LANDED
+
+**Opt 3 — wave-shuffle block reduction.** The final `block_sum<256>` cost 8 `__syncthreads` per
+row (~25% of a 14 MB GEMV: probe 0.106 → 0.076 ms without it). Replaced with an intra-wave
+butterfly shuffle + one barrier (`wave_block_sum`, wave-agnostic via
+`__builtin_amdgcn_wavefrontsize()`; `wave_block_sum2` adds the second barrier for loops — the
+attention per-position loop). Full-step sim: 31.6 → 29.3 ms.
+
+**Opt 4 — warp-per-row GEMV.** The remaining per-row cost was the *block* structure itself:
+scale-cache setup pass + barrier + reduction + launch, amortized over a single row (lm_head:
+151 936 tiny 2.1 KB rows at ~98 GB/s). New `gemv_q4k_warp_kernel`/`gemv_q6k_warp_kernel`: one
+warp per output row (8 rows per 256-thread block), **no shared memory, no `__syncthreads`, no
+setup pass** — per-superblock scales are recomputed per lane from broadcast header loads; final
+reduction is a 32-lane shuffle butterfly (offsets 16..1 — correct under wave32 *and* wave64).
+
+Dispatch: Q4_K always warp-per-row (1.7–2.3× on every shape); Q6_K warp when `n_blocks ≤ 16`
+(lm_head: 1.4×; ffn_down at nb=38 still prefers the block-per-row kernel). The dead block-per-row
+Q4_K kernel was removed. Correctness: warp vs block-per-row vs an exact double reference agree to
+~1e-6 rel (the probe's apparent 8e-3 "FAIL" was cancellation on near-zero outputs, denominator-
+floored — both kernels are within fp32 rounding of exact).
+
+**Result (engine bench, `--max-tokens 32 --iters 3 --prefill-lens 32`; run variance ±1 tok/s):**
+
+| phase | 17.1 baseline | opt 2 | opt 3+4 | total |
+|---|---|---|---|---|
+| decode best | 17.1 tok/s | 32.2 | **44.7–45.6 tok/s** | **2.65×** |
+| decode mean | 17.1 | 32.1 | 44.3–44.7 | 2.6× |
+| decode peak BW | 42.7 GB/s | 80.3 | **109–114 GB/s** | 2.6× |
+| prefill 32 | 18.9 tok/s | 35.5 | **48.1 tok/s / 119.8 GB/s** | 2.5× |
+| full-step sim | 58.5 ms | 31.6 | **22.8 ms** | 2.57× |
+
+In-sequence GEMV now runs ~130 GB/s (step_sim gemv-only 19.1 ms / 2.49 GB) — 54% of the 240 GB/s
+raw roofline; the rest is L2 thrash between shapes + residual per-kernel overhead.
+
+**Verification for opts 3+4:** 71 workspace tests; 4/4 `tezllm-hip --ignored` tolerance tests
+(both warp paths exercised: cols=512 → nb=2); E2E smoke "The capital of France is" → "Paris."
+unchanged; engine bench re-run 3× (44.7/45.1/45.6 best-of-3).
+
+## Qwen4-35B-A3B status (the 100 tok/s target)
+
+The literal target model **Qwen4-35B-A3B-UD-Q4_K_XL** (2-part GGUF, 36.2 GB) is on disk but the
+engine cannot run it: arch `qwen4exp` (41 blocks, 256-expert MoE w/ 8 active, SSM/delta-net
+layers, sparse-attention indexer, hyperconnections, PLE) has no forward pass — that is **T-009**
+(a multi-day port; llama.cpp reference is 1876 lines). What this campaign establishes: the
+per-token cost of such a model is ~1.7–2.5 GB of active weights (≈3 B active params × ~0.56 B/
+param). At the *current* in-sequence efficiency (~111–130 GB/s) that projects to **~55–75 tok/s**;
+at the 240 GB/s roofline, ~120–140 tok/s. So 100 tok/s post-port requires roughly halving the
+remaining GEMV inefficiency (fused launches / better L2 behavior — see roadmap) — the kernels
+built here are the direct prerequisite.
+
 ## Where the bytes go (Qwen3-4B Q4_K_M)
 
 Per decode token the engine reads essentially all weights once (~2.49 GB). Breakdown by dtype:
@@ -148,22 +229,32 @@ the most expensive dequantization path (6-bit, interleaved `ql`/`qh`, per-group 
    structural win (also the prerequisite for T-013/T-014).
 3. **Flash-attention tiling** (attacks bottleneck 3). Tile the KV loop, keep the online-softmax
    state in registers, share KV across GQA heads, and cut the per-position `__syncthreads`.
-   Helps long contexts.
-4. **Vectorized loads** (`int4`/`float4`) for coalesced weight/activation reads, once (2)–(3)
-   land. (Less urgent now: the K-quant byte reads are already warp-coalesced, and post-(1) the
-   bottleneck is shared-memory/compute, not DRAM.)
-5. **GEMV reduction** — `block_sum<128>` costs 7 `__syncthreads` per row; a warp-shuffle pre-reduce
-   (wave-aware) could cut it, but trades against the deliberate wave-agnostic design.
+   Helps long contexts. (Opt 3 already cut the per-position reduction from 8 barriers to 2.)
+4. ~~**Vectorized loads** for coalesced weight/activation reads.~~ **DONE** — opt 2 (uint32/
+   uint16 weight loads + float4/float2 activations) and opt 4 (warp-per-row).
+5. ~~**GEMV reduction** — wave-aware warp-shuffle pre-reduce.~~ **DONE** — opt 3
+   (`wave_block_sum`: shuffle butterfly + 1 barrier, wave-agnostic).
+6. **Fused multi-pointer GEMV launches** (new, after the warp-per-row campaign): q/k/v and
+   gate/up GEMVs are independent — one launch over concatenated row ranges (row-independent ⇒
+   per-row bit-identical) cuts 108 launches/step and improves L2 locality between adjacent
+   shapes. The main remaining in-sequence inefficiency (130 vs 240 GB/s raw) is L2 thrash +
+   per-kernel overhead; this attacks both.
+7. **HIP graphs** (new): 687 launches/step → 1 replay, with device-side token/pos indirection
+   for the per-step-varying parameters. ~1 ms/token of launch overhead.
 
-Each step must keep the `refcpu` golden reference bit-exact and pass the E2E smoke tests
-(`crates/core/tests/e2e_generation.rs`: "The capital of France is" → "Paris", chat → "Tokyo")
-plus `cargo test --workspace`.
+Each step must keep the `refcpu` golden reference within the 2e-3 tolerance gate (the vectorized
+and warp-per-row kernels change accumulation order by ~1 ulp — accepted) and pass the E2E smoke
+tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo test --workspace`.
 
 ## Status
 
 - [x] Baseline benchmark harness (`tezllm bench`) — **done**.
 - [x] Baseline numbers recorded (GPU + CPU) — **done**.
-- [x] Bottleneck profiling (bytes + FLOPs) — **done**.
+- [x] Bottleneck profiling (bytes + FLOPs) — **done**; raw roofline 240–246 GB/s measured.
 - [x] Roadmap item 1: shared-memory scale-cache GEMV — **done** (~1.9×, bit-identical, verified).
-- [ ] Roadmap items 2–5: fused/batched prefill, flash-attention tiling, vectorized loads, GEMV
-  reduction — **remaining** (the open-ended P4 tuning; item 2 is the biggest structural win).
+- [x] Roadmap item 4: vectorized loads — **done** (opt 2: 17.1 → 32.1 tok/s).
+- [x] Roadmap item 5: wave-shuffle GEMV reduction — **done** (opt 3).
+- [x] Warp-per-row GEMV (opt 4) — **done** (decode 44.7–45.6 tok/s, 2.65× vs the 17.1 baseline).
+- [ ] Roadmap items 2–3: fused/batched prefill, flash-attention tiling — **remaining**.
+- [ ] Roadmap items 6–7: fused multi-pointer launches, HIP graphs — **remaining** (the path from
+  ~130 GB/s in-sequence to the 240 GB/s roofline).
