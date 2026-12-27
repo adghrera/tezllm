@@ -88,6 +88,31 @@ Unless told otherwise, work the highest-priority incomplete task first.
   (dequant landed in refcpu), conv1d, SSM scan, indexer top-k, MoE dispatch, hyperconn mixing;
   then fused launches + HIP graphs to reach ~100 tok/s (feasibility: see BENCHMARKS.md).
   Estimated multi-day effort; the GGUF + quant + oracle foundations are in place.
+- **Note (2026-12-27):** *Port foundation advanced — Phase A config + ingest done, Qwen4 quant
+  kernel path complete; forward pass (B–H) remains.* Three verified additions this run:
+  1. **`Qwen4Config`** (`crates/core/src/qwen4_config.rs`, `332dd4f`): parses the full
+     `qwen4exp.*` hyperparameter set (41 layers — 11 full-attn at `[3,7,…,39,40]` + 30 SSM, gated
+     attention with a 2× q-projection, 256-expert MoE, SSM/hyperconn/indexer/PLE/MTP dims, M-RoPE,
+     vocab 248320). Validated on the real model (ignored unit test + `qwen4_probe` example).
+  2. **Full weight ingest** (`crates/core/examples/qwen4_load.rs`, `436d4b3`): uploads **all 912
+     tensors** to the device and checks every size is exact — **33.740 GiB resident, 0
+     mismatches**; `per_layer_token_embd` == 11,520,258,048 B. Completes the "memory layout at
+     scale" + offset-resolution half of T-009 for every tensor; the whole model fits the device
+     (120 GiB). Also mapped IQ4_NL/Q5_K in the production `hip_dtype`.
+  3. **IQ4_NL + Q5_K GPU GEMV/embed kernels** (`tezllm_kernels.hip`, `3000100`): the two dtypes
+     that existed only in refcpu are now in the GPU kernels (`dequant_at` ⇒ gemv + embed; IQ4_NL
+     lattice in a `__constant__` table; Q5_K mirrors refcpu, bit-exact vs ggml
+     `get_scale_min_k4`). Verified 3 ways: synthetic tolerance test (both dtypes), real-data
+     refcpu sanity, and a **direct real-file GPU-vs-refcpu GEMV** (`qwen4_dequant_check`:
+     token_embd IQ4_NL worst rel err 2.83e-7, ffn_down_exps Q5_K 3.28e-7). The Qwen4 quant path
+     (dequant + GEMV + embed) is now complete for every dtype the model uses.
+
+  **Status vs the port plan:** Phase A is half-done — config ✓, weight ingest ✓, but the
+  per-layer `Qwen4Weights` layout (3-D expert tensors `[256,rows,cols]`, per-block tensor map) is
+  still needed. The IQ4_NL/Q5_K kernel prereq for Phase E (MoE) and F (PLE) is done. Remaining:
+  Phase A weights layout, then B–H (the forward pass: SSM scan, lightning indexer, hyperconn,
+  MoE dispatch, PLE, MTP, oracle validation) — the multi-day core. 74 workspace tests + 4/4
+  `tezllm-hip --ignored` + the qwen4 config ignored test all pass; everything pushed to `main`.
 
 ---
 
