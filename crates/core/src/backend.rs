@@ -1,0 +1,79 @@
+//! Compute-backend abstraction for [`Engine`](crate::Engine).
+//!
+//! The engine's generation loop (prefill, sampling, the KV-cache-aware chat
+//! session) is backend-agnostic: it only needs a [`Backend`] that can run one
+//! forward step. Two backends ship with tezllm:
+//!
+//! - **GPU** ([`GpuBackend`](crate::engine::GpuBackend)): the HIP kernels in
+//!   `tezllm-hip` — the fast, default path.
+//! - **CPU** ([`CpuBackend`](crate::cpu::CpuBackend)): a pure-Rust fallback
+//!   built on `tezllm_hip::refcpu`, so tezllm runs on any machine, even
+//!   without a supported AMD GPU / ROCm.
+//!
+//! Pick one with [`Engine::load_backend`](crate::Engine::load_backend), or let
+//! [`Engine::load_auto`](crate::Engine::load_auto) choose (honouring
+//! `TEZLLM_DEVICE` and falling back from GPU to CPU when no GPU is present).
+
+use crate::config::Qwen3Config;
+use crate::Result;
+
+/// A device that can run the per-token forward pass.
+///
+/// Implementations own all device state (weights, KV cache, scratch buffers);
+/// the engine drives them token by token. `forward` writes the token's K/V
+/// into the backend's cache and, when `want_logits`, returns the logits for
+/// the *next* token.
+pub trait Backend: Send {
+    /// Total bytes occupied by model weights on this backend.
+    fn weight_bytes(&self) -> usize;
+
+    /// Sequence positions this backend's KV cache can hold.
+    fn ctx_len(&self) -> usize;
+
+    /// Run one forward step: embed `token` at sequence position `pos`, write
+    /// its K/V into the cache, and (if `want_logits`) return the logits for
+    /// the next token. `cfg` is the (fixed) model geometry.
+    fn forward(
+        &mut self,
+        cfg: &Qwen3Config,
+        token: i32,
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>>;
+}
+
+/// Which backend the engine runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// HIP GPU — requires a ROCm-equipped AMD GPU and compiled kernels.
+    /// This is tezllm's fast, default path.
+    Gpu,
+    /// Pure-Rust CPU fallback (no GPU required); slower, but portable.
+    Cpu,
+}
+
+impl BackendKind {
+    /// Parse a backend name (case-insensitive): `"gpu"` or `"cpu"`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gpu" | "hip" | "cuda" => Some(BackendKind::Gpu),
+            "cpu" => Some(BackendKind::Cpu),
+            _ => None,
+        }
+    }
+
+    /// The backend named by the `TEZLLM_DEVICE` env var, if any. Unset (or
+    /// unrecognised) means "prefer the GPU" — the historical default.
+    pub fn from_env() -> Option<Self> {
+        std::env::var("TEZLLM_DEVICE").ok().and_then(|s| Self::parse(&s))
+    }
+}
+
+impl std::fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackendKind::Gpu => f.write_str("gpu"),
+            BackendKind::Cpu => f.write_str("cpu"),
+        }
+    }
+}

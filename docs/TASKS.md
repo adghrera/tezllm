@@ -16,16 +16,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 
 ## Medium priority
 
-### T-007 · CPU inference fallback
-
-- **Priority:** Medium
-- **Added:** 2026-12-26
-- **Summary:** Promote the refcpu reference into a real CPU backend.
-- **Description:** The `refcpu` module in `tezllm-hip` reimplements every quant layout on the CPU
-  as the golden reference for kernel unit tests. Wire it into the engine as an actual fallback
-  backend so tezllm can run without a supported AMD GPU (useful for development, CI, and users
-  without ROCm). Needs a backend-selection layer in `Engine`.
-
 ### T-008 · Glimmer 1.5 vision support
 
 - **Priority:** Medium

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use tezllm_core::{ChatSession, Engine, GenParams};
+use tezllm_core::{BackendKind, ChatSession, Engine, GenParams};
 
 #[derive(Parser)]
 #[command(name = "tezllm", version, about = "Fast local LLM inference for AMD GPUs")]
@@ -65,6 +65,11 @@ enum Cmd {
         /// KV cache context length (sequence positions).
         #[arg(long, default_value_t = 8192)]
         ctx: usize,
+
+        /// Compute backend: `auto` (prefer GPU, fall back to CPU), `gpu`, or
+        /// `cpu`. Also honoured from the TEZLLM_DEVICE env var when `auto`.
+        #[arg(long, default_value = "auto")]
+        device: String,
     },
 }
 
@@ -88,6 +93,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
         top_p,
         seed,
         ctx,
+        device,
     } = cli.cmd;
 
     let params = GenParams {
@@ -101,7 +107,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
     let names: Vec<String> = model.iter().map(|p| p.display().to_string()).collect();
     eprintln!("loading {} ...", names.join(", "));
     let t0 = Instant::now();
-    let engine = Engine::load(&model, ctx)?;
+    let engine = load_engine(&model, ctx, &device)?;
     let gib = engine.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
     eprintln!(
         "loaded in {:.1}s: {} layers, {} ctx positions, {:.2} GiB weights",
@@ -121,6 +127,25 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
         (None, true) | (None, false) => repl(&mut session, &params)?,
     }
     Ok(())
+}
+
+/// Resolve the `--device` argument into an engine: `auto` prefers the GPU and
+/// falls back to the CPU (honouring `TEZLLM_DEVICE`); `gpu`/`cpu` force a
+/// backend.
+fn load_engine(
+    model: &[std::path::PathBuf],
+    ctx: usize,
+    device: &str,
+) -> tezllm_core::Result<Engine> {
+    if device == "auto" {
+        return Engine::load_auto(model, ctx);
+    }
+    let kind = BackendKind::parse(device).ok_or_else(|| {
+        tezllm_core::CoreError::Config(format!(
+            "unknown --device '{device}' (use auto, gpu, or cpu)"
+        ))
+    })?;
+    Engine::load_backend(model, ctx, kind)
 }
 
 fn report(text: &str, stats: &tezllm_core::GenStats) {

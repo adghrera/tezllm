@@ -42,8 +42,9 @@ impl WeightTensor {
     }
 }
 
-/// Map a GGUF dtype to the HIP kernel code, or `None` if unsupported.
-fn hip_dtype(t: GGUFType) -> Option<i32> {
+/// Map a GGUF dtype to the kernel/refcpu dtype code, or `None` if unsupported.
+/// Shared by the GPU backend (`weights`) and the CPU backend (`cpu`).
+pub(crate) fn hip_dtype(t: GGUFType) -> Option<i32> {
     Some(match t {
         GGUFType::F32 => refcpu::F32,
         GGUFType::F16 => refcpu::F16,

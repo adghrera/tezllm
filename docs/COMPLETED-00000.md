@@ -151,3 +151,37 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   (the optional doc build). The GPU `--ignored` kernel tests stay for a future self-hosted runner.
   Workflow validated with `actionlint` (clean) and every command run locally under
   `TEZLLM_KERNELS=0`.
+
+### T-007 · CPU inference fallback
+
+- **Priority:** Medium
+- **Added:** 2026-12-26
+- **Summary:** Promote the refcpu reference into a real CPU backend.
+- **Description:** The `refcpu` module in `tezllm-hip` reimplements every quant layout on the CPU
+  as the golden reference for kernel unit tests. Wire it into the engine as an actual fallback
+  backend so tezllm can run without a supported AMD GPU (useful for development, CI, and users
+  without ROCm). Needs a backend-selection layer in `Engine`.
+- **Completed:** 2026-12-26
+- **Notes:** Introduced a backend abstraction: a new `Backend` trait + `BackendKind` (Gpu/Cpu, with
+  `parse`/`from_env`/`Display`) in `crates/core/src/backend.rs`. `Engine` is now a thin wrapper
+  (public `config` + `Arc<Tokenizer>` + private `Box<dyn Backend>`) whose generation loop — prefill,
+  sampling, stop handling, and the KV-cache-aware `ChatSession` — is backend-agnostic; a backend
+  only runs one `forward` step per token (the trait takes `&Qwen3Config`, so backends don't store
+  config). The old per-token HIP forward pass moved verbatim into `GpuBackend` (the default). New
+  `CpuBackend` (`crates/core/src/cpu.rs`) keeps weights in their on-disk **quantized** layout as
+  host bytes (~2.3 GiB — memory-portable, not a ~16 GiB fp32 expansion), runs the GEMV through
+  `refcpu` parallelised across output rows (`std::thread::scope`, bit-identical to the serial
+  reference), dequantises the small norm tensors to fp32 at load, and mirrors every other op in
+  pure Rust (RMSNorm, per-head QK-norm, NeoX RoPE, SwiGLU, causal GQA attention) over a
+  position-indexed per-layer KV cache (`CtxOverflow` at `max_seq`). Backend selection:
+  `Engine::load` (GPU, unchanged for compatibility), `Engine::load_backend(kind)`, and
+  `Engine::load_auto` (honours `TEZLLM_DEVICE=cpu|gpu`, else prefers the GPU and **falls back to
+  the CPU** when no GPU is present, so tezllm runs on machines without ROCm). CLI and server gained
+  a `--device auto|gpu|cpu` flag (default `auto`). Added 8 pure-Rust unit tests for the CPU ops
+  (CI-runnable, no GPU/model needed). Live-verified: the GPU path is a no-regression refactor
+  ("Tokyo" unchanged), and the CPU backend produces the **identical** "Tokyo" on Qwen3-4B — loads
+  in 0.6 s with 2.32 GiB weights and ~26× parallel speedup on 32 cores; the server's `/v1/models`,
+  non-stream and SSE-stream chat all still work. Note: CPU decode is deliberately slow (~0.6 tok/s
+  on Qwen3-4B) because `refcpu::gemv`/`dequant_at` is the scalar golden reference (it recomputes
+  Q4_K block scales per element); the goal here is correctness/portability, and faster CPU kernels
+  (block-wise dequant + SIMD) are future work.

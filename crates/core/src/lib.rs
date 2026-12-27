@@ -4,17 +4,24 @@
 //! - [`config`]: [`Qwen3Config`] parsed from `qwen3.*` GGUF metadata.
 //! - [`weights`]: uploads every tensor to GPU memory ([`weights::Weights`]).
 //! - [`kv_cache`]: fp32 KV cache ([`kv_cache::KvCache`]).
-//! - [`engine`]: [`Engine`] — the per-token forward pass over the HIP kernels.
+//! - [`backend`]: the [`Backend`] abstraction + [`BackendKind`] (GPU / CPU)
+//!   selection.
+//! - [`engine`]: [`Engine`] — the backend-agnostic generation loop, and the
+//!   default [`GpuBackend`](engine::GpuBackend) over the HIP kernels.
+//! - [`cpu`]: [`CpuBackend`](cpu::CpuBackend) — a pure-Rust fallback backend.
 //! - [`sampler`]: greedy / temperature / top-k / top-p sampling.
 //! - [`chat`]: hardcoded Qwen3 instruct chat template.
 
+pub mod backend;
 pub mod chat;
 pub mod config;
+pub mod cpu;
 pub mod engine;
 pub mod kv_cache;
 pub mod sampler;
 pub mod weights;
 
+pub use backend::{Backend, BackendKind};
 pub use config::Qwen3Config;
 pub use engine::{ChatReply, ChatSession, Engine, GenOutput, GenStats};
 pub use sampler::{GenParams, Sampler};

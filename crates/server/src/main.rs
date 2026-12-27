@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use tezllm_core::{Engine, GenParams};
+use tezllm_core::{BackendKind, Engine, GenParams};
 
 #[derive(Parser)]
 #[command(name = "tezllm-server", version, about = "OpenAI-compatible serving API for tezllm")]
@@ -41,6 +41,11 @@ struct Args {
     /// KV cache context length (sequence positions).
     #[arg(long, default_value_t = 8192)]
     ctx: usize,
+
+    /// Compute backend: `auto` (prefer GPU, fall back to CPU), `gpu`, or
+    /// `cpu`. Also honoured from the TEZLLM_DEVICE env var when `auto`.
+    #[arg(long, default_value = "auto")]
+    device: String,
 
     /// Model id reported by /v1/models (default: first file stem).
     #[arg(long)]
@@ -83,7 +88,7 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
 
     let names: Vec<String> = args.model.iter().map(|p| p.display().to_string()).collect();
     eprintln!("loading {} ...", names.join(", "));
-    let engine = Engine::load(&args.model, args.ctx)?;
+    let engine = load_engine(&args.model, args.ctx, &args.device)?;
     let tokenizer = engine.tokenizer.clone();
     let chat_template = tokenizer.chat_template().map(str::to_owned);
     eprintln!(
@@ -120,4 +125,23 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
     eprintln!("tezllm-server listening on http://{addr} (model: {alias})");
     axum::serve(listener, app).await.map_err(tezllm_core::CoreError::Io)?;
     Ok(())
+}
+
+/// Resolve the `--device` argument into an engine: `auto` prefers the GPU and
+/// falls back to the CPU (honouring `TEZLLM_DEVICE`); `gpu`/`cpu` force a
+/// backend.
+fn load_engine(
+    model: &[PathBuf],
+    ctx: usize,
+    device: &str,
+) -> tezllm_core::Result<Engine> {
+    if device == "auto" {
+        return Engine::load_auto(model, ctx);
+    }
+    let kind = BackendKind::parse(device).ok_or_else(|| {
+        tezllm_core::CoreError::Config(format!(
+            "unknown --device '{device}' (use auto, gpu, or cpu)"
+        ))
+    })?;
+    Engine::load_backend(model, ctx, kind)
 }

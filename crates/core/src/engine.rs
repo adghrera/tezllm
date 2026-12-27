@@ -1,33 +1,50 @@
-//! The inference engine: Qwen3 decoder forward pass over the HIP kernels.
+//! The inference engine: a backend-agnostic generation loop over a pluggable
+//! [`Backend`].
 //!
-//! Per token: embed → per-layer (pre-norm → QKV → per-head QK-norm → RoPE →
+//! [`Engine`] owns the model config, the tokenizer, and a compute backend
+//! (GPU or CPU). Its generation logic — prefill, sampling, stop handling, and
+//! the KV-cache-aware [`ChatSession`] — is backend-agnostic: it only needs the
+//! backend to run one forward step per token.
+//!
+//! The default [`GpuBackend`] runs the per-token forward pass over the HIP
+//! kernels: embed → per-layer (pre-norm → QKV → per-head QK-norm → RoPE →
 //! KV-cache write → causal attention → o-proj → residual → pre-norm →
 //! gate/up → SwiGLU → down → residual) → final norm → tied lm_head.
-//!
 //! Activations and the KV cache are fp32; weights stay quantized on-device and
-//! are dequantized inside the GEMV kernel. Single-token (GEMV) decode — the
-//! P0 correctness-first path; batching/prefill fusion is P4 work.
+//! are dequantized inside the GEMV kernel. Single-token (GEMV) decode — the P0
+//! correctness-first path; batching/prefill fusion is P4 work.
+//!
+//! The pure-Rust CPU fallback lives in [`crate::cpu`].
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use tezllm_gguf::GgufFile;
 use tezllm_hip::{self as hip, Buffer, Device};
 use tezllm_tokenizer::Tokenizer;
 
+use crate::backend::{Backend, BackendKind};
 use crate::chat;
 use crate::config::Qwen3Config;
+use crate::cpu::CpuBackend;
 use crate::kv_cache::KvCache;
 use crate::sampler::{GenParams, Sampler};
 use crate::weights::Weights;
 use crate::{bytes_to_f32s, CoreError, Result};
 
-pub struct Engine {
-    pub device: Device,
-    pub config: Qwen3Config,
-    /// Shared so the serving layer can tokenize/detokenize without contending
-    /// with the engine's mutable borrow during generation.
-    pub tokenizer: Arc<Tokenizer>,
+// ---------------------------------------------------------------------------
+// GPU backend — the HIP kernels (the default, fast path)
+// ---------------------------------------------------------------------------
+
+/// f32 pointer into a device buffer.
+#[inline]
+fn fp(buf: &Buffer) -> *mut f32 {
+    buf.ptr().cast::<f32>()
+}
+
+/// The default backend: the per-token forward pass over the HIP kernels.
+pub struct GpuBackend {
     weights: Weights,
     kv: KvCache,
 
@@ -46,23 +63,15 @@ pub struct Engine {
     logits: Buffer,   // [vocab]
 }
 
-/// f32 pointer into a device buffer.
-#[inline]
-fn fp(buf: &Buffer) -> *mut f32 {
-    buf.ptr().cast::<f32>()
-}
-
-impl Engine {
-    /// Load a model from one or more GGUF parts and allocate all device state.
-    ///
-    /// `ctx_len` bounds the KV cache (sequence positions). The model's own
-    /// `context_length` may be far larger; clamp to what you can afford.
-    pub fn load<P: AsRef<Path>>(paths: &[P], ctx_len: usize) -> Result<Self> {
-        let gguf = tezllm_gguf::GgufFile::open(paths)?;
-        let config = Qwen3Config::from_gguf(&gguf)?;
-        let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
-        let device = Device::init(0)?;
-        let weights = Weights::upload(&gguf, config.n_layer)?;
+impl GpuBackend {
+    /// Upload every tensor and allocate all device state for the model.
+    fn load(f: &GgufFile, config: &Qwen3Config, ctx_len: usize) -> Result<Self> {
+        // Initialize the HIP runtime and select device 0. Errors (and so
+        // triggers the CPU fallback in `Engine::load_auto`) when no GPU is
+        // present. The `Device` handle itself is only metadata; the runtime
+        // and primary context are retained by the driver.
+        Device::init(0)?;
+        let weights = Weights::upload(f, config.n_layer)?;
         let kv = KvCache::new(ctx_len, config.n_layer, config.n_head_kv, config.head_dim)?;
 
         let e = config.n_embd;
@@ -71,9 +80,6 @@ impl Engine {
         let ffn = config.n_ffn;
         let vocab = config.vocab_size;
         Ok(Self {
-            device,
-            config,
-            tokenizer,
             weights,
             kv,
             x: Buffer::alloc(e * 4)?,
@@ -90,14 +96,14 @@ impl Engine {
             logits: Buffer::alloc(vocab * 4)?,
         })
     }
+}
 
-    /// Total device bytes occupied by model weights.
-    pub fn weight_bytes(&self) -> usize {
+impl Backend for GpuBackend {
+    fn weight_bytes(&self) -> usize {
         self.weights.total_bytes()
     }
 
-    /// Sequence positions the KV cache can hold.
-    pub fn ctx_len(&self) -> usize {
+    fn ctx_len(&self) -> usize {
         self.kv.max_seq
     }
 
@@ -105,11 +111,17 @@ impl Engine {
     ///
     /// Writes this token's K/V into the cache, then (if `want_logits`) returns
     /// the logits for the *next* token. The hidden state is left in `x`.
-    pub fn forward(&mut self, token: i32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>> {
+    fn forward(
+        &mut self,
+        cfg: &Qwen3Config,
+        token: i32,
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         if pos >= self.kv.max_seq {
             return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
         }
-        let c = self.config.clone();
+        let c = cfg;
         let (n_embd, n_head, n_kv, head_dim, n_ffn) =
             (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ffn);
         let qdim = n_head * head_dim;
@@ -225,6 +237,91 @@ impl Engine {
         } else {
             Ok(None)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the engine — backend-agnostic generation loop
+// ---------------------------------------------------------------------------
+
+/// The inference engine: model config + tokenizer + a compute [`Backend`].
+///
+/// Generation (prefill, sampling, stop handling) and the KV-cache-aware
+/// [`ChatSession`] are backend-agnostic; the backend only runs `forward`.
+/// Choose a backend with [`Engine::load_backend`], or let
+/// [`Engine::load_auto`] pick one (honouring `TEZLLM_DEVICE`, falling back from
+/// GPU to CPU when no GPU is present).
+pub struct Engine {
+    pub config: Qwen3Config,
+    /// Shared so the serving layer can tokenize/detokenize without contending
+    /// with the engine's mutable borrow during generation.
+    pub tokenizer: Arc<Tokenizer>,
+    backend: Box<dyn Backend>,
+}
+
+impl Engine {
+    /// Load a model from one or more GGUF parts on the **GPU** (the default
+    /// backend) and allocate all device state.
+    ///
+    /// `ctx_len` bounds the KV cache (sequence positions). The model's own
+    /// `context_length` may be far larger; clamp to what you can afford.
+    pub fn load<P: AsRef<Path>>(paths: &[P], ctx_len: usize) -> Result<Self> {
+        Self::load_backend(paths, ctx_len, BackendKind::Gpu)
+    }
+
+    /// Load a model on an explicit backend.
+    pub fn load_backend<P: AsRef<Path>>(
+        paths: &[P],
+        ctx_len: usize,
+        kind: BackendKind,
+    ) -> Result<Self> {
+        let gguf = GgufFile::open(paths)?;
+        let config = Qwen3Config::from_gguf(&gguf)?;
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
+        let backend: Box<dyn Backend> = match kind {
+            BackendKind::Gpu => Box::new(GpuBackend::load(&gguf, &config, ctx_len)?),
+            BackendKind::Cpu => Box::new(CpuBackend::load(&gguf, &config, ctx_len)?),
+        };
+        Ok(Self { config, tokenizer, backend })
+    }
+
+    /// Load a model, choosing the backend automatically:
+    /// - `TEZLLM_DEVICE=cpu|gpu` forces that backend exactly;
+    /// - otherwise the GPU is preferred, falling back to the CPU when no GPU is
+    ///   available, so tezllm still runs on machines without ROCm.
+    pub fn load_auto<P: AsRef<Path>>(paths: &[P], ctx_len: usize) -> Result<Self> {
+        match BackendKind::from_env() {
+            Some(kind) => Self::load_backend(paths, ctx_len, kind),
+            None => match Self::load_backend(paths, ctx_len, BackendKind::Gpu) {
+                Ok(engine) => Ok(engine),
+                Err(e) => {
+                    eprintln!("warning: GPU backend unavailable ({e}); falling back to CPU");
+                    Self::load_backend(paths, ctx_len, BackendKind::Cpu)
+                }
+            },
+        }
+    }
+
+    /// Total bytes occupied by model weights on the backend.
+    pub fn weight_bytes(&self) -> usize {
+        self.backend.weight_bytes()
+    }
+
+    /// Sequence positions the KV cache can hold.
+    pub fn ctx_len(&self) -> usize {
+        self.backend.ctx_len()
+    }
+
+    /// Run one forward step for `token` at sequence position `pos`, delegating
+    /// to the backend. Writes the token's K/V into the cache and (if
+    /// `want_logits`) returns the logits for the next token.
+    pub fn forward(
+        &mut self,
+        token: i32,
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        self.backend.forward(&self.config, token, pos, want_logits)
     }
 
     /// Generate up to `max_tokens` tokens after `prompt` (prefill from
