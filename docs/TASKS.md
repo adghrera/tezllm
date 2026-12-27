@@ -59,15 +59,20 @@ Unless told otherwise, work the highest-priority incomplete task first.
 - **Description:** The P0 build is correctness-first (~6.8 tok/s decode on Qwen3-4B Q4_K_M). First
   establish a baseline benchmark (tokens/sec, prefill time, memory traffic), then attack the
   bottlenecks: GEMV occupancy, attention, and memory movement. This is the P4 milestone.
-- **Note (2026-12-26):** *Baseline benchmark + profiling done; tuning remaining.* Shipped
-  `tezllm bench` (prefill/decode tok/s + effective bandwidth, `--json`) and recorded the baseline
+- **Note (2026-12-26):** *Baseline + profiling + first optimization done; further tuning remaining.*
+  Shipped `tezllm bench` (prefill/decode tok/s + effective bandwidth, `--json`); baseline recorded
   in `docs/BENCHMARKS.md`: **GPU decode 8.0 tok/s / prefill 8.6–8.9 tok/s / ~20–22 GB/s; CPU
   0.7 / 0.8 tok/s.** Profiled the bottleneck: decode is **compute-bound on per-element
-  dequantization** (~64 GFLOP/s, ~8% of the memory roofline — neither DRAM nor FLOPs saturated);
-  Q6_K (lm_head 319 MB + 36× ffn_down 734 MB) is 29% of per-token traffic, Q4_K 71%; prefill is
-  not fused (≈ decode tok/s). Remaining work = the optimization roadmap in `docs/BENCHMARKS.md`
-  (shared-memory block dequant → fused/batched prefill → flash-attention tiling → vectorized
-  loads). No kernel code changed yet.
+  dequantization** (~64 GFLOP/s, ~8% of the memory roofline); Q6_K (lm_head 319 MB + 36× ffn_down
+  734 MB) is 29% of per-token traffic, Q4_K 71%; prefill is not fused (≈ decode tok/s).
+  **Landed optimization 1** (roadmap item 1): `gemv_kernel` now caches per-256-block scale
+  *products* (Q4_K `A=d·s`, `B=dmin·m`; Q6_K `P=d·sc`) in dynamic shared memory instead of
+  recomputing fp16 conversions + scale bits per element — **bit-identical** (float `*` is
+  left-associative), **~1.9× faster**: decode 8.0→**14.9 tok/s**, prefill 8.6→**17 tok/s**,
+  ~20→**37 GB/s**. Verified: 4/4 `tezllm-hip --ignored` GPU tests (gemv vs `refcpu`, all dtypes),
+  56 workspace tests, CI check, GPU+CPU generation smoke tests. **Remaining** (roadmap items 2–5
+  in `docs/BENCHMARKS.md`): fused/batched prefill (biggest structural win; also T-013/T-014's
+  prerequisite), flash-attention tiling, vectorized loads, GEMV reduction.
 
 ### T-012 · Radeon AI PRO R9700 (gfx1201) support
 

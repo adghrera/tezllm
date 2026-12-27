@@ -148,20 +148,96 @@ TEZLLM_DEV float block_sum(float v, float* red) {
 
 // ---------------------------------------------------------------------------
 // GEMV: y[o] = sum_i W[o, i] * x[i];  W row-major [rows, cols], row_bytes/row
+//
+// For the K-quants (Q4_K/Q6_K) — the bulk of every model's weights — the
+// per-block scale products are computed ONCE per 256-value block into shared
+// memory instead of being recomputed for every element:
+//   Q4_K: value = d*s*nib - dmin*m  ->  A[j]=d*s, B[j]=dmin*m  (value = A[j]*nib - B[j])
+//   Q6_K: value = d*sc*q            ->  P[t]=d*sc[t]           (value = P[t]*q)
+// Float `*` is left-associative, so (d*s)*nib is exactly the original
+// d*s*nib: results are bit-identical to dequant_at, just faster (no per-element
+// fp16 conversion or scale-bit extraction). Other dtypes take the scalar path.
 // ---------------------------------------------------------------------------
 template <int MODE>
 __global__ void gemv_kernel(const uint8_t* __restrict__ W,
                              const float* __restrict__ x,
                              float* __restrict__ y,
-                             int rows, int cols, long long row_bytes) {
+                             int rows, int cols, long long row_bytes,
+                             int n_blocks) {
     int row = blockIdx.x;
     if (row >= rows) return;
     const uint8_t* wrow = W + (long long)row * row_bytes;
+
+    // Dynamic shared memory: [0 .. scale_floats) = per-block scale products,
+    // [scale_floats .. +128) = the block-reduction buffer.
+    extern __shared__ float smem[];
+    int scale_floats = 0;
+    if constexpr (MODE == MODE_Q4_K || MODE == MODE_Q6_K) {
+        scale_floats = n_blocks * 16;
+        if constexpr (MODE == MODE_Q4_K) {
+            for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+                const uint8_t* blk = wrow + (long long)b * 144;
+                float d = fp16_to_fp32((uint16_t)(blk[0] | (blk[1] << 8)));
+                float dmin = fp16_to_fp32((uint16_t)(blk[2] | (blk[3] << 8)));
+                const uint8_t* sc = blk + 4;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t s, m;
+                    if (j < 4) {
+                        s = sc[j] & 63;
+                        m = sc[j + 4] & 63;
+                    } else {
+                        s = (uint8_t)((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4));
+                        m = (uint8_t)((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4));
+                    }
+                    smem[b * 16 + j]     = d * (float)s;     // A[j]
+                    smem[b * 16 + 8 + j] = dmin * (float)m;  // B[j]
+                }
+            }
+        } else {  // MODE_Q6_K
+            for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+                const uint8_t* blk = wrow + (long long)b * 210;
+                float d = fp16_to_fp32((uint16_t)(blk[208] | (blk[209] << 8)));
+                const int8_t* sc = (const int8_t*)(blk + 192);
+                #pragma unroll
+                for (int t = 0; t < 16; ++t) {
+                    smem[b * 16 + t] = d * (float)sc[t];     // P[t]
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    float* red = smem + scale_floats;
     float acc = 0.f;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) {
-        acc += dequant_at<MODE>(wrow, i) * x[i];
+        float w;
+        if constexpr (MODE == MODE_Q4_K) {
+            int b = i / 256, r = i % 256;
+            const uint8_t* blk = wrow + (long long)b * 144;
+            int j = r / 32;                  // sub-block 0..7
+            int g = r / 64, l = r % 64;      // 64-value group 0..3, offset in group
+            uint8_t byte = blk[16 + g * 32 + (l & 31)];      // qs = blk + 16
+            int nib = (l < 32) ? (byte & 0xF) : (byte >> 4);
+            w = smem[b * 16 + j] * (float)nib - smem[b * 16 + 8 + j];
+        } else if constexpr (MODE == MODE_Q6_K) {
+            int b = i / 256, r = i % 256;
+            const uint8_t* blk = wrow + (long long)b * 210;
+            int n = r / 128;                 // half: 0 or 1
+            int li = r % 128;
+            int g = li / 32;                 // group 0..3 within the half
+            int l = li % 32;
+            int is = l / 16;                 // scale sub-block 0..1
+            uint8_t byte = blk[n * 64 + l + ((g & 1) ? 32 : 0)];       // ql
+            int low = (g < 2) ? (byte & 0xF) : (byte >> 4);             // low nibble for g=0,1
+            int high = (blk[128 + n * 32 + l] >> (2 * g)) & 3;          // qh
+            int q = (low | (high << 4)) - 32;                           // 6-bit signed
+            w = smem[b * 16 + (n * 8 + is + 2 * g)] * (float)q;
+        } else {
+            w = dequant_at<MODE>(wrow, i);
+        }
+        acc += w * x[i];
     }
-    __shared__ float red[128];
     float s = block_sum<128>(acc, red);
     if (threadIdx.x == 0) y[row] = s;
 }
@@ -341,14 +417,18 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     int mode;
     if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
     dim3 grid((unsigned)rows), block(128);
+    // K-quants cache per-block scale products in shared memory (16 floats/block);
+    // every mode also reserves the 128-float block-reduction buffer.
+    int n_blocks = (mode == MODE_Q4_K || mode == MODE_Q6_K) ? (cols / 256) : 0;
+    size_t smem = (size_t)n_blocks * 16 * sizeof(float) + 128 * sizeof(float);
     switch (mode) {
-        case MODE_F32:  gemv_kernel<MODE_F32><<<grid, block>>>( (const uint8_t*)w, x, y, rows, cols, rb); break;
-        case MODE_F16:  gemv_kernel<MODE_F16><<<grid, block>>>( (const uint8_t*)w, x, y, rows, cols, rb); break;
-        case MODE_BF16: gemv_kernel<MODE_BF16><<<grid, block>>>( (const uint8_t*)w, x, y, rows, cols, rb); break;
-        case MODE_Q4_0: gemv_kernel<MODE_Q4_0><<<grid, block>>>( (const uint8_t*)w, x, y, rows, cols, rb); break;
-        case MODE_Q8_0: gemv_kernel<MODE_Q8_0><<<grid, block>>>( (const uint8_t*)w, x, y, rows, cols, rb); break;
-        case MODE_Q4_K: gemv_kernel<MODE_Q4_K><<<grid, block>>>( (const uint8_t*)w, x, y, rows, cols, rb); break;
-        case MODE_Q6_K: gemv_kernel<MODE_Q6_K><<<grid, block>>>( (const uint8_t*)w, x, y, rows, cols, rb); break;
+        case MODE_F32:  gemv_kernel<MODE_F32><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_F16:  gemv_kernel<MODE_F16><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_BF16: gemv_kernel<MODE_BF16><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q4_0: gemv_kernel<MODE_Q4_0><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q8_0: gemv_kernel<MODE_Q8_0><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q4_K: gemv_kernel<MODE_Q4_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q6_K: gemv_kernel<MODE_Q6_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
     }
     return launch_ok();
 }

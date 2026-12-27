@@ -1,9 +1,10 @@
-# tezllm benchmarks — baseline (T-011)
+# tezllm benchmarks — baseline + GEMV optimization (T-011)
 
-This is the **baseline benchmark** for the P4 performance milestone (T-011). It records
-throughput and memory traffic for the current correctness-first engine, profiles where the
-time and bytes go, and lays out the optimization roadmap. The numbers below are the reference
-point for any future kernel work: **measure against these, don't regress them.**
+This is the **performance record** for the P4 milestone (T-011). It records the baseline
+throughput and memory traffic of the correctness-first engine, profiles where the time and bytes
+go, and tracks the optimization roadmap. **Roadmap item 1 (shared-memory scale-cache GEMV) has
+landed: a bit-identical ~1.9× speedup** — see "Optimization 1" below. The baseline numbers are
+kept as the reference point: **measure against them, don't regress them.**
 
 ## How to run
 
@@ -61,6 +62,36 @@ The CPU path is ~11× slower than GPU on decode, as expected for the scalar `ref
 reference (it recomputes Q4_K block scales per element — see T-007's notes). It exists for
 portability/correctness, not speed.
 
+## Optimization 1: shared-memory scale-cache GEMV — LANDED
+
+**What changed.** `gemv_kernel` previously recomputed each Q4_K/Q6_K block's `d`/`dmin`/scales
+(two software fp16→fp32 conversions + bit-extraction) for *every* element. It now computes the
+per-block scale **products** once per 256-value block into dynamic shared memory:
+
+- Q4_K: `A[j] = d·s_j`, `B[j] = dmin·m_j` → element value = `A[j]·nib − B[j]`
+- Q6_K: `P[t] = d·sc[t]` → element value = `P[t]·q`
+
+Float `*` is left-associative, so `(d·s)·nib` is exactly the original `d·s·nib` — the result is
+**bit-identical** to the old `dequant_at` path (only the scale math is hoisted). Other dtypes
+(F32/F16/BF16/Q4_0/Q8_0) are unchanged.
+
+**Result (Qwen3-4B Q4_K_M, GPU, same bench params as the baseline):**
+
+| phase | baseline | optimized | speedup |
+|---|---|---|---|
+| decode (best of 3) | 8.0 tok/s / 19.9 GB/s | **14.9 tok/s / 37.1 GB/s** | **1.86×** |
+| decode (mean of 3) | 8.0 tok/s | 14.7 tok/s | 1.84× |
+| prefill 32 | 8.9 tok/s / 22.1 GB/s | **17.3 tok/s / 43.0 GB/s** | **1.94×** |
+| prefill 128 | 8.6 tok/s / 21.4 GB/s | **16.7 tok/s / 41.7 GB/s** | **1.94×** |
+
+**Verification.** `cargo test -p tezllm-hip -- --ignored` (4/4 pass, incl. `gemv_matches_cpu_reference`
+across all 7 dtypes vs the CPU reference), the full workspace suite (56 pass), the CI check
+(`TEZLLM_KERNELS=0 cargo check --workspace --all-targets`), and the GPU + CPU generation smoke
+tests ("The capital of France is" → "Paris", chat → "Tokyo") all pass.
+
+Effective bandwidth roughly doubled (~20 → ~37 GB/s) but is still ~15% of the ~250 GB/s memory
+roofline, so decode remains compute/latency-bound — the remaining roadmap items below still apply.
+
 ## Where the bytes go (Qwen3-4B Q4_K_M)
 
 Per decode token the engine reads essentially all weights once (~2.49 GB). Breakdown by dtype:
@@ -107,17 +138,22 @@ the most expensive dequantization path (6-bit, interleaved `ql`/`qh`, per-group 
 
 ## Optimization roadmap (ranked by impact)
 
-1. **Shared-memory block dequant for Q4_K/Q6_K GEMV** (attacks bottleneck 1). Dequantize each
-   quant block into shared memory once (computing `d`/`dmin`/scales a single time per block)
-   and do the dot-product from shared memory, instead of recomputing scales per element.
-   Targets the 71% Q4_K + 29% Q6_K traffic. Highest impact; the main effort.
+1. ~~**Shared-memory block dequant for Q4_K/Q6_K GEMV** (attacks bottleneck 1).~~ **DONE** —
+   see "Optimization 1" above: per-block scale products cached in shared memory, bit-identical,
+   ~1.9× decode/prefill speedup. (Implemented as scale-*product* hoisting rather than a full
+   dequant-to-shared-memory pass, which keeps the dot-product accumulation order — and thus the
+   result — bit-identical.)
 2. **Fused/batched prefill** (attacks bottleneck 2). Process the whole prompt as a GEMM
-   (matrix-matrix) rather than per-token GEMV. Large prefill/TTFT win; pairs with (1).
+   (matrix-matrix) rather than per-token GEMV. Large prefill/TTFT win; the biggest remaining
+   structural win (also the prerequisite for T-013/T-014).
 3. **Flash-attention tiling** (attacks bottleneck 3). Tile the KV loop, keep the online-softmax
    state in registers, share KV across GQA heads, and cut the per-position `__syncthreads`.
    Helps long contexts.
-4. **Vectorized loads** (`int4`/`float4`) for coalesced weight/activation reads, once (1)–(3)
-   land.
+4. **Vectorized loads** (`int4`/`float4`) for coalesced weight/activation reads, once (2)–(3)
+   land. (Less urgent now: the K-quant byte reads are already warp-coalesced, and post-(1) the
+   bottleneck is shared-memory/compute, not DRAM.)
+5. **GEMV reduction** — `block_sum<128>` costs 7 `__syncthreads` per row; a warp-shuffle pre-reduce
+   (wave-aware) could cut it, but trades against the deliberate wave-agnostic design.
 
 Each step must keep the `refcpu` golden reference bit-exact and pass the E2E smoke tests
 (`crates/core/tests/e2e_generation.rs`: "The capital of France is" → "Paris", chat → "Tokyo")
@@ -125,7 +161,9 @@ plus `cargo test --workspace`.
 
 ## Status
 
-- [x] Baseline benchmark harness (`tezllm bench`) — **done** (this task's first deliverable).
+- [x] Baseline benchmark harness (`tezllm bench`) — **done**.
 - [x] Baseline numbers recorded (GPU + CPU) — **done**.
 - [x] Bottleneck profiling (bytes + FLOPs) — **done**.
-- [ ] Kernel optimization (roadmap items 1–4) — **remaining** (the open-ended P4 tuning).
+- [x] Roadmap item 1: shared-memory scale-cache GEMV — **done** (~1.9×, bit-identical, verified).
+- [ ] Roadmap items 2–5: fused/batched prefill, flash-attention tiling, vectorized loads, GEMV
+  reduction — **remaining** (the open-ended P4 tuning; item 2 is the biggest structural win).
