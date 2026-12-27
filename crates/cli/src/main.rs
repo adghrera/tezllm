@@ -58,6 +58,10 @@ enum Cmd {
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
 
+        /// Min-p threshold (0 = disabled; keep tokens with prob >= min_p * p_max).
+        #[arg(long, default_value_t = 0.0)]
+        min_p: f32,
+
         /// llama.cpp-style repetition penalty (1.0 = disabled).
         #[arg(long, default_value_t = 1.0)]
         repeat_penalty: f32,
@@ -144,6 +148,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             temp,
             top_k,
             top_p,
+            min_p,
             repeat_penalty,
             freq_penalty,
             presence_penalty,
@@ -159,6 +164,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             temp,
             top_k,
             top_p,
+            min_p,
             repeat_penalty,
             freq_penalty,
             presence_penalty,
@@ -192,6 +198,7 @@ fn run_model(
     temp: f32,
     top_k: usize,
     top_p: f32,
+    min_p: f32,
     repeat_penalty: f32,
     freq_penalty: f32,
     presence_penalty: f32,
@@ -203,6 +210,7 @@ fn run_model(
         temperature: temp,
         top_k,
         top_p,
+        min_p,
         repetition_penalty: repeat_penalty,
         frequency_penalty: freq_penalty,
         presence_penalty,

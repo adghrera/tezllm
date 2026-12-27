@@ -11,6 +11,9 @@ pub struct GenParams {
     pub top_k: usize,
     /// Nucleus threshold in `(0, 1]`. `1.0` disables top-p.
     pub top_p: f32,
+    /// Min-p threshold in `[0, 1]`: drop tokens with prob < `min_p * p_max`
+    /// (vLLM/llama.cpp extension). `0.0` disables.
+    pub min_p: f32,
     /// llama.cpp-style repetition penalty (multiplicative on the logit):
     /// `logit > 0 → logit / rp`, `logit < 0 → logit * rp`. `1.0` disables.
     pub repetition_penalty: f32,
@@ -30,6 +33,7 @@ impl Default for GenParams {
             temperature: 0.6,
             top_k: 20,
             top_p: 0.95,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
@@ -103,6 +107,20 @@ impl Sampler {
             .zip(exps.iter())
             .map(|(&(_, id), &e)| (id, e / sum))
             .collect();
+
+        // Min-p (vLLM/llama.cpp extension): drop tokens whose probability is
+        // below `min_p * p_max`, then renormalize. Applied after top-k, before
+        // top-p.
+        if p.min_p > 0.0 {
+            let min_p = p.min_p.clamp(0.0, 1.0);
+            let p_max = probs.iter().map(|&(_, pr)| pr).fold(0.0f32, f32::max);
+            let threshold = min_p * p_max;
+            probs.retain(|&(_, pr)| pr >= threshold);
+            let tot: f32 = probs.iter().map(|&(_, pr)| pr).sum();
+            for &mut (_, ref mut pr) in &mut probs {
+                *pr /= tot;
+            }
+        }
 
         // Top-p (nucleus): keep the smallest set whose cumulative prob >= top_p.
         if p.top_p < 1.0 {
@@ -251,6 +269,57 @@ mod tests {
         for _ in 0..100 {
             let t = s.sample(&logits, &p);
             assert!(matches!(t, 1 | 3 | 4), "sampled id {t} outside top-k");
+        }
+    }
+
+    #[test]
+    fn min_p_zero_is_noop_and_one_is_argmax() {
+        // min_p=0: nothing filtered.
+        let mut logits = vec![0.0f32; 4];
+        logits[0] = 10.0;
+        logits[1] = 9.5;
+        let mut s = Sampler::new(11);
+        let p = GenParams { temperature: 1.0, top_k: 4, top_p: 1.0, min_p: 0.0, ..Default::default() };
+        // With min_p=0 every token stays eligible; over many draws the
+        // near-top tokens appear (sanity: sampling still works).
+        let mut seen = [false; 4];
+        for _ in 0..200 {
+            seen[s.sample(&logits, &p) as usize] = true;
+        }
+        assert!(seen[0] && seen[1]);
+
+        // min_p=1: only the argmax survives (p_max itself).
+        let p1 = GenParams {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            min_p: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            assert_eq!(s.sample(&logits, &p1), 0);
+        }
+    }
+
+    #[test]
+    fn min_p_drops_tail_tokens() {
+        // Logits [10, 9.5, 0, 0] at temp 1: p_max ~ e^10 dominates; tokens 2/3
+        // have prob << min_p * p_max for min_p=0.5, so they must never be
+        // sampled, while 0/1 remain eligible.
+        let mut logits = vec![0.0f32; 4];
+        logits[0] = 10.0;
+        logits[1] = 9.5;
+        let mut s = Sampler::new(12);
+        let p = GenParams {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            min_p: 0.5,
+            ..Default::default()
+        };
+        for _ in 0..100 {
+            let t = s.sample(&logits, &p);
+            assert!(matches!(t, 0 | 1), "sampled id {t} below min-p threshold");
         }
     }
 

@@ -86,6 +86,9 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<usize>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// Min-p threshold (0 = disabled; keep tokens with prob >= min_p * p_max).
+    #[serde(default)]
+    pub min_p: Option<f32>,
     /// llama.cpp-style repetition penalty (1.0 = disabled).
     #[serde(default)]
     pub repetition_penalty: Option<f32>,
@@ -223,6 +226,9 @@ pub struct CompletionRequest {
     pub top_k: Option<usize>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// Min-p threshold (0 = disabled; keep tokens with prob >= min_p * p_max).
+    #[serde(default)]
+    pub min_p: Option<f32>,
     /// llama.cpp-style repetition penalty (1.0 = disabled).
     #[serde(default)]
     pub repetition_penalty: Option<f32>,

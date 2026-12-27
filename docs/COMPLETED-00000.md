@@ -253,3 +253,21 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   scaled frequency, flat presence, combination + range guard); 25 core + 27 server tests pass;
   CLI A/B at temp 1.0 seed 7 shows the penalty visibly changing sampling; a live API request
   with all three penalties returns a valid completion with per-turn speed logging.
+
+### T-018 · min_p sampling
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** Add min-p (relative-probability) filtering to the sampler and API.
+- **Description:** min-p is the modern relative-threshold alternative to top-k/top-p used by
+  vLLM, llama.cpp and koboldcpp: drop tokens whose probability is below `min_p * p_max`
+  (p_max = highest post-top-k probability), then renormalize. Add `min_p` to `GenParams`,
+  the sampler, the CLI (`--min-p`) and both HTTP endpoints.
+- **Completed:** 2026-12-26
+- **Notes:** Applied after top-k softmax, before top-p (standard ordering); clamped to
+  `[0, 1]` so an out-of-range request value can never filter the whole vocabulary. `0.0`
+  (default) disables it — existing behaviour is bit-identical. Verified: 2 new unit tests
+  (min_p=0 noop / min_p=1 argmax-only; tail tokens never sampled at min_p=0.5); 27 core +
+  27 server tests; CLI `--min-p 0.1` and an API request with `"min_p":0.2` both generate
+  correctly.

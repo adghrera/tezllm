@@ -100,6 +100,7 @@ pub struct ParamOverrides {
     pub temperature: Option<f32>,
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
@@ -107,14 +108,15 @@ pub struct ParamOverrides {
     pub seed: Option<u64>,
 }
 
-/// Build `GenParams` from request overrides + server defaults. `top_k` and the
-/// penalty knobs are non-OpenAI extensions (honoured by most clients, e.g.
-/// llama.cpp / vLLM).
+/// Build `GenParams` from request overrides + server defaults. `top_k`, `min_p`
+/// and the penalty knobs are non-OpenAI extensions (honoured by most clients,
+/// e.g. llama.cpp / vLLM).
 pub fn build_params(defaults: &GenParams, o: &ParamOverrides) -> GenParams {
     GenParams {
         temperature: o.temperature.unwrap_or(defaults.temperature),
         top_k: o.top_k.unwrap_or(defaults.top_k),
         top_p: o.top_p.unwrap_or(defaults.top_p),
+        min_p: o.min_p.unwrap_or(defaults.min_p),
         repetition_penalty: o.repetition_penalty.unwrap_or(defaults.repetition_penalty),
         frequency_penalty: o.frequency_penalty.unwrap_or(defaults.frequency_penalty),
         presence_penalty: o.presence_penalty.unwrap_or(defaults.presence_penalty),
@@ -217,6 +219,7 @@ pub async fn chat_completions(
             temperature: req.temperature,
             top_k: req.top_k,
             top_p: req.top_p,
+            min_p: req.min_p,
             repetition_penalty: req.repetition_penalty,
             frequency_penalty: req.frequency_penalty,
             presence_penalty: req.presence_penalty,
@@ -435,6 +438,7 @@ pub async fn completions(
             temperature: req.temperature,
             top_k: req.top_k,
             top_p: req.top_p,
+            min_p: req.min_p,
             repetition_penalty: req.repetition_penalty,
             frequency_penalty: req.frequency_penalty,
             presence_penalty: req.presence_penalty,
@@ -542,6 +546,7 @@ mod tests {
             temperature: 0.6,
             top_k: 20,
             top_p: 0.95,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
@@ -551,6 +556,7 @@ mod tests {
         let o = ParamOverrides {
             temperature: Some(0.0),
             top_k: Some(50),
+            min_p: Some(0.05),
             repetition_penalty: Some(1.2),
             frequency_penalty: Some(0.3),
             max_tokens: Some(64),
@@ -561,6 +567,7 @@ mod tests {
         assert_eq!(p.temperature, 0.0);
         assert_eq!(p.top_k, 50); // request override honoured
         assert_eq!(p.top_p, 0.95); // default kept
+        assert_eq!(p.min_p, 0.05);
         assert_eq!(p.repetition_penalty, 1.2);
         assert_eq!(p.frequency_penalty, 0.3);
         assert_eq!(p.presence_penalty, 0.0); // default kept
