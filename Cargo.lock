@@ -635,6 +635,8 @@ dependencies = [
  "clap",
  "serde_json",
  "tezllm-core",
+ "tezllm-gguf",
+ "tezllm-tokenizer",
 ]
 
 [[package]]

@@ -28,6 +28,7 @@ pub use backend::{Backend, BackendKind};
 pub use config::Qwen3Config;
 pub use qwen4_config::Qwen4Config;
 pub use engine::{ChatReply, ChatSession, Engine, GenOutput, GenStats};
+pub use qwen4::{Qwen4ChatSession, Qwen4Engine};
 pub use sampler::{
     apply_logit_bias, apply_penalties, log_softmax_at, top_logprobs, GenParams, Sampler,
     TokenLogprob,

@@ -4,16 +4,21 @@
 //! tezllm run [OPTIONS] <MODEL>...
 //! ```
 //!
-//! Loads a Qwen3 GGUF (one or more parts), then either runs a one-shot
-//! prompt or an interactive chat REPL. All generation stats go to stderr so
-//! stdout stays pipeable.
+//! Loads a Qwen3 or Qwen4 GGUF (one or more parts; the architecture is
+//! detected from `general.architecture`), then either runs a one-shot prompt
+//! or an interactive chat REPL. All generation stats go to stderr so stdout
+//! stays pipeable.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use tezllm_core::{BackendKind, ChatSession, Engine, GenParams};
+use tezllm_core::{
+    BackendKind, ChatSession, Engine, GenOutput, GenParams, Qwen4ChatSession, Qwen4Engine,
+};
+use tezllm_gguf::GgufFile;
+use tezllm_tokenizer::Tokenizer;
 
 #[derive(Parser)]
 #[command(name = "tezllm", version, about = "Fast local LLM inference for AMD GPUs")]
@@ -24,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run a Qwen3 GGUF model.
+    /// Run a Qwen3 or Qwen4 GGUF model.
     Run {
         /// GGUF file(s); pass every part of a split model in order.
         #[arg(required = true)]
@@ -225,17 +230,17 @@ fn run_model(
     let names: Vec<String> = model.iter().map(|p| p.display().to_string()).collect();
     eprintln!("loading {} ...", names.join(", "));
     let t0 = Instant::now();
-    let engine = load_engine(&model, ctx, &device)?;
+    let engine = load_model(&model, ctx, &device)?;
     let gib = engine.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
     eprintln!(
         "loaded in {:.1}s: {} layers, {} ctx positions, {:.2} GiB weights",
         t0.elapsed().as_secs_f64(),
-        engine.config.n_layer,
+        engine.n_layer(),
         engine.ctx_len(),
         gib
     );
 
-    let mut session = ChatSession::new(engine, system.as_deref());
+    let mut session = Session::new(engine, system.as_deref());
 
     match (prompt, chat) {
         (Some(p), _) => {
@@ -247,23 +252,122 @@ fn run_model(
     Ok(())
 }
 
-/// Resolve the `--device` argument into an engine: `auto` prefers the GPU and
-/// falls back to the CPU (honouring `TEZLLM_DEVICE`); `gpu`/`cpu` force a
-/// backend.
-fn load_engine(
+/// A loaded model, either architecture. The CLI dispatches on
+/// `general.architecture` (`qwen4exp` → [`Qwen4Engine`], anything else →
+/// [`Engine`], which parses the `qwen3.*` config).
+enum Model {
+    Qwen3(Engine),
+    Qwen4(Qwen4Engine),
+}
+
+impl Model {
+    fn n_layer(&self) -> usize {
+        match self {
+            Model::Qwen3(e) => e.config.n_layer,
+            Model::Qwen4(e) => e.config.n_layer,
+        }
+    }
+
+    fn weight_bytes(&self) -> usize {
+        match self {
+            Model::Qwen3(e) => e.weight_bytes(),
+            Model::Qwen4(e) => e.weight_bytes(),
+        }
+    }
+
+    fn ctx_len(&self) -> usize {
+        match self {
+            Model::Qwen3(e) => e.ctx_len(),
+            Model::Qwen4(e) => e.ctx_len(),
+        }
+    }
+
+    fn tokenizer(&self) -> &Tokenizer {
+        match self {
+            Model::Qwen3(e) => &e.tokenizer,
+            Model::Qwen4(e) => &e.tokenizer,
+        }
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[i32],
+        params: &GenParams,
+        stop: &[i32],
+    ) -> tezllm_core::Result<GenOutput> {
+        match self {
+            Model::Qwen3(e) => e.generate(prompt, params, stop),
+            Model::Qwen4(e) => e.generate(prompt, params, stop),
+        }
+    }
+}
+
+/// Resolve the `--device` argument into a loaded model: `auto` prefers the
+/// GPU and falls back to the CPU (honouring `TEZLLM_DEVICE`); `gpu`/`cpu`
+/// force a backend. The architecture is detected from the GGUF header.
+fn load_model(
     model: &[std::path::PathBuf],
     ctx: usize,
     device: &str,
-) -> tezllm_core::Result<Engine> {
-    if device == "auto" {
-        return Engine::load_auto(model, ctx);
+) -> tezllm_core::Result<Model> {
+    let kind = if device == "auto" {
+        None
+    } else {
+        Some(BackendKind::parse(device).ok_or_else(|| {
+            tezllm_core::CoreError::Config(format!(
+                "unknown --device '{device}' (use auto, gpu, or cpu)"
+            ))
+        })?)
+    };
+    let is_qwen4 = GgufFile::open(model)
+        .map(|f| f.architecture() == Some("qwen4exp"))
+        .unwrap_or(false);
+    if is_qwen4 {
+        let engine = match kind {
+            Some(k) => Qwen4Engine::load_backend(model, ctx, k)?,
+            None => Qwen4Engine::load_auto(model, ctx)?,
+        };
+        Ok(Model::Qwen4(engine))
+    } else {
+        let engine = match kind {
+            Some(k) => Engine::load_backend(model, ctx, k)?,
+            None => Engine::load_auto(model, ctx)?,
+        };
+        Ok(Model::Qwen3(engine))
     }
-    let kind = BackendKind::parse(device).ok_or_else(|| {
-        tezllm_core::CoreError::Config(format!(
-            "unknown --device '{device}' (use auto, gpu, or cpu)"
-        ))
-    })?;
-    Engine::load_backend(model, ctx, kind)
+}
+
+/// A chat session over either engine.
+enum Session {
+    Qwen3(ChatSession),
+    Qwen4(Qwen4ChatSession),
+}
+
+impl Session {
+    fn new(engine: Model, system: Option<&str>) -> Self {
+        match engine {
+            Model::Qwen3(e) => Session::Qwen3(ChatSession::new(e, system)),
+            Model::Qwen4(e) => Session::Qwen4(Qwen4ChatSession::new(e, system)),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Session::Qwen3(s) => s.reset(),
+            Session::Qwen4(s) => s.reset(),
+        }
+    }
+
+    fn send(
+        &mut self,
+        user: &str,
+        params: &GenParams,
+    ) -> tezllm_core::Result<tezllm_core::ChatReply> {
+        match self {
+            Session::Qwen3(s) => s.send(user, params),
+            Session::Qwen4(s) => s.send(user, params),
+        }
+    }
 }
 
 fn report(text: &str, stats: &tezllm_core::GenStats) {
@@ -282,7 +386,7 @@ fn report(text: &str, stats: &tezllm_core::GenStats) {
 /// Interactive REPL: one user message per line.
 ///
 /// Commands: `/reset` (clear history), `/exit`, `/quit`, or EOF.
-fn repl(session: &mut ChatSession, params: &GenParams) -> tezllm_core::Result<()> {
+fn repl(session: &mut Session, params: &GenParams) -> tezllm_core::Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let stdin = std::io::stdin();
@@ -359,7 +463,7 @@ fn run_bench(
     let names: Vec<String> = model.iter().map(|p| p.display().to_string()).collect();
     eprintln!("loading {} ...", names.join(", "));
     let t_load = Instant::now();
-    let mut engine = load_engine(&model, ctx, &device)?;
+    let mut engine = load_model(&model, ctx, &device)?;
     let load_secs = t_load.elapsed().as_secs_f64();
     let weight_bytes = engine.weight_bytes();
     let gib = weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -377,7 +481,7 @@ fn run_bench(
     };
 
     // Base prompt (encoded once); cycled to synthesize longer prefill prompts.
-    let base = engine.tokenizer.encode(&prompt)?;
+    let base = engine.tokenizer().encode(&prompt)?;
     if base.is_empty() {
         return Err(tezllm_core::CoreError::EmptyPrompt);
     }

@@ -630,6 +630,66 @@ impl Qwen4Weights {
         Ok(w)
     }
 
+    /// Total host-resident bytes occupied by all weights (quantized matrices
+    /// plus the f32 norm/bias vectors), for logging / memory checks. Device
+    /// backing (when present) duplicates the matrices, so this counts the
+    /// on-disk layout once.
+    pub fn total_bytes(&self) -> usize {
+        fn ht(t: &HostTensor) -> usize {
+            t.bytes.len()
+        }
+        fn f32v(v: &Vec<f32>) -> usize {
+            v.len() * 4
+        }
+        fn opt_ht(t: &Option<HostTensor>) -> usize {
+            t.as_ref().map_or(0, ht)
+        }
+        fn opt_f32v(v: &Option<Vec<f32>>) -> usize {
+            v.as_ref().map_or(0, f32v)
+        }
+        let mut n = ht(&self.token_embd) + ht(&self.per_layer_token_embd);
+        n += f32v(&self.head.hc_norm)
+            + ht(&self.head.hc_up)
+            + ht(&self.head.hc_down)
+            + ht(&self.head.output);
+        for l in &self.layers {
+            n += f32v(&l.hc_attn_norm)
+                + ht(&l.hc_attn_up)
+                + ht(&l.hc_attn_down_inject)
+                + f32v(&l.hc_ffn_norm)
+                + ht(&l.hc_ffn_up)
+                + ht(&l.hc_ffn_down_inject)
+                + ht(&l.ffn_gate_inp)
+                + f32v(&l.ffn_gate_inp_shexp)
+                + ht(&l.ffn_gate_exps)
+                + ht(&l.ffn_up_exps)
+                + ht(&l.ffn_down_exps)
+                + ht(&l.ffn_gate_shexp)
+                + ht(&l.ffn_up_shexp)
+                + ht(&l.ffn_down_shexp)
+                + opt_ht(&l.attn_qkv_gate)
+                + opt_ht(&l.ssm_beta_alpha)
+                + opt_f32v(&l.ssm_conv1d)
+                + opt_f32v(&l.ssm_a)
+                + opt_f32v(&l.ssm_dt_bias)
+                + opt_f32v(&l.ssm_norm)
+                + opt_ht(&l.ssm_out)
+                + opt_ht(&l.attn_q)
+                + opt_ht(&l.attn_k)
+                + opt_ht(&l.attn_v)
+                + opt_f32v(&l.attn_q_norm)
+                + opt_f32v(&l.attn_k_norm)
+                + opt_ht(&l.attn_output)
+                + opt_ht(&l.ple_key)
+                + opt_ht(&l.ple_value)
+                + opt_f32v(&l.ple_norm_key)
+                + opt_f32v(&l.ple_norm_query)
+                + opt_f32v(&l.ple_norm_conv)
+                + opt_f32v(&l.ple_conv1d);
+        }
+        n
+    }
+
     /// Run a batch of independent GEMVs. `reqs[i]` is a row-slice of a tensor;
     /// `xs[i]` is that group's input (exactly `reqs[i].t.cols` floats). Groups
     /// may have **different dtypes and different inputs** — the GPU path issues

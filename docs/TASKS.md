@@ -193,6 +193,17 @@ Unless told otherwise, work the highest-priority incomplete task first.
    Verified: full workspace suite, 13/13 `tezllm-hip --ignored` (Q5_K fast path vs refcpu), 2/2 core
    e2e, 5×64-token decode bit-identical. See `docs/BENCHMARKS.md` "Decode hot-path campaign".
 
+- **Note (2026-12-27, part 6):** *CLI integration landed.* `Qwen4Engine` +
+  `Qwen4ChatSession` (`crates/core/src/qwen4/engine.rs`) wrap the hybrid forward with the
+  standard `GenParams` sampling loop (state reset + full re-prefill per `generate` call, since
+  the Qwen4 state is recurrent); the CLI detects `general.architecture == qwen4exp` and
+  dispatches `run` / `--chat` / `bench` to it, with `auto` GPU→CPU fallback. Chat needed a
+  Jinja fix: generation-block markers in the Qwen4 template are stripped (inner content kept)
+  before minijinja parses. Verified: `--device gpu`/`auto`/`cpu` and `--chat` all answer
+  coherently (~19 tok/s decode, GPU), `tezllm bench` works, Qwen3 CLI unchanged, workspace
+  tests + new ignored GPU smoke test pass. **Remaining:** server integration for Qwen4,
+  split-K, on-device non-GEMV ops.
+
 ---
 
 ## Low priority

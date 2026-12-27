@@ -6,10 +6,9 @@ tezllm loads GGUF-quantized models and runs the full transformer forward pass di
 ROCm/HIP, with **no dependency on llama.cpp or ggml**. The aim is a lightweight, high-performance
 inference engine that ultimately serves an OpenAI-compatible API on modern AMD hardware.
 
-> **Status.** Qwen3-4B runs through the `tezllm-cli` / `tezllm-server` front ends (GPU, with a
-> CPU fallback) and matches llama.cpp end-to-end. Qwen4-35B-A3B runs through the
-> `q4_gpu_generate` / `q4_generate` examples (~18.7–18.9 tok/s decode on a Radeon 8060S); the
-> CLI and server do not yet support the `qwen4exp` architecture. See
+> **Status.** Qwen3-4B and Qwen4-35B-A3B both run through the `tezllm-cli` (GPU, with a CPU
+> fallback) and match llama.cpp end-to-end; Qwen4 decode runs at ~19 tok/s on a Radeon 8060S.
+> The OpenAI-compatible server currently serves Qwen3 only. See
 > [`docs/TASKS.md`](docs/TASKS.md) for current work and
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured numbers.
 
@@ -22,8 +21,8 @@ inference engine that ultimately serves an OpenAI-compatible API on modern AMD h
   the GEMV kernel.
 - **Qwen3-4B** — dense transformer through the CLI and the OpenAI-compatible server.
 - **Qwen4-35B-A3B** — hybrid 256-expert MoE (8 active) with SSM layers, hyper-connections and
-  PLE, run via the `q4_*` examples: matrix multiplies (GEMVs) on the GPU, the remaining
-  oracle-validated logic on the host.
+  PLE through the CLI: matrix multiplies (GEMVs) on the GPU, the remaining oracle-validated
+  logic on the host.
 - **Oracle-validated tokenizer** — hand-rolled BPE that reproduces Hugging Face `tokenizers`
   semantics exactly (verified by differential fuzzing).
 - **Per-layer KV cache** — correct causal attention across all layers, with incremental
@@ -112,36 +111,31 @@ Type one message per line; `/reset` clears the conversation, `/exit` (or `/q`) q
 
 ### Qwen4-35B-A3B
 
-The CLI and server currently load Qwen3 models only, so Qwen4 is run through the
-`tezllm-core` examples. They take the two GGUF parts in order, a raw prompt, and a
-token count (greedy decoding, no chat template):
+The CLI detects the architecture from `general.architecture`, so the same
+`run` / `bench` commands work with the two Qwen4 parts in order (chat template
+applied, `--device auto` by default):
 
 ```bash
-# Hybrid GPU path: GEMVs on the device, SSM / attention / MoE / PLE on the host.
-cargo run --release -p tezllm-core --example q4_gpu_generate -- \
+./target/release/tezllm-cli run \
   models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
-  "The capital of France is" 64
+  --prompt "What is the capital of France?" --temp 0 --max-tokens 64
 
-# CPU reference path (same arguments; ~0.8 tok/s, useful as a correctness check).
-cargo run --release -p tezllm-core --example q4_generate -- \
+./target/release/tezllm-cli run \
   models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
-  "The capital of France is" 64
+  models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf --chat
 ```
 
-The prompt and token count are optional (defaults: `"The capital of France is"`, 8 tokens).
-Weight upload takes ~9 s; decode runs at ~18.7–18.9 tok/s on a Radeon 8060S
-(`gfx1151`), bit-identical to the CPU path. Set `TEZLLM_PROFILE=1` (plus
-`TEZLLM_PROFILE_CALLS=1` for per-call-type detail) to print phase / GEMV timing.
+Weight upload takes ~9 s; decode runs at ~19 tok/s on a Radeon 8060S
+(`gfx1151`). Qwen4 chat re-prefills the whole conversation on each turn (its
+state is recurrent), so later turns are slower than Qwen3's incremental cache
+reuse. `--device cpu` runs the same forward pass on the host (~1 tok/s).
 
-To verify that all 912 tensors of both parts resolve and fit on the device:
-
-```bash
-cargo run --release -p tezllm-core --example qwen4_load -- \
-  models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
-```
+Raw-prompt, no-chat-template generation is still available via the examples
+(`q4_gpu_generate` for the hybrid GPU path, `q4_generate` for the CPU
+reference; both take `<part1> <part2> ["prompt"] [n_tokens]`), and
+`qwen4_load` verifies that all 912 tensors resolve and fit on the device.
+Set `TEZLLM_PROFILE=1` (plus `TEZLLM_PROFILE_CALLS=1`) for phase / GEMV timing.
 
 ### Options
 
@@ -224,8 +218,8 @@ implementation was validated.
 
 The Qwen4 forward pass (`crates/core/src/qwen4/`) is a hybrid: every matrix multiply runs as a
 HIP GEMV on the device, while the SSM recurrence, attention, hyper-connections, MoE routing and
-PLE stay on the host over the fp32 activations the kernels return. It is driven by the
-`q4_gpu_generate` / `q4_generate` examples above, not by the `Engine` yet.
+PLE stay on the host over the fp32 activations the kernels return. The `Qwen4Engine`
+(`crates/core/src/qwen4/engine.rs`) drives it from the CLI, alongside the `q4_*` examples.
 
 ## License
 

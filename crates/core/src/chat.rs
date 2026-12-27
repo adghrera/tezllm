@@ -95,6 +95,44 @@ pub fn qwen3_chat_prompt(system: Option<&str>, user: &str) -> String {
     render(system, &[Message::user(user)])
 }
 
+/// Drop `{% generation %} … {% endgeneration %}` markers from a template,
+/// keeping the inner content. These blocks (llama.cpp / HF) only mark which
+/// tokens belong to the generated assistant turn; for plain text rendering
+/// they are no-ops. Whitespace-control dashes (`{%-` / `-%}`) on the removed
+/// markers are honoured so the surrounding text is unchanged.
+fn strip_generation_blocks(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{%") {
+        let after_open = &rest[open + 2..];
+        let Some(close_rel) = after_open.find("%}") else {
+            break;
+        };
+        let tag = &after_open[..close_rel];
+        let trim_left = tag.starts_with('-');
+        let trim_right = tag.ends_with('-');
+        let inner = tag.trim_matches('-').trim();
+        let first_word = inner.split_whitespace().next().unwrap_or("");
+        if first_word == "generation" || first_word == "endgeneration" {
+            out.push_str(&rest[..open]);
+            if trim_left {
+                let trimmed = out.trim_end().to_owned();
+                out.clear();
+                out.push_str(&trimmed);
+            }
+            rest = &after_open[close_rel + 2..];
+            if trim_right {
+                rest = rest.trim_start();
+            }
+        } else {
+            out.push_str(&rest[..open + 2 + close_rel + 2]);
+            rest = &after_open[close_rel + 2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Render a conversation with a model-supplied Jinja chat template (the GGUF
 /// `tokenizer.chat_template`), the way llama.cpp does.
 ///
@@ -130,7 +168,12 @@ pub fn render_jinja(
         "add_generation_prompt": add_generation_prompt,
     });
 
-    env.add_template("chat", template)
+    // Some templates (Qwen4) use the llama.cpp/HF `{% generation %} …
+    // {% endgeneration %}` blocks, which only mark which tokens should be
+    // generated — they carry no rendering content. minijinja does not know
+    // the statement, so drop the markers (keeping the inner content).
+    let template = strip_generation_blocks(template);
+    env.add_template("chat", &template)
         .map_err(|e| crate::CoreError::ChatTemplate(format!("parse: {e}")))?;
     let t = env
         .get_template("chat")
@@ -254,6 +297,29 @@ mod tests {
         assert_eq!(render_jinja(template, None, &hi).unwrap(), "GREETING");
         let bye = vec![Message::user("Bye")];
         assert_eq!(render_jinja(template, None, &bye).unwrap(), "OTHER");
+    }
+
+    #[test]
+    fn strip_generation_blocks_keeps_inner_content() {
+        let t = "A{%- generation -%}\nB{%- endgeneration -%}\nC";
+        assert_eq!(strip_generation_blocks(t), "ABC");
+        // Plain markers without whitespace control keep surrounding text.
+        let t2 = "A{% generation %}B{% endgeneration %}C";
+        assert_eq!(strip_generation_blocks(t2), "ABC");
+        // Other statements are left untouched.
+        let t3 = "{% if x %}yes{% endif %}";
+        assert_eq!(strip_generation_blocks(t3), t3);
+    }
+
+    #[test]
+    fn render_jinja_generation_block_renders_inner() {
+        let template = "\
+{%- for m in messages %}[{{ m.role }}:{{ m.content }}]{% generation %}({{ m.content }}){% endgeneration %}{%- endfor %}{% if add_generation_prompt %}<GEN>{% endif %}";
+        let msgs = vec![Message::user("Hi")];
+        assert_eq!(
+            render_jinja(template, None, &msgs).unwrap(),
+            "[user:Hi](Hi)<GEN>"
+        );
     }
 
     #[test]
