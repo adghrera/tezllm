@@ -15,6 +15,50 @@ use tezllm_hip::{gemv_mode_of, GemvMultiDesc, refcpu, Buffer};
 use crate::weights::hip_dtype;
 use crate::{CoreError, Result};
 
+// --- optional GEMV profiling (TEZLLM_PROFILE=1) -----------------------------
+// Accumulates wall time spent inside the GPU GEMV paths (single + batched),
+// so a driver can subtract it from the total forward time to get the
+// host-side (CPU logic + allocations) share. The env var is checked once;
+// the counters are relaxed atomics. Zero overhead in normal runs beyond one
+// OnceLock deref per GEMV call.
+static PROFILE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static PROFILE_SINGLE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROFILE_BATCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROFILE_SINGLE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROFILE_BATCH_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn profile_on() -> bool {
+    *PROFILE_ON.get_or_init(|| std::env::var_os("TEZLLM_PROFILE").is_some())
+}
+
+/// Reset the GEMV profiling counters (call right before the phase to measure).
+pub fn profile_reset() {
+    use std::sync::atomic::Ordering::Relaxed;
+    PROFILE_SINGLE_NS.store(0, Relaxed);
+    PROFILE_BATCH_NS.store(0, Relaxed);
+    PROFILE_SINGLE_CALLS.store(0, Relaxed);
+    PROFILE_BATCH_CALLS.store(0, Relaxed);
+}
+
+/// Total GEMV time accumulated since the last [`profile_reset`], in seconds.
+pub fn profile_gemv_secs() -> f64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PROFILE_SINGLE_NS.load(Relaxed) + PROFILE_BATCH_NS.load(Relaxed)) as f64 / 1e9
+}
+
+/// One-line GEMV profiling report (meaningful only when `TEZLLM_PROFILE` was set).
+pub fn profile_report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let single = PROFILE_SINGLE_NS.load(Relaxed) as f64 / 1e9;
+    let batch = PROFILE_BATCH_NS.load(Relaxed) as f64 / 1e9;
+    let sc = PROFILE_SINGLE_CALLS.load(Relaxed);
+    let bc = PROFILE_BATCH_CALLS.load(Relaxed);
+    format!(
+        "gemv: single {single:.3}s / {sc} calls, batch {batch:.3}s / {bc} calls, total {:.3}s",
+        single + batch
+    )
+}
+
 /// Device-resident backing for a [`HostTensor`]: the quantized weight matrix
 /// plus per-launch scratch input/output buffers. Present only when the tensor
 /// is driven by the HIP GEMV kernels; `HostTensor::gpu == None` keeps the pure
@@ -120,6 +164,17 @@ impl HostTensor {
     /// kernel and the D2H copy after it — a pipeline drain per launch (~1400
     /// launches/token) would cost more than the kernels themselves.
     fn gpu_gemv(&self, g: &GpuTensor, r0: usize, r1: usize, x: &[f32]) -> Vec<f32> {
+        if !profile_on() {
+            return self.gpu_gemv_inner(g, r0, r1, x);
+        }
+        let t0 = std::time::Instant::now();
+        let out = self.gpu_gemv_inner(g, r0, r1, x);
+        PROFILE_SINGLE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        PROFILE_SINGLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    fn gpu_gemv_inner(&self, g: &GpuTensor, r0: usize, r1: usize, x: &[f32]) -> Vec<f32> {
         let rows = r1 - r0;
         let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
         g.x.copy_from_host(&f32_slice_to_bytes(x)).expect("gpu gemv: upload x");
@@ -447,6 +502,17 @@ impl Qwen4Weights {
     /// Groups sharing the same input buffer (the common case: every GEMV of one
     /// forward level reads the same activation) upload it once.
     pub fn gemv_batch(&self, reqs: &[GemvReq], xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+        if !profile_on() {
+            return self.gemv_batch_inner(reqs, xs);
+        }
+        let t0 = std::time::Instant::now();
+        let out = self.gemv_batch_inner(reqs, xs);
+        PROFILE_BATCH_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        PROFILE_BATCH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    fn gemv_batch_inner(&self, reqs: &[GemvReq], xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
         assert_eq!(reqs.len(), xs.len(), "one input per request");
         let n = reqs.len();
         if n == 0 {

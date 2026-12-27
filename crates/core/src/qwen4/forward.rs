@@ -578,18 +578,31 @@ impl Qwen4Forward {
                     max_s = dot;
                 }
             }
+            // Softmax weights once per position. The previous form re-evaluated
+            // exp() for *every* (d, p) pair — head_dim × (pos+1) exp calls per
+            // head instead of pos+1 — and the d-outer/p-inner loop read v at a
+            // kv_dim stride. p-outer/d-inner keeps the same per-d accumulation
+            // order (p = 0..=pos over a zeroed row), so results are
+            // bit-identical while reading each v row contiguously.
+            let mut weights = Vec::with_capacity(pos + 1);
             let mut sum_exp = 0.0f32;
             for &s in scores.iter() {
-                sum_exp += (s - max_s).exp();
+                let ew = (s - max_s).exp();
+                sum_exp += ew;
+                weights.push(ew);
             }
-            // weighted sum of v
-            for d in 0..head_dim {
-                let mut acc = 0.0f32;
-                for p in 0..=pos {
-                    let w = (scores[p] - max_s).exp() / sum_exp;
-                    acc += w * state.v_cache[slot][p * kv_dim + hk * head_dim + d];
+            for wgt in weights.iter_mut() {
+                *wgt /= sum_exp;
+            }
+            // weighted sum of v (attn_out starts zeroed; += over p in order)
+            let out_row = &mut attn_out[h * head_dim..(h + 1) * head_dim];
+            for p in 0..=pos {
+                let w = weights[p];
+                let v_base = p * kv_dim + hk * head_dim;
+                let v_row = &state.v_cache[slot][v_base..v_base + head_dim];
+                for d in 0..head_dim {
+                    out_row[d] += w * v_row[d];
                 }
-                attn_out[h * head_dim + d] = acc;
             }
         }
 
