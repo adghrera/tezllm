@@ -94,7 +94,9 @@ pub(crate) fn hip_dtype(t: GGUFType) -> Option<i32> {
         GGUFType::Q4_0 => refcpu::Q4_0,
         GGUFType::Q8_0 => refcpu::Q8_0,
         GGUFType::Q4_K => refcpu::Q4_K,
+        GGUFType::Q5_K => refcpu::Q5_K,
         GGUFType::Q6_K => refcpu::Q6_K,
+        GGUFType::IQ4_NL => refcpu::IQ4_NL,
         _ => return None,
     })
 }
