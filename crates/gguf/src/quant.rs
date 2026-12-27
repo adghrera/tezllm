@@ -140,7 +140,12 @@ impl GGUFType {
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | I8 => 32,
             Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | Q8_K | IQ2_XXS | IQ2_XS | IQ3_XXS | IQ4_XS => 256,
             IQ1_S | IQ1_M => 256,
-            IQ4_NL | IQ3_S | IQ2_S => 256,
+            // IQ4_NL is a 32-value non-linear 4-bit block (ggml QK4_NL=32):
+            // fp16 `d` + 16 packed-nibble bytes = 18 B (4.5 bpw). Not 256 —
+            // that undercounts every IQ4_NL tensor 8x (e.g. Qwen4's
+            // per_layer_token_embd: 11.5 GiB, not 1.4 GiB).
+            IQ4_NL => 32,
+            IQ3_S | IQ2_S => 256,
             _ => 1,
         }
     }
@@ -217,5 +222,21 @@ mod tests {
         assert_eq!(GGUFType::F16.nbytes(100).unwrap(), 200);
         assert_eq!(GGUFType::from_u32(12).unwrap(), GGUFType::Q4_K);
         assert!(GGUFType::from_u32(999).is_err());
+    }
+
+    #[test]
+    fn iq4_nl_is_32_value_block_not_256() {
+        // IQ4_NL (ggml QK4_NL=32): 18 B per 32 values = 4.5 bpw. Regression
+        // guard for the 8x undercount that broke Qwen4's IQ4_NL tensors.
+        assert_eq!(GGUFType::IQ4_NL.block_size(), 32);
+        assert_eq!(GGUFType::IQ4_NL.block_bytes(), Some(18));
+        // Qwen4-35B token_embd: 248320x2048 IQ4_NL -> 286,064,640 B.
+        assert_eq!(GGUFType::IQ4_NL.nbytes(248320 * 2048).unwrap(), 286_064_640);
+        // Qwen4-35B per_layer_token_embd: 160003584x128 -> fills the 11.5 GiB
+        // second GGUF part (11,520,258,048 B + header).
+        assert_eq!(
+            GGUFType::IQ4_NL.nbytes(160003584 * 128).unwrap(),
+            11_520_258_048
+        );
     }
 }
