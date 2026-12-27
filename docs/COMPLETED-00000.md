@@ -47,3 +47,25 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   `ChatSession::turn` now time both phases and `ChatReply` carries the stats. The CLI prints
   `[prefill … tok/s | decode … tok/s]` per turn; `tezllm-server` logs the same per request to
   stderr. Verified live on Qwen3-4B (e.g. prefill 9.6 tok/s, decode 8.7 tok/s).
+
+### T-002 · Jinja chat-template support
+
+- **Priority:** High
+- **Phase:** P1 (serving)
+- **Added:** 2026-12-26
+- **Summary:** Replace the hardcoded Qwen3 template with model-supplied Jinja templates.
+- **Description:** Load each model's `chat_template` from the GGUF tokenizer metadata and render it
+  with a Jinja2 engine, the way llama.cpp does. Needed for the serving API to work with arbitrary
+  chat models and for correct multi-turn behavior across models. Tool/function-call template
+  variants are a follow-on.
+- **Completed:** 2026-12-26
+- **Notes:** `Tokenizer` now reads GGUF `tokenizer.chat_template` (new `chat_template()` getter).
+  New `chat::render_jinja` renders with **minijinja** (+ `minijinja-contrib`'s `pycompat` for the
+  Python string methods the templates use — `.startswith`, `.split`, …) and `chat::render_auto`
+  picks the model template when present, else the hardcoded Qwen3 fallback. `ChatSession::turn` and
+  the server's chat handler both go through `render_auto`; the server captures the template once at
+  startup. The template gets `messages` (system first), `tools` (empty — tool calls are a
+  follow-on) and `add_generation_prompt`. 4 new unit tests; the real Qwen3 GGUF template renders
+  byte-identical to the hardcoded one, and live smoke tests (CLI + server) still produce
+  "Paris." / "Tokyo" / "2 + 2 = 4.". Stop-token ids remain Qwen3-specific (only `eos` generalises);
+  generalising stops across models is left as future work.

@@ -391,7 +391,11 @@ impl ChatSession {
 
     /// Generate the next assistant turn from the current history.
     pub fn turn(&mut self, params: &GenParams) -> Result<ChatReply> {
-        let text = chat::render(self.system.as_deref(), &self.history);
+        let text = chat::render_auto(
+            self.engine.tokenizer.chat_template(),
+            self.system.as_deref(),
+            &self.history,
+        )?;
         let all = self.engine.tokenizer.encode(&text)?;
 
         // Longest common prefix with the cached token stream.

@@ -1,6 +1,8 @@
-//! Hardcoded Qwen3 instruct chat template (P0).
+//! Chat rendering: the model-supplied Jinja template when the GGUF has one,
+//! with a hardcoded Qwen3 instruct template as the fallback.
 //!
-//! Matches the no-tools branch of the GGUF `tokenizer.chat_template`:
+//! The hardcoded fallback matches the no-tools branch of the Qwen3
+//! `tokenizer.chat_template`:
 //!
 //! ```text
 //! [<|im_start|>system\n{system}<|im_end|>\n]
@@ -12,7 +14,8 @@
 //!
 //! The `<|...|>` control tokens are assembled character-by-character so no
 //! source file ever contains a literal control-token sequence (which can be
-//! mangled by some tooling). Jinja templating is deferred to P1.
+//! mangled by some tooling). When a Jinja template is used, those tokens come
+//! from the (data) template string, not the source.
 
 /// Build `<|name|>` without a literal in the source.
 fn ctl(name: &str) -> String {
@@ -49,17 +52,22 @@ impl Message {
 
 /// Append one `<|im_start|>role\n content <|im_end|>\n` block.
 fn push_block(s: &mut String, role: Role, content: &str) {
-    let role_name = match role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-    };
+    let role_name = role_name(role);
     s.push_str(&ctl("im_start"));
     s.push_str(role_name);
     s.push('\n');
     s.push_str(content);
     s.push_str(&ctl("im_end"));
     s.push('\n');
+}
+
+/// The wire name of a role (what chat templates and the OpenAI API use).
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
 }
 
 /// Render a full conversation (optional system + messages) plus, when the last
@@ -85,6 +93,63 @@ pub fn render(system: Option<&str>, messages: &[Message]) -> String {
 /// Convenience: single-turn prompt (system optional + one user message).
 pub fn qwen3_chat_prompt(system: Option<&str>, user: &str) -> String {
     render(system, &[Message::user(user)])
+}
+
+/// Render a conversation with a model-supplied Jinja chat template (the GGUF
+/// `tokenizer.chat_template`), the way llama.cpp does.
+///
+/// The template receives `messages` (system first, if any, then the
+/// conversation), `tools` (empty — tool/function-call rendering is a
+/// follow-on) and `add_generation_prompt` (true when the model should respond,
+/// i.e. the last message is not an assistant turn). Python-style string
+/// methods the templates use (`.startswith`, `.split`, …) are provided by
+/// `minijinja-contrib`'s `pycompat`.
+pub fn render_jinja(
+    template: &str,
+    system: Option<&str>,
+    messages: &[Message],
+) -> crate::Result<String> {
+    let mut env = minijinja::Environment::new();
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+
+    // Build the `messages` list the template expects: system first (templates
+    // commonly check `messages[0].role == 'system'`), then the conversation.
+    let mut msgs = Vec::with_capacity(messages.len() + 1);
+    if let Some(sys) = system {
+        msgs.push(serde_json::json!({ "role": "system", "content": sys }));
+    }
+    for m in messages {
+        msgs.push(serde_json::json!({ "role": role_name(m.role), "content": m.content }));
+    }
+
+    let add_generation_prompt = messages.last().map_or(true, |m| m.role != Role::Assistant);
+
+    let ctx = serde_json::json!({
+        "messages": msgs,
+        "tools": [],
+        "add_generation_prompt": add_generation_prompt,
+    });
+
+    env.add_template("chat", template)
+        .map_err(|e| crate::CoreError::ChatTemplate(format!("parse: {e}")))?;
+    let t = env
+        .get_template("chat")
+        .map_err(|e| crate::CoreError::ChatTemplate(format!("lookup: {e}")))?;
+    t.render(ctx).map_err(|e| crate::CoreError::ChatTemplate(format!("render: {e}")))
+}
+
+/// Render with the model's Jinja template when the GGUF supplied one, else fall
+/// back to the hardcoded Qwen3 template. This is the single entry point the
+/// engine and the server use, so both paths pick the template consistently.
+pub fn render_auto(
+    template: Option<&str>,
+    system: Option<&str>,
+    messages: &[Message],
+) -> crate::Result<String> {
+    match template {
+        Some(t) => render_jinja(t, system, messages),
+        None => Ok(render(system, messages)),
+    }
 }
 
 /// Stop token ids for chat generation.
@@ -152,5 +217,48 @@ mod tests {
         let p2 = render(None, &msgs2);
         assert!(p2.ends_with("a1<|im_end|>\n"));
         assert!(!p2.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn render_auto_falls_back_to_hardcoded_without_template() {
+        let msgs = vec![Message::user("Hi"), Message::assistant("Hello")];
+        assert_eq!(render_auto(None, Some("sys"), &msgs).unwrap(), render(Some("sys"), &msgs));
+    }
+
+    #[test]
+    fn render_jinja_messages_and_generation_prompt() {
+        // Plain-text template (no control tokens) exercising messages + the
+        // generation-prompt flag.
+        let template = "\
+{%- for m in messages %}[{{ m.role }}:{{ m.content }}]{%- endfor %}\
+{%- if add_generation_prompt %}<GEN>{% endif %}";
+
+        let msgs = vec![Message::user("Hi")];
+        assert_eq!(render_jinja(template, None, &msgs).unwrap(), "[user:Hi]<GEN>");
+
+        // A system message is passed to the template as the first message.
+        assert_eq!(render_jinja(template, Some("sys"), &msgs).unwrap(), "[system:sys][user:Hi]<GEN>");
+
+        // No generation prompt when the conversation ends with an assistant turn.
+        let msgs2 = vec![Message::user("q"), Message::assistant("a")];
+        assert_eq!(render_jinja(template, None, &msgs2).unwrap(), "[user:q][assistant:a]");
+    }
+
+    #[test]
+    fn render_jinja_pycompat_string_methods() {
+        // `.startswith` is a Python method minijinja lacks natively; pycompat
+        // provides it.
+        let template = "\
+{%- if messages[0].content.startswith('Hello') %}GREETING{% else %}OTHER{% endif %}";
+        let hi = vec![Message::user("Hello there")];
+        assert_eq!(render_jinja(template, None, &hi).unwrap(), "GREETING");
+        let bye = vec![Message::user("Bye")];
+        assert_eq!(render_jinja(template, None, &bye).unwrap(), "OTHER");
+    }
+
+    #[test]
+    fn render_jinja_invalid_template_is_an_error() {
+        let msgs = vec![Message::user("Hi")];
+        assert!(render_jinja("{% for %}", None, &msgs).is_err());
     }
 }

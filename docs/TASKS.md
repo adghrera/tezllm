@@ -16,17 +16,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 
 ## High priority
 
-### T-002 · Jinja chat-template support
-
-- **Priority:** High
-- **Phase:** P1 (serving)
-- **Added:** 2026-12-26
-- **Summary:** Replace the hardcoded Qwen3 template with model-supplied Jinja templates.
-- **Description:** Load each model's `chat_template` from the GGUF tokenizer metadata and render it
-  with a Jinja2 engine, the way llama.cpp does. Needed for the serving API to work with arbitrary
-  chat models and for correct multi-turn behavior across models. Tool/function-call template
-  variants are a follow-on.
-
 ### T-003 · Add the MIT LICENSE file
 
 - **Priority:** High

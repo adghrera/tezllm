@@ -24,6 +24,9 @@ use crate::openai::*;
 pub struct AppState {
     pub engine: Arc<Mutex<Engine>>,
     pub model_alias: String,
+    /// The model's Jinja chat template (GGUF `tokenizer.chat_template`), if it
+    /// supplied one; `None` falls back to the hardcoded Qwen3 template.
+    pub chat_template: Option<String>,
     /// Defaults used when a request omits a sampling field.
     pub defaults: GenParams,
     pub created: i64,
@@ -174,7 +177,13 @@ pub async fn chat_completions(
         return error(StatusCode::BAD_REQUEST, "messages must not be empty", INVALID);
     }
 
-    let prompt = chat::render(system.as_deref(), &messages);
+    let prompt =
+        match chat::render_auto(state.chat_template.as_deref(), system.as_deref(), &messages) {
+            Ok(p) => p,
+            Err(e) => {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), SERVER)
+            }
+        };
     let params =
         build_params(&state.defaults, req.temperature, req.top_p, req.max_tokens, req.seed);
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();

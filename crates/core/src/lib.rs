@@ -38,6 +38,8 @@ pub enum CoreError {
     CtxOverflow { pos: usize, max: usize },
     #[error("empty prompt")]
     EmptyPrompt,
+    #[error("chat template: {0}")]
+    ChatTemplate(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }

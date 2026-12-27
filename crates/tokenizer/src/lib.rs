@@ -113,6 +113,8 @@ pub struct Tokenizer {
     bos_id: Option<i32>,
     eos_id: Option<i32>,
     pad_id: Option<i32>,
+    /// Model-supplied Jinja chat template (GGUF `tokenizer.chat_template`), if present.
+    chat_template: Option<String>,
 }
 
 impl Tokenizer {
@@ -173,6 +175,7 @@ impl Tokenizer {
         let bos_id = f.meta_u64("tokenizer.ggml.bos_token_id").map(|v| v as i32);
         let eos_id = f.meta_u64("tokenizer.ggml.eos_token_id").map(|v| v as i32);
         let pad_id = f.meta_u64("tokenizer.ggml.padding_token_id").map(|v| v as i32);
+        let chat_template = f.meta_str("tokenizer.chat_template").map(str::to_owned);
 
         let split_re = Regex::new(SPLIT_PATTERN)?;
         let byte_to_char = byte_to_unicode();
@@ -189,6 +192,7 @@ impl Tokenizer {
             bos_id,
             eos_id,
             pad_id,
+            chat_template,
         })
     }
 
@@ -352,6 +356,12 @@ impl Tokenizer {
     }
     pub fn pad(&self) -> Option<i32> {
         self.pad_id
+    }
+
+    /// The model-supplied Jinja chat template (GGUF `tokenizer.chat_template`),
+    /// if the export included one.
+    pub fn chat_template(&self) -> Option<&str> {
+        self.chat_template.as_deref()
     }
 }
 
