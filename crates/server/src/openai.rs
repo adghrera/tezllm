@@ -114,6 +114,9 @@ pub struct ChatCompletionRequest {
     /// implies `logprobs`).
     #[serde(default)]
     pub top_logprobs: Option<usize>,
+    /// Number of completions to generate per input (clamped to `[1, 16]`).
+    /// Sample *i* uses `seed + i`, so samples differ but stay reproducible.
+    /// Not supported with `stream: true`.
     #[serde(default)]
     pub n: Option<usize>,
 }
@@ -281,8 +284,10 @@ pub struct CompletionRequest {
     /// implies `logprobs`).
     #[serde(default)]
     pub top_logprobs: Option<usize>,
-    /// One completion per prompt; `n>1` replication is not implemented.
-    #[allow(dead_code)]
+    /// Number of completions to generate per prompt (clamped to `[1, 16]`).
+    /// Sample *i* uses `seed + i`, so samples differ but stay reproducible.
+    /// Choice indices run `prompt_index * n + sample`.
+    #[serde(default)]
     pub n: Option<usize>,
 }
 

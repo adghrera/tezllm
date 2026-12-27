@@ -55,6 +55,9 @@ fn gen_id(prefix: &str) -> String {
 
 /// One generation result, ready to be turned into a response.
 struct GenResult {
+    /// Choice index in the response (`prompt_index * n + sample` for
+    /// completions; the sample index for chat).
+    index: usize,
     stats: GenStats,
     text: String,
     finish_reason: &'static str,
@@ -231,11 +234,6 @@ pub async fn chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    if let Some(n) = req.n {
-        if n != 1 {
-            return error(StatusCode::BAD_REQUEST, "only n=1 is supported", INVALID);
-        }
-    }
     let (system, messages) = match map_messages(&req.messages) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, e, INVALID),
@@ -270,47 +268,79 @@ pub async fn chat_completions(
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
 
+    // Completions per input; capped to keep single-engine latency sane.
+    // Sample i uses seed+i, so samples differ but stay reproducible.
+    let n = req.n.unwrap_or(1).clamp(1, 16);
+
     if req.stream.unwrap_or(false) {
+        if n > 1 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "n > 1 is not supported with streaming",
+                INVALID,
+            );
+        }
         return chat_completions_stream(state, prompt, params, stops, max_tokens);
     }
 
     let st = state.clone();
-    let handle = tokio::task::spawn_blocking(move || -> Result<GenResult, String> {
+    let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
         let mut guard = st.engine.lock().map_err(|_| "engine lock poisoned".to_string())?;
         let toks = guard.tokenizer.encode(&prompt).map_err(|e| e.to_string())?;
         if toks.is_empty() {
             return Err("empty prompt after tokenization".to_string());
         }
         let stop_ids = chat::stop_token_ids(guard.tokenizer.eos());
-        let gen = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
-        let text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
-        Ok(GenResult {
-            stats: gen.stats,
-            text,
-            finish_reason: finish_reason(gen.tokens.len(), max_tokens),
-            token_logprobs: gen.token_logprobs,
-        })
+        let mut results = Vec::with_capacity(n);
+        for s in 0..n {
+            let mut p = params.clone();
+            p.seed = params.seed.wrapping_add(s as u64);
+            let gen = guard.generate(&toks, &p, &stop_ids).map_err(|e| e.to_string())?;
+            let text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
+            results.push(GenResult {
+                index: s,
+                stats: gen.stats,
+                text,
+                finish_reason: finish_reason(gen.tokens.len(), max_tokens),
+                token_logprobs: gen.token_logprobs,
+            });
+        }
+        Ok(results)
     });
 
     match handle.await {
-        Ok(Ok(r)) => {
-            let stats = r.stats;
-            log_stats("chat", &stats);
+        Ok(Ok(results)) => {
+            let mut total_p = 0;
+            let mut total_c = 0;
+            let single = results.len() == 1;
+            let choices: Vec<ChatChoice> = results
+                .into_iter()
+                .map(|r| {
+                    total_p += r.stats.prompt_tokens;
+                    total_c += r.stats.completion_tokens;
+                    if single {
+                        log_stats("chat", &r.stats);
+                    } else {
+                        log_stats(&format!("chat[{}]", r.index), &r.stats);
+                    }
+                    ChatChoice {
+                        index: r.index,
+                        message: AssistantMessage { role: "assistant", content: r.text },
+                        finish_reason: r.finish_reason,
+                        logprobs: build_logprobs(&state.tokenizer, &r.token_logprobs),
+                    }
+                })
+                .collect();
             Json(ChatCompletionResponse {
                 id: gen_id("chatcmpl"),
                 object: "chat.completion",
                 created: now(),
                 model: state.model_alias.clone(),
-                choices: vec![ChatChoice {
-                    index: 0,
-                    message: AssistantMessage { role: "assistant", content: r.text },
-                    finish_reason: r.finish_reason,
-                    logprobs: build_logprobs(&state.tokenizer, &r.token_logprobs),
-                }],
+                choices,
                 usage: Usage {
-                    prompt_tokens: stats.prompt_tokens,
-                    completion_tokens: stats.completion_tokens,
-                    total_tokens: stats.prompt_tokens + stats.completion_tokens,
+                    prompt_tokens: total_p,
+                    completion_tokens: total_c,
+                    total_tokens: total_p + total_c,
                 },
             })
             .into_response()
@@ -463,7 +493,17 @@ pub async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
+    // Completions per prompt; capped to keep single-engine latency sane.
+    // Sample i uses seed+i, so samples differ but stay reproducible.
+    let n = req.n.unwrap_or(1).clamp(1, 16);
     if req.stream.unwrap_or(false) {
+        if n > 1 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "n > 1 is not supported with streaming",
+                INVALID,
+            );
+        }
         return error(
             StatusCode::NOT_IMPLEMENTED,
             "streaming is only supported for /v1/chat/completions",
@@ -496,21 +536,26 @@ pub async fn completions(
     let st = state.clone();
     let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
         let mut guard = st.engine.lock().map_err(|_| "engine lock poisoned".to_string())?;
-        let mut results = Vec::with_capacity(prompts.len());
-        for prompt in &prompts {
+        let mut results = Vec::with_capacity(prompts.len() * n);
+        for (pi, prompt) in prompts.iter().enumerate() {
             let toks = guard.tokenizer.encode(prompt).map_err(|e| e.to_string())?;
             if toks.is_empty() {
                 return Err("empty prompt after tokenization".to_string());
             }
             let stop_ids = chat::stop_token_ids(guard.tokenizer.eos());
-            let gen = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
-            let text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
-            results.push(GenResult {
-                stats: gen.stats,
-                text,
-                finish_reason: finish_reason(gen.tokens.len(), max_tokens),
-                token_logprobs: gen.token_logprobs,
-            });
+            for s in 0..n {
+                let mut p = params.clone();
+                p.seed = params.seed.wrapping_add(s as u64);
+                let gen = guard.generate(&toks, &p, &stop_ids).map_err(|e| e.to_string())?;
+                let text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
+                results.push(GenResult {
+                    index: pi * n + s,
+                    stats: gen.stats,
+                    text,
+                    finish_reason: finish_reason(gen.tokens.len(), max_tokens),
+                    token_logprobs: gen.token_logprobs,
+                });
+            }
         }
         Ok(results)
     });
@@ -521,13 +566,12 @@ pub async fn completions(
             let mut total_c = 0;
             let choices: Vec<CompletionChoice> = results
                 .into_iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    log_stats(&format!("completion[{i}]"), &r.stats);
+                .map(|r| {
+                    log_stats(&format!("completion[{}]", r.index), &r.stats);
                     total_p += r.stats.prompt_tokens;
                     total_c += r.stats.completion_tokens;
                     CompletionChoice {
-                        index: i,
+                        index: r.index,
                         text: r.text,
                         finish_reason: r.finish_reason,
                         logprobs: build_logprobs(&state.tokenizer, &r.token_logprobs),

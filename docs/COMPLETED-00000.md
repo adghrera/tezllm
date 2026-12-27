@@ -296,3 +296,24 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   core + 28 server tests; live requests on both endpoints return correct shapes
   (greedy "Hello" at logprob -0.228 with top-3; completions " Paris" -0.409, no
   top_logprobs key when not requested).
+
+### T-020 · n (multiple completions) on both endpoints
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** Honour OpenAI's `n` parameter: generate multiple completions per prompt.
+- **Description:** `n` was parsed but rejected ("only n=1 is supported") on chat and ignored
+  on completions. Implement it: `n` choices per input on `/v1/chat/completions` and
+  `/v1/completions`, with OpenAI's choice-index ordering (`prompt_index * n + sample` for
+  completions) and aggregated usage.
+- **Completed:** 2026-12-26
+- **Notes:** **Decisions:** `n` clamped to `[1, 16]` (single-engine server; unbounded n
+  means unbounded latency); sample *i* uses `seed + i` so samples *differ* (the engine is
+  deterministic per seed) while staying reproducible — n=1 keeps the exact requested seed,
+  so single-completion behaviour is bit-identical to before; `stream: true` with `n > 1`
+  returns 400 (streaming is single-choice); per-generation speed logs (`chat[0]`,
+  `completion[2]`, ...). Removed the old "only n=1" guard. Verified: 28 server tests;
+  live checks — chat n=2 gives two distinct completions with summed usage; completions
+  2 prompts × n=2 gives indices 0-3 with Paris/Paris + Tokyo/Tokyo diverging per sample;
+  stream+n=2 → 400; n=1 unchanged.
