@@ -137,6 +137,7 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
         .route("/v1/models", axum::routing::get(server::models))
         .route("/v1/chat/completions", axum::routing::post(server::chat_completions))
         .route("/v1/completions", axum::routing::post(server::completions))
+        .route("/v1/embeddings", axum::routing::post(server::embeddings))
         .with_state(state);
 
     let addr = format!("{}:{}", args.host, args.port);

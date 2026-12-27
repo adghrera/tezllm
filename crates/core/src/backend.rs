@@ -40,6 +40,12 @@ pub trait Backend: Send {
         pos: usize,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>>;
+
+    /// Run one forward step and return the **final hidden state** — the
+    /// residual stream after the output norm, *before* the lm_head. Same
+    /// KV-cache side effects as [`Self::forward`]. This is the embedding of
+    /// `token` under last-token pooling.
+    fn embed(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<Vec<f32>>;
 }
 
 /// Which backend the engine runs on.

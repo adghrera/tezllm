@@ -139,6 +139,7 @@ SDKs and tooling work against it unchanged.
 | `GET /v1/models` | Lists the loaded model. |
 | `POST /v1/chat/completions` | Chat — stateless; the full `messages` history is rendered with the chat template on each request. |
 | `POST /v1/completions` | Legacy raw-text completion. |
+| `POST /v1/embeddings` | Embeddings via last-token pooling (L2-normalised; `dimensions` truncates + renormalises). The loaded model is a causal LM, not a trained embedding model — treat vectors as a rough similarity signal. |
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{

@@ -306,22 +306,11 @@ impl CpuBackend {
     }
 }
 
-impl Backend for CpuBackend {
-    fn weight_bytes(&self) -> usize {
-        self.weights.total_bytes()
-    }
-
-    fn ctx_len(&self) -> usize {
-        self.max_seq
-    }
-
-    fn forward(
-        &mut self,
-        cfg: &Qwen3Config,
-        token: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+impl CpuBackend {
+    /// Run one forward step for `token` at sequence position `pos`, returning
+    /// the final hidden state (residual stream after the output norm). Also
+    /// writes this token's K/V into the cache.
+    fn step(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<Vec<f32>> {
         if pos >= self.max_seq {
             return Err(CoreError::CtxOverflow { pos, max: self.max_seq });
         }
@@ -366,13 +355,39 @@ impl Backend for CpuBackend {
             }
         }
 
-        // Final norm + tied lm_head.
+        // Final norm; the hidden state is the residual stream after this.
         let x = rmsnorm(&x, &self.weights.output_norm, cfg.rms_eps);
+        Ok(x)
+    }
+}
+
+impl Backend for CpuBackend {
+    fn weight_bytes(&self) -> usize {
+        self.weights.total_bytes()
+    }
+
+    fn ctx_len(&self) -> usize {
+        self.max_seq
+    }
+
+    fn forward(
+        &mut self,
+        cfg: &Qwen3Config,
+        token: i32,
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let x = self.step(cfg, token, pos)?;
         if want_logits {
+            // Tied lm_head: logits = token_embd · hidden.
             Ok(Some(self.weights.token_embd.gemv(&x)))
         } else {
             Ok(None)
         }
+    }
+
+    fn embed(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<Vec<f32>> {
+        self.step(cfg, token, pos)
     }
 }
 

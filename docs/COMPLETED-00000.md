@@ -376,3 +376,27 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   (OpenAI doesn't either). Verified: 29 server tests; live — echo=true gives
   "The capital of France is Paris. The" with completion_tokens 8 (= 5 prompt + 3
   generated), echo=false unchanged (3), echo+stream leads with the prompt chunk.
+
+### T-024 · /v1/embeddings
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** OpenAI-compatible embeddings endpoint via last-token pooling.
+- **Description:** Add `POST /v1/embeddings`: `Backend::embed` (new trait method — runs one
+  forward step and returns the final hidden state, the residual stream after the output
+  norm, before the lm_head), `Engine::embed` (last-token pooling over the prompt), and the
+  handler + request/response types.
+- **Completed:** 2026-12-26
+- **Notes:** Refactor: each backend's `forward` body moved into an inherent `step` method;
+  `forward`/`embed` are thin trait wrappers (GPU downloads `x` after sync; CPU returns the
+  normed hidden state). **Decisions:** outputs L2-normalised (OpenAI returns unit vectors;
+  cosine is the standard use); `dimensions` truncates then renormalises (Matryoshka-style,
+  OpenAI behaviour); `encoding_format` must be "float" (base64 → 400); token-id inputs and
+  empty inputs → 400; over-context inputs → 400 (not 500 — it's the client's input).
+  **Honest caveat (documented in README):** the loaded model is a causal LM, not a
+  bi-encoder trained for embeddings — last-token pooling gives anisotropic vectors (all
+  pairwise cosines land ~0.85-0.95 on Qwen3-4B), so treat them as a rough signal, not a
+  replacement for a trained embedding model. Verified: 30 core + 30 server tests; live —
+  norm exactly 1.0, dim 2560, `dimensions:64` → 64 dims, base64/oversize-dims → 400,
+  identical inputs → bit-identical vectors.

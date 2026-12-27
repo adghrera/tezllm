@@ -738,6 +738,103 @@ pub async fn completions(
     }
 }
 
+/// `POST /v1/embeddings` — single-vector embeddings via **last-token pooling**
+/// of the final hidden state (the standard decoder-only recipe; the loaded
+/// model is a causal LM, not a bi-encoder trained for embeddings).
+///
+/// **Decisions:** outputs are L2-normalised (OpenAI returns unit vectors, and
+/// cosine similarity is the standard use); `dimensions` truncates then
+/// re-normalises (Matryoshka-style); `encoding_format` must be `"float"`
+/// (base64 is rejected); token-id inputs are not supported; inputs longer
+/// than the KV context are a 400.
+pub async fn embeddings(
+    State(state): State<AppState>,
+    Json(req): Json<EmbeddingRequest>,
+) -> Response {
+    match req.encoding_format.as_deref() {
+        None | Some("float") => {}
+        Some(other) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("only encoding_format \"float\" is supported (got \"{other}\")"),
+                INVALID,
+            );
+        }
+    }
+    let inputs = req.input.as_vec();
+    if inputs.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "input must not be empty", INVALID);
+    }
+    if req.dimensions == Some(0) {
+        return error(StatusCode::BAD_REQUEST, "dimensions must be >= 1", INVALID);
+    }
+    let dims = req.dimensions;
+    let model = req.model.clone().unwrap_or_else(|| state.model_alias.clone());
+
+    let st = state.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut guard =
+            st.engine.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "engine lock poisoned".to_string()))?;
+        let mut data = Vec::with_capacity(inputs.len());
+        let mut total_tokens = 0usize;
+        for (i, input) in inputs.iter().enumerate() {
+            let toks = st
+                .tokenizer
+                .encode(input)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize: {e}")))?;
+            if toks.is_empty() {
+                return Err((StatusCode::BAD_REQUEST, format!("input[{i}] is empty after tokenization")));
+            }
+            if toks.len() > guard.ctx_len() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("input[{i}] exceeds context length ({} > {} tokens)", toks.len(), guard.ctx_len()),
+                ));
+            }
+            let mut emb = guard
+                .embed(&toks)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            total_tokens += toks.len();
+            if let Some(d) = dims {
+                if d > emb.len() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("dimensions {d} exceeds hidden size {}", emb.len()),
+                    ));
+                }
+                emb.truncate(d);
+            }
+            // L2-normalise: OpenAI returns unit vectors.
+            let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in &mut emb {
+                    *x /= norm;
+                }
+            }
+            data.push(EmbeddingData { object: "embedding", index: i, embedding: emb });
+        }
+        Ok::<_, (StatusCode, String)>((data, total_tokens))
+    });
+
+    match handle.await {
+        Ok(Ok((data, total_tokens))) => {
+            eprintln!("embeddings: {} input(s), {} tokens", data.len(), total_tokens);
+            Json(EmbeddingResponse {
+                object: "list",
+                data,
+                model,
+                usage: EmbeddingUsage { prompt_tokens: total_tokens, total_tokens },
+            })
+            .into_response()
+        }
+        Ok(Err((status, msg))) => {
+            let kind = if status.is_client_error() { INVALID } else { SERVER };
+            error(status, msg, kind)
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"), SERVER),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests (pure, no GPU)
 // ---------------------------------------------------------------------------

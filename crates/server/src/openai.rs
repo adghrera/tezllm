@@ -389,6 +389,48 @@ pub struct CompletionChoice {
 }
 
 // ---------------------------------------------------------------------------
+// /v1/embeddings
+// ---------------------------------------------------------------------------
+
+/// Embedding request. `input` accepts a string or a list of strings (token-id
+/// inputs are not supported). Only `encoding_format: "float"` is honoured.
+#[derive(Debug, Deserialize)]
+pub struct EmbeddingRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub input: Prompt,
+    /// Only `"float"` is supported; anything else is a 400.
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+    /// Truncate the embedding to this many dimensions, then L2-renormalise
+    /// (Matryoshka-style, as OpenAI does). Must be in `1..=hidden_size`.
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingResponse {
+    pub object: &'static str,
+    pub data: Vec<EmbeddingData>,
+    pub model: String,
+    pub usage: EmbeddingUsage,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingData {
+    pub object: &'static str,
+    pub index: usize,
+    pub embedding: Vec<f32>,
+}
+
+/// OpenAI's embeddings `usage` carries only prompt/total tokens.
+#[derive(Debug, Serialize)]
+pub struct EmbeddingUsage {
+    pub prompt_tokens: usize,
+    pub total_tokens: usize,
+}
+
+// ---------------------------------------------------------------------------
 // /v1/models
 // ---------------------------------------------------------------------------
 
@@ -564,6 +606,42 @@ mod tests {
         assert_eq!(lp["content"][0]["token"], "hi");
         assert_eq!(lp["content"][0]["logprob"], -0.25);
         assert_eq!(lp["content"][0]["top_logprobs"][0]["token"], "hi");
+    }
+
+    #[test]
+    fn embedding_request_and_response_shapes() {
+        // String input.
+        let r: EmbeddingRequest =
+            serde_json::from_str(r#"{"model":"e","input":"hello"}"#).unwrap();
+        assert_eq!(r.input.as_vec(), vec!["hello".to_string()]);
+        assert_eq!(r.encoding_format, None);
+        assert_eq!(r.dimensions, None);
+
+        // Array input + options.
+        let r: EmbeddingRequest = serde_json::from_str(
+            r#"{"input":["a","b"],"encoding_format":"float","dimensions":64}"#,
+        )
+        .unwrap();
+        assert_eq!(r.input.as_vec(), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(r.dimensions, Some(64));
+
+        // Response shape: object list, per-item embedding, usage.
+        let resp = EmbeddingResponse {
+            object: "list",
+            data: vec![EmbeddingData {
+                object: "embedding",
+                index: 0,
+                embedding: vec![0.5, -0.5],
+            }],
+            model: "m".to_string(),
+            usage: EmbeddingUsage { prompt_tokens: 3, total_tokens: 3 },
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"][0]["object"], "embedding");
+        assert_eq!(v["data"][0]["index"], 0);
+        assert_eq!(v["usage"]["total_tokens"], 3);
+        assert!(v["usage"].get("completion_tokens").is_none());
     }
 
     #[test]

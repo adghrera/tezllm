@@ -101,26 +101,11 @@ impl GpuBackend {
     }
 }
 
-impl Backend for GpuBackend {
-    fn weight_bytes(&self) -> usize {
-        self.weights.total_bytes()
-    }
-
-    fn ctx_len(&self) -> usize {
-        self.kv.max_seq
-    }
-
-    /// Run one forward step for `token` at sequence position `pos`.
-    ///
-    /// Writes this token's K/V into the cache, then (if `want_logits`) returns
-    /// the logits for the *next* token. The hidden state is left in `x`.
-    fn forward(
-        &mut self,
-        cfg: &Qwen3Config,
-        token: i32,
-        pos: usize,
-        want_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+impl GpuBackend {
+    /// Run one forward step for `token` at sequence position `pos`, leaving
+    /// the final hidden state (residual stream after the output norm) in
+    /// `self.x`. Also writes this token's K/V into the cache.
+    fn step(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<()> {
         if pos >= self.kv.max_seq {
             return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
         }
@@ -220,18 +205,40 @@ impl Backend for GpuBackend {
             }
         }
 
-        // Final norm (in place) + tied lm_head.
+        // Final norm (in place). The hidden state stays in `self.x`.
         unsafe {
             hip::rmsnorm(
                 fp(&self.x), self.weights.output_norm.f32_ptr(), fp(&self.x),
                 1, n_embd, n_embd, n_embd, c.rms_eps,
             )?;
         }
+        Ok(())
+    }
+}
+
+impl Backend for GpuBackend {
+    fn weight_bytes(&self) -> usize {
+        self.weights.total_bytes()
+    }
+
+    fn ctx_len(&self) -> usize {
+        self.kv.max_seq
+    }
+
+    fn forward(
+        &mut self,
+        cfg: &Qwen3Config,
+        token: i32,
+        pos: usize,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        self.step(cfg, token, pos)?;
         if want_logits {
+            // Tied lm_head: logits = token_embd · hidden.
             unsafe {
                 hip::gemv(
                     self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
-                    c.vocab_size, n_embd, fp(&self.x), fp(&self.logits),
+                    cfg.vocab_size, cfg.n_embd, fp(&self.x), fp(&self.logits),
                 )?;
             }
             Device::synchronize()?;
@@ -240,6 +247,13 @@ impl Backend for GpuBackend {
         } else {
             Ok(None)
         }
+    }
+
+    fn embed(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<Vec<f32>> {
+        self.step(cfg, token, pos)?;
+        Device::synchronize()?;
+        let bytes = self.x.download()?;
+        Ok(bytes_to_f32s(&bytes))
     }
 }
 
@@ -339,6 +353,29 @@ impl Engine {
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
         self.backend.forward(&self.config, token, pos, want_logits)
+    }
+
+    /// Embed `prompt` with **last-token pooling**: run the whole prompt
+    /// through the model and return the final hidden state of the *last*
+    /// token (residual stream after the output norm, before the lm_head).
+    /// This is the standard decoder-only embedding recipe.
+    ///
+    /// Leaves the KV cache populated with the prompt; the next `generate`
+    /// call overwrites it from position 0, so no explicit clear is needed.
+    pub fn embed(&mut self, prompt: &[i32]) -> Result<Vec<f32>> {
+        if prompt.is_empty() {
+            return Err(CoreError::EmptyPrompt);
+        }
+        let n = prompt.len();
+        for (i, &tok) in prompt.iter().enumerate() {
+            if i + 1 == n {
+                // Last token: return its hidden state.
+                return self.backend.embed(&self.config, tok, i);
+            }
+            // Earlier tokens: just advance the KV cache.
+            self.backend.forward(&self.config, tok, i, false)?;
+        }
+        unreachable!("prompt is non-empty")
     }
 
     /// Generate up to `max_tokens` tokens after `prompt` (prefill from
