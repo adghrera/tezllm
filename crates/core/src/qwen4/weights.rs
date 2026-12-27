@@ -585,6 +585,9 @@ pub struct Qwen4Weights {
     /// Persistent device buffers for batched GEMVs, allocated on first use
     /// (GPU path only). Interior mutability so [`Self::gemv_batch`] stays `&self`.
     batch: RefCell<Option<BatchBufs>>,
+    /// GPU keep-awake heartbeat (GPU path only; see `tezllm_hip::heartbeat`).
+    /// Stops and joins on drop. `TEZLLM_HEARTBEAT=0` disables.
+    pub heartbeat: Option<tezllm_hip::heartbeat::Heartbeat>,
 }
 
 impl Qwen4Weights {
@@ -605,6 +608,7 @@ impl Qwen4Weights {
             head,
             layers,
             batch: RefCell::new(None),
+            heartbeat: None,
         })
     }
 
@@ -619,6 +623,10 @@ impl Qwen4Weights {
             layer.upload_gpu()?;
         }
         w.head.upload_gpu()?;
+        // Keep the device awake between the many short GEMVs of a token: the
+        // post-idle launch penalty (~50-90µs) otherwise dominates the hybrid
+        // path. TEZLLM_HEARTBEAT=0 disables.
+        w.heartbeat = tezllm_hip::heartbeat::start(tezllm_hip::heartbeat::DEFAULT_PERIOD_US);
         Ok(w)
     }
 
@@ -879,6 +887,7 @@ mod tests {
             },
             layers: vec![],
             batch: RefCell::new(None),
+            heartbeat: None,
         };
 
         let cols = 64usize;

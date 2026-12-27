@@ -219,6 +219,179 @@ impl Qwen4State {
 }
 
 // ---------------------------------------------------------------------------
+// parallel SSM section (worker-pool job)
+// ---------------------------------------------------------------------------
+
+/// One token's parallelizable SSM section: per-head L2-norm of q/k, the
+/// gated-delta recurrence and the gated RMSNorm — see
+/// [`Qwen4Forward::ssm_layer`].
+///
+/// # Safety invariants (why the `Sync` impl below is sound)
+///
+/// [`Pool::run`](crate::pool::Pool::run) calls [`SsmParJob::run`]
+/// concurrently from all participants. Every mutable buffer is partitioned
+/// by the same strided mapping "worker `w` handles items `w, w+n, w+2n, …`":
+///
+/// - `q`/`k` (phase 1): disjoint `d_state`-sized chunks; the `bar_l2`
+///   barrier orders phase 2 (which only reads them) after phase 1.
+/// - `state`/`out` (phase 2): disjoint `d_state²` state blocks and
+///   `d_state` output slices — one per v-head.
+/// - `out`/`normed` (phase 3): the same head→worker mapping as phase 2
+///   (phases 2+3 are fused per head), so each worker reads the `out` slice
+///   it wrote itself and writes a disjoint `normed` slice — no cross-worker
+///   access at all.
+/// - `v`, `z`, `ssm_norm`, `gate`, `beta` are read-only.
+///
+/// Raw pointers are never shared across a barrier or between workers: each
+/// use derives a short-lived slice for the calling worker's own items only.
+struct SsmParJob<'a> {
+    /// `[n_k_heads * d_state]` — L2-normalized in place (phase 1).
+    q: *mut f32,
+    /// `[n_k_heads * d_state]` — L2-normalized in place (phase 1).
+    k: *mut f32,
+    /// `[d_inner]` conv-output values (read-only).
+    v: &'a [f32],
+    /// `[d_inner]` gate projection (read-only, phase 3).
+    z: &'a [f32],
+    /// `[d_state]` norm weights (read-only, phase 3).
+    ssm_norm: &'a [f32],
+    /// `[n_v_heads]` (read-only).
+    gate: &'a [f32],
+    /// `[n_v_heads]` (read-only).
+    beta: &'a [f32],
+    /// `[n_v_heads * d_state²]` recurrent state — see invariants above.
+    state: *mut f32,
+    /// `[d_inner]` recurrence output — see invariants above.
+    out: *mut f32,
+    /// `[d_inner]` gated-norm output — see invariants above.
+    normed: *mut f32,
+    d_state: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    rms_eps: f32,
+    scale: f32,
+    /// Phase barrier: phase 2 must not read q/k until phase 1 has normalized
+    /// every chunk. Single use (the job is constructed fresh per layer).
+    bar_l2: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: the phase-wise disjointness above ensures no two workers ever
+// touch the same memory concurrently; `bar_l2` orders the only phase
+// transition (q/k chunk writes in phase 1 → reads in phase 2). The
+// immutable references are `Sync`; the raw pointers follow the same strided
+// partition, and each worker only ever derives slices for its own items.
+unsafe impl Sync for SsmParJob<'_> {}
+
+impl SsmParJob<'_> {
+    /// Run this worker's share (`w` of `n` participants):
+    /// 1. L2-normalize the q/k heads (2·`n_k_heads` chunks),
+    /// 2. then, fused per v-head: the gated-delta recurrence and its gated
+    ///    RMSNorm (same worker does both, so `out` needs no second barrier).
+    fn run(&self, w: usize, n: usize) {
+        let ds = self.d_state;
+
+        // Phase 1: L2-normalize q and k per head: x / sqrt(sum(x^2) + eps).
+        let n_chunks = 2 * self.n_k_heads;
+        for c in (w..n_chunks).step_by(n) {
+            let blk: &mut [f32] = if c < self.n_k_heads {
+                // SAFETY: disjoint `d_state` chunk; see struct invariants.
+                unsafe { std::slice::from_raw_parts_mut(self.q.add(c * ds), ds) }
+            } else {
+                let c2 = c - self.n_k_heads;
+                // SAFETY: as above.
+                unsafe { std::slice::from_raw_parts_mut(self.k.add(c2 * ds), ds) }
+            };
+            let mut ss = 0.0f32;
+            for &val in blk.iter() {
+                ss += val * val;
+            }
+            let inv = 1.0 / (ss + self.rms_eps).sqrt();
+            for val in blk.iter_mut() {
+                *val *= inv;
+            }
+        }
+        // Order phase 2 after phase 1 (heads read q/k chunks that another
+        // worker may have normalized).
+        self.bar_l2.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        while self.bar_l2.load(std::sync::atomic::Ordering::Acquire) < n {
+            std::hint::spin_loop();
+        }
+
+        // Phases 2+3, fused per head (same worker: recurrence → gated norm).
+        for hv in (w..self.n_v_heads).step_by(n) {
+            self.rec_head(hv);
+            self.norm_head(hv);
+        }
+    }
+
+    /// Gated-delta recurrence for v-head `hv` — bit-identical to the serial
+    /// loop it replaces (same op order, f32 throughout).
+    fn rec_head(&self, hv: usize) {
+        let ds = self.d_state;
+        let qk_head = hv % self.n_k_heads; // q/k head for this v-head
+        // SAFETY: disjoint per-head slices; see struct invariants. The
+        // slices live only for this call.
+        let q_h: &[f32] =
+            unsafe { std::slice::from_raw_parts(self.q.add(qk_head * ds), ds) };
+        let k_h: &[f32] =
+            unsafe { std::slice::from_raw_parts(self.k.add(qk_head * ds), ds) };
+        let v_h = &self.v[hv * ds..(hv + 1) * ds];
+        let block: &mut [f32] = unsafe {
+            std::slice::from_raw_parts_mut(self.state.add(hv * ds * ds), ds * ds)
+        };
+        let g = self.gate[hv].exp();
+        // state *= exp(gate)
+        for val in block.iter_mut() {
+            *val *= g;
+        }
+        // delta[j] = (v[j] - dot(block[j,:], k)) * beta
+        let mut delta = [0.0f32; 256]; // capacity asserted at construction
+        for j in 0..ds {
+            let mut sum = 0.0f32;
+            for i in 0..ds {
+                sum += block[j * ds + i] * k_h[i];
+            }
+            delta[j] = (v_h[j] - sum) * self.beta[hv];
+        }
+        // block[j,:] += delta[j] * k  and  out[j] = dot(block[j,:], q) * scale
+        let out_h: &mut [f32] =
+            unsafe { std::slice::from_raw_parts_mut(self.out.add(hv * ds), ds) };
+        for j in 0..ds {
+            let mut dot = 0.0f32;
+            for i in 0..ds {
+                block[j * ds + i] += delta[j] * k_h[i];
+                dot += block[j * ds + i] * q_h[i];
+            }
+            out_h[j] = dot * self.scale;
+        }
+    }
+
+    /// Gated RMSNorm for v-head `hv`: `rms_norm(out) * ssm_norm * sigmoid(z)`
+    /// — bit-identical to the serial `rms_norm` + scaling it replaces (f64
+    /// accumulation, same order of multiplies).
+    fn norm_head(&self, hv: usize) {
+        let ds = self.d_state;
+        // SAFETY: this worker wrote `out[hv]` itself in `rec_head`; the
+        // slice is read-only here.
+        let out_h: &[f32] =
+            unsafe { std::slice::from_raw_parts(self.out.add(hv * ds), ds) };
+        let mut sum = 0.0f64;
+        for &v in out_h {
+            sum += (v * v) as f64;
+        }
+        let mean = sum / ds as f64;
+        let scale = 1.0f32 / (((mean + self.rms_eps as f64) as f32).sqrt());
+        // SAFETY: disjoint per-head slice; see struct invariants.
+        let normed_h: &mut [f32] =
+            unsafe { std::slice::from_raw_parts_mut(self.normed.add(hv * ds), ds) };
+        for d in 0..ds {
+            normed_h[d] =
+                out_h[d] * scale * self.ssm_norm[d] * sigmoid(self.z[hv * ds + d]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the forward runner
 // ---------------------------------------------------------------------------
 
@@ -233,6 +406,9 @@ pub struct Qwen4Forward {
     pub kv_slot: Vec<usize>,
     ssm_slot: Vec<usize>,
     is_ple: Vec<bool>,
+    /// Persistent worker pool for the per-token host-side recurrences (SSM
+    /// gated-delta). Created at model load; joins on drop.
+    pool: crate::pool::Pool,
 }
 
 impl Qwen4Forward {
@@ -309,7 +485,17 @@ impl Qwen4Forward {
             }
         }
 
-        Ok(Self { w, cfg, n_trunk, rope_cos, rope_sin, kv_slot, ssm_slot, is_ple })
+        Ok(Self {
+            w,
+            cfg,
+            n_trunk,
+            rope_cos,
+            rope_sin,
+            kv_slot,
+            ssm_slot,
+            is_ple,
+            pool: crate::pool::Pool::new(),
+        })
     }
 
     /// Apply RoPE to the first `rope_dim` dims of one head's `head_dim` vector.
@@ -484,67 +670,37 @@ impl Qwen4Forward {
         kk.copy_from_slice(&conv_out[q_len..2 * q_len]);
         v.copy_from_slice(&conv_out[2 * q_len..]);
 
-        // L2-normalize q and k per head: x / sqrt(sum(x^2) + eps)
-        let l2 = |blk: &mut [f32]| {
-            for head in blk.chunks_mut(d_state) {
-                let mut ss = 0.0f32;
-                for &val in head.iter() {
-                    ss += val * val;
-                }
-                let inv = 1.0 / (ss + cfg.rms_eps).sqrt();
-                for val in head.iter_mut() {
-                    *val *= inv;
-                }
-            }
-        };
-        l2(&mut q);
-        l2(&mut kk);
-
-        // gated-delta recurrence, one [d_state x d_state] state per v-head
-        let ssm_state = &mut state.ssm_state[slot];
+        // L2-normalize q and k per head, run the gated-delta recurrence and
+        // apply the gated RMSNorm — all parallel across v-heads on the worker
+        // pool. Every phase maps heads/chunks to workers with the same
+        // stride, so each head's state block and output slice is private to
+        // one worker, and the per-head arithmetic is exactly the serial
+        // loop's — results are bit-identical to the single-threaded path.
+        let ssm_state_slot: &mut [f32] = &mut state.ssm_state[slot];
         let scale = 1.0 / (d_state as f32).sqrt();
         let mut gdn_out = vec![0.0f32; d_inner];
-        for hv in 0..n_v_heads {
-            let qk_head = hv % n_k_heads; // q/k head for this v-head
-            let q_h = &q[qk_head * d_state..(qk_head + 1) * d_state];
-            let k_h = &kk[qk_head * d_state..(qk_head + 1) * d_state];
-            let v_h = &v[hv * d_state..(hv + 1) * d_state];
-            let block = &mut ssm_state[hv * d_state * d_state..(hv + 1) * d_state * d_state];
-            let g = gate[hv].exp();
-            // state *= exp(gate)
-            for val in block.iter_mut() {
-                *val *= g;
-            }
-            // delta[j] = (v[j] - dot(block[j,:], k)) * beta
-            let mut delta = vec![0.0f32; d_state];
-            for j in 0..d_state {
-                let mut sum = 0.0f32;
-                for i in 0..d_state {
-                    sum += block[j * d_state + i] * k_h[i];
-                }
-                delta[j] = (v_h[j] - sum) * beta[hv];
-            }
-            // block[j,:] += delta[j] * k  and  out[j] = dot(block[j,:], q) * scale
-            for j in 0..d_state {
-                let mut dot = 0.0f32;
-                for i in 0..d_state {
-                    block[j * d_state + i] += delta[j] * k_h[i];
-                    dot += block[j * d_state + i] * q_h[i];
-                }
-                gdn_out[hv * d_state + j] = dot * scale;
-            }
-        }
-
-        // gated RMSNorm: per v-head, rms_norm(out) * ssm_norm * sigmoid(z)
-        let ssm_norm = layer.ssm_norm.as_ref().unwrap();
         let mut normed = vec![0.0f32; d_inner];
-        for hv in 0..n_v_heads {
-            let out_h = &gdn_out[hv * d_state..(hv + 1) * d_state];
-            let norm_h = rms_norm(out_h, cfg.rms_eps);
-            for d in 0..d_state {
-                normed[hv * d_state + d] = norm_h[d] * ssm_norm[d] * sigmoid(z[hv * d_state + d]);
-            }
-        }
+        let ssm_norm = layer.ssm_norm.as_ref().unwrap();
+        assert!(d_state <= 256, "ssm d_state {d_state} exceeds stack delta capacity");
+        let job = SsmParJob {
+            q: q.as_mut_ptr(),
+            k: kk.as_mut_ptr(),
+            v: &v,
+            z,
+            ssm_norm: &ssm_norm[..],
+            gate: &gate,
+            beta: &beta,
+            state: ssm_state_slot.as_mut_ptr(),
+            out: gdn_out.as_mut_ptr(),
+            normed: normed.as_mut_ptr(),
+            d_state,
+            n_k_heads,
+            n_v_heads,
+            rms_eps: cfg.rms_eps,
+            scale,
+            bar_l2: std::sync::atomic::AtomicUsize::new(0),
+        };
+        self.pool.run(|w, n| job.run(w, n));
 
         // ssm_out @ normed → block_out [n_embd]
         Ok(layer.ssm_out.as_ref().unwrap().gemv(&normed))
