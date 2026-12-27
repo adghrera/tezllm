@@ -317,3 +317,24 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   live checks — chat n=2 gives two distinct completions with summed usage; completions
   2 prompts × n=2 gives indices 0-3 with Paris/Paris + Tokyo/Tokyo diverging per sample;
   stream+n=2 → 400; n=1 unchanged.
+
+### T-021 · Streaming for /v1/completions
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** SSE streaming for the legacy completions endpoint (was 501).
+- **Description:** `/v1/completions` with `stream: true` returned 501. Implement it with
+  OpenAI-shaped `text_completion` chunks (per-token `text` deltas, terminal chunk with
+  `finish_reason`, then `data: [DONE]`), reusing the chat stream's machinery
+  (`StreamingDecoder` + `StopFilter` + bounded-channel backpressure).
+- **Completed:** 2026-12-26
+- **Notes:** New `CompletionChunk`/`CompletionChunkChoice` types + a
+  `StreamEvent::CompletionChunk` variant; the SSE mapping was refactored into a shared
+  `stream_event_to_sse` helper (chat stream now uses it too — regression-checked).
+  **Decisions:** streaming requires exactly one prompt (400 otherwise; multi-prompt
+  streaming would need interleaved choice indices — not worth the complexity for a legacy
+  endpoint); `n > 1` + stream stays 400 (from T-020). Per-turn speed logging works
+  (`completion(stream): prefill … | decode …`). Verified: 29 server tests (incl. new chunk
+  shape test); live stream shows correct chunk sequence; multi-prompt stream → 400; chat
+  stream regression intact.

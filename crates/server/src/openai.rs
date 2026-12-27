@@ -242,6 +242,51 @@ impl ChatCompletionChunk {
 }
 
 // ---------------------------------------------------------------------------
+// /v1/completions — streaming chunks (stream: true)
+// ---------------------------------------------------------------------------
+
+/// One server-sent `text_completion` chunk. `text` carries the newly decoded
+/// text; the final chunk has empty text and a `finish_reason`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompletionChunk {
+    pub id: String,
+    pub object: &'static str,
+    pub created: i64,
+    pub model: String,
+    pub choices: Vec<CompletionChunkChoice>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompletionChunkChoice {
+    pub index: usize,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<&'static str>,
+}
+
+impl CompletionChunk {
+    /// A chunk carrying newly decoded text.
+    pub fn text_chunk(id: &str, model: &str, created: i64, text: &str) -> Self {
+        Self::new(id, model, created, text.to_string(), None)
+    }
+
+    /// The terminal chunk: empty text plus the finish reason.
+    pub fn finish_chunk(id: &str, model: &str, created: i64, finish_reason: &'static str) -> Self {
+        Self::new(id, model, created, String::new(), Some(finish_reason))
+    }
+
+    fn new(id: &str, model: &str, created: i64, text: String, finish_reason: Option<&'static str>) -> Self {
+        Self {
+            id: id.to_string(),
+            object: "text_completion",
+            created,
+            model: model.to_string(),
+            choices: vec![CompletionChunkChoice { index: 0, text, finish_reason }],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // /v1/completions (legacy)
 // ---------------------------------------------------------------------------
 
@@ -505,6 +550,20 @@ mod tests {
         assert_eq!(lp["content"][0]["token"], "hi");
         assert_eq!(lp["content"][0]["logprob"], -0.25);
         assert_eq!(lp["content"][0]["top_logprobs"][0]["token"], "hi");
+    }
+
+    #[test]
+    fn completion_chunk_serializes_with_expected_shape() {
+        let c = CompletionChunk::text_chunk("cmpl-x", "m", 1, "Hello");
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["object"], "text_completion");
+        assert_eq!(v["choices"][0]["text"], "Hello");
+        assert!(v["choices"][0].get("finish_reason").is_none());
+
+        let f = CompletionChunk::finish_chunk("cmpl-x", "m", 1, "stop");
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["choices"][0]["text"], "");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
     }
 
     #[test]

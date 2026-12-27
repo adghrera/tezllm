@@ -98,6 +98,8 @@ fn build_logprob_entry(tokenizer: &Tokenizer, e: &TokenLogprob) -> LogprobEntry 
 enum StreamEvent {
     /// A `chat.completion.chunk` to send.
     Chunk(ChatCompletionChunk),
+    /// A `text_completion` chunk to send.
+    CompletionChunk(CompletionChunk),
     /// The terminal `data: [DONE]` marker.
     Done,
     /// A mid-stream error, surfaced as an OpenAI error envelope.
@@ -468,23 +470,125 @@ fn chat_completions_stream(
         }
     });
 
-    let stream = ReceiverStream::new(rx).map(|ev| -> std::result::Result<Event, Infallible> {
-        match ev {
-            StreamEvent::Chunk(c) => match serde_json::to_string(&c) {
-                Ok(s) => Ok(Event::default().data(s)),
-                Err(e) => {
-                    Ok(Event::default().data(format!(r#"{{"error":"chunk serialization: {e}"}}"#)))
-                }
-            },
-            StreamEvent::Err(msg) => {
-                match serde_json::to_string(&ErrorResponse::new(msg, SERVER)) {
-                    Ok(s) => Ok(Event::default().data(s)),
-                    Err(_) => Ok(Event::default().data(r#"{"error":"serialization failed"}"#)),
-                }
+    let stream = ReceiverStream::new(rx).map(stream_event_to_sse);
+    Sse::new(stream).into_response()
+}
+
+/// Map one [`StreamEvent`] to an SSE [`Event`]. Infallible: serialization
+/// failures become inline error payloads rather than dropping the stream.
+fn stream_event_to_sse(ev: StreamEvent) -> Result<Event, Infallible> {
+    let data = match ev {
+        StreamEvent::Chunk(c) => serde_json::to_string(&c),
+        StreamEvent::CompletionChunk(c) => serde_json::to_string(&c),
+        StreamEvent::Err(msg) => serde_json::to_string(&ErrorResponse::new(msg, SERVER)),
+        StreamEvent::Done => return Ok(Event::default().data("[DONE]")),
+    };
+    match data {
+        Ok(s) => Ok(Event::default().data(s)),
+        Err(e) => Ok(Event::default().data(format!(r#"{{"error":"serialization: {e}"}}"#))),
+    }
+}
+
+/// Streaming branch of [`completions`]: the completion analogue of
+/// [`chat_completions_stream`] — `text_completion` chunks instead of
+/// `chat.completion.chunk`, and no leading role delta. Single prompt only
+/// (the handler rejects `n > 1` and multi-prompt streams).
+fn completions_stream(
+    state: AppState,
+    prompt: String,
+    params: GenParams,
+    stops: Vec<String>,
+    max_tokens: usize,
+) -> Response {
+    let id = gen_id("cmpl");
+    let model = state.model_alias.clone();
+    let created = now();
+
+    let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+    let st = state.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut guard = match st.engine.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                stream_fail(&tx, "engine lock poisoned");
+                return;
             }
-            StreamEvent::Done => Ok(Event::default().data("[DONE]")),
+        };
+        let toks = match st.tokenizer.encode(&prompt) {
+            Ok(t) => t,
+            Err(e) => {
+                stream_fail(&tx, format!("tokenize: {e}"));
+                return;
+            }
+        };
+        if toks.is_empty() {
+            stream_fail(&tx, "empty prompt after tokenization");
+            return;
+        }
+        let stop_ids = chat::stop_token_ids(st.tokenizer.eos());
+
+        // Tokenizer + streaming decoders, independent of the engine borrow.
+        let tok = st.tokenizer.clone();
+        let mut decoder = StreamingDecoder::new();
+        let mut filter = StopFilter::new(stops);
+
+        let gen = match guard.generate_streamed(&toks, &params, &stop_ids, &mut |t| {
+            let text = decoder.push(&tok.decode_bytes(&[t]));
+            let safe = filter.push(&text);
+            if !safe.is_empty()
+                && tx
+                    .blocking_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(
+                        &id, &model, created, &safe,
+                    )))
+                    .is_err()
+            {
+                return false; // client disconnected: stop generating
+            }
+            !filter.stopped()
+        }) {
+            Ok(g) => g,
+            Err(e) => {
+                stream_fail(&tx, format!("generate: {e}"));
+                return;
+            }
+        };
+
+        // Flush: incomplete UTF-8 (lossy), then any held-back stop tail.
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            let safe = filter.push(&tail);
+            if !safe.is_empty() {
+                let _ = tx.blocking_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(
+                    &id, &model, created, &safe,
+                )));
+            }
+        }
+        let rest = filter.finish();
+        if !rest.is_empty() {
+            let _ = tx.blocking_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(
+                &id, &model, created, &rest,
+            )));
+        }
+
+        let finish =
+            if gen.tokens.len() >= max_tokens && !filter.stopped() { "length" } else { "stop" };
+        let stats = gen.stats;
+        let _ = tx.blocking_send(StreamEvent::CompletionChunk(CompletionChunk::finish_chunk(
+            &id, &model, created, finish,
+        )));
+        let _ = tx.blocking_send(StreamEvent::Done);
+        log_stats("completion(stream)", &stats);
+    });
+
+    // Keep the generation task observable (log panics / join failures) without
+    // blocking the response.
+    tokio::spawn(async move {
+        if let Err(e) = handle.await {
+            eprintln!("completion(stream): generation task failed: {e}");
         }
     });
+
+    let stream = ReceiverStream::new(rx).map(stream_event_to_sse);
     Sse::new(stream).into_response()
 }
 
@@ -496,20 +600,6 @@ pub async fn completions(
     // Completions per prompt; capped to keep single-engine latency sane.
     // Sample i uses seed+i, so samples differ but stay reproducible.
     let n = req.n.unwrap_or(1).clamp(1, 16);
-    if req.stream.unwrap_or(false) {
-        if n > 1 {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "n > 1 is not supported with streaming",
-                INVALID,
-            );
-        }
-        return error(
-            StatusCode::NOT_IMPLEMENTED,
-            "streaming is only supported for /v1/chat/completions",
-            INVALID,
-        );
-    }
     let prompts = req.prompt.as_vec();
     if prompts.is_empty() {
         return error(StatusCode::BAD_REQUEST, "prompt must not be empty", INVALID);
@@ -532,6 +622,25 @@ pub async fn completions(
     );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
+
+    if req.stream.unwrap_or(false) {
+        if n > 1 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "n > 1 is not supported with streaming",
+                INVALID,
+            );
+        }
+        if prompts.len() != 1 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "streaming requires exactly one prompt",
+                INVALID,
+            );
+        }
+        let prompt = prompts.into_iter().next().expect("length checked above");
+        return completions_stream(state, prompt, params, stops, max_tokens);
+    }
 
     let st = state.clone();
     let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
