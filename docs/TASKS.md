@@ -36,6 +36,15 @@ Unless told otherwise, work the highest-priority incomplete task first.
   and validate tensor offset resolution, memory layout, and generation at scale. Check the model
   against a reference at the gates. The 24.7 GB + 11.5 GB parts are already downloaded under
   `models/`.
+- **Note (2026-12-26):** *Multi-part validation done; model support remaining.* Added
+  `crates/gguf/tests/multi_part.rs`: a synthetic two-part GGUF test that verifies part assignment,
+  per-part data-section offsets (exact bytes, catches offset/`data_start` mix-ups), and metadata
+  merging — CI-friendly (no model needed). Probed the real parts: part 1 has 911 tensors, part 2
+  has one 20.48B-element `per_layer_token_embd.weight` (dtype 20). Latent bug found: dtype 20 is
+  mapped to IQ4_NL with `block_size=256`/`block_bytes=18`, but the part-2 tensor needs
+  `block_size=32` (~4.5 bpw), so its size is underestimated 8×. Full support still requires a
+  `qwen4exp` forward pass (41 blocks, 256-expert MoE w/ 8 active, SSM layers, sparse-attention
+  indexer, hyper-connections, nextn, PLE) — a new model family, out of scope for this run.
 
 ---
 
