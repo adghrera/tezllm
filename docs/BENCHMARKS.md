@@ -2,11 +2,11 @@
 
 This is the **performance record** for the P4 milestone (T-011). It records the baseline
 throughput and memory traffic of the correctness-first engine, profiles where the time and bytes
-go, and tracks the optimization roadmap. **Four optimizations have landed — shared-memory scale
-cache (~1.9×), vectorized loads (17.1 → 32.1 tok/s), wave-shuffle reduction, and warp-per-row
-GEMV (→ 44.7–45.6 tok/s, 2.65× vs the 17.1 tok/s interim baseline; ~111 GB/s effective, raw
-roofline 240–246 GB/s).** The baseline numbers are kept as the reference point: **measure against
-them, don't regress them.**
+go, and tracks the optimization roadmap. **Five optimizations have landed — shared-memory scale
+cache (~1.9×), vectorized loads (17.1 → 32.1 tok/s), wave-shuffle reduction, warp-per-row GEMV,
+and fused QKV/gate-up launches (→ 46.0 tok/s best-of-3, 2.7× vs the 17.1 tok/s interim baseline;
+~115 GB/s peak effective, raw roofline 240–246 GB/s).** The baseline numbers are kept as the
+reference point: **measure against them, don't regress them.**
 
 ## How to run
 
@@ -161,17 +161,78 @@ raw roofline; the rest is L2 thrash between shapes + residual per-kernel overhea
 (both warp paths exercised: cols=512 → nb=2); E2E smoke "The capital of France is" → "Paris."
 unchanged; engine bench re-run 3× (44.7/45.1/45.6 best-of-3).
 
+## Optimization 5: fused QKV + gate/up GEMVs — LANDED (commit `a94f21d`)
+
+Roadmap item 6. `attn_q/attn_k/attn_v` and `ffn_gate/ffn_up` are same-dtype, same-cols row-major
+matrices, so they are **concatenated into one device buffer at load time**
+(`WeightTensor::upload_concat`) and run as a single GEMV each. Rows are independent, so per-row
+results are **bit-identical** to the separate GEMVs — only the launch count and L2 locality change.
+`GpuBackend` keeps one `qkv` buffer (q|k|v as pointer offsets) and one `gu` buffer (gate|up).
+
+Launches per decode step: **687 → 579** (3 fewer per layer × 36).
+
+| phase | opt 3+4 (44.7–45.6) | opt 5 | total vs 17.1 |
+|---|---|---|---|
+| decode best | 44.7–45.6 tok/s | **46.0 tok/s** | **2.7×** |
+| decode mean | 44.3–44.7 | 45.3 | 2.65× |
+| decode peak BW | 109–114 GB/s | **114.5 GB/s** | 2.7× |
+| prefill 32 | 48.1 tok/s | **49.1 tok/s** | 2.6× |
+
+**Verification:** 75 workspace tests; 4/4 `tezllm-hip --ignored` tolerance tests; E2E smoke
+"Paris." unchanged; 3× bench re-runs (46.0/45.x best-of-3).
+
+The fused launch recovers ~1–2 tok/s (launch overhead + better L2 adjacency), but the bigger prize
+is structural: it removes 108 launches/step and is the template for the HIP-graph work (item 7).
+In-sequence GEMV efficiency is still ~130 GB/s vs the 240 GB/s raw roofline — the remaining gap is
+L2/MALL thrash between shapes and per-kernel overhead.
+
 ## Qwen4-35B-A3B status (the 100 tok/s target)
 
-The literal target model **Qwen4-35B-A3B-UD-Q4_K_XL** (2-part GGUF, 36.2 GB) is on disk but the
-engine cannot run it: arch `qwen4exp` (41 blocks, 256-expert MoE w/ 8 active, SSM/delta-net
-layers, sparse-attention indexer, hyperconnections, PLE) has no forward pass — that is **T-009**
-(a multi-day port; llama.cpp reference is 1876 lines). What this campaign establishes: the
-per-token cost of such a model is ~1.7–2.5 GB of active weights (≈3 B active params × ~0.56 B/
-param). At the *current* in-sequence efficiency (~111–130 GB/s) that projects to **~55–75 tok/s**;
-at the 240 GB/s roofline, ~120–140 tok/s. So 100 tok/s post-port requires roughly halving the
-remaining GEMV inefficiency (fused launches / better L2 behavior — see roadmap) — the kernels
-built here are the direct prerequisite.
+The literal target model **Qwen4-35B-A3B-UD-Q4_K_XL** (2-part GGUF, 36.2 GB) is on disk. The
+engine **cannot run it yet** — arch `qwen4exp` (41 blocks: 30 SSM + 11 full-attn, 256-expert MoE
+w/ 8 active + shared, hyperconnections, lightning-indexer sparse attention, PLE, MTP) has no
+forward pass. That is **T-009**, a multi-day port (llama.cpp reference is 1876 lines). This
+campaign established the foundations and the feasibility answer:
+
+### What landed for Qwen4 (this campaign)
+
+- **GGUF layer: fully verified.** Multi-part open + offset resolution (T-009 multi_part test),
+  IQ4_NL block-size fix (`9f7788e`: 32-value block, not 256 — verified against ggml `QK4_NL=32`
+  and file-size arithmetic: total tensor bytes now **33.74 GiB ≈ file size**, was 24.12; all 912
+  tensors addressable, zero size errors, incl. the 11.5 GiB `per_layer_token_embd`).
+- **Quant layer: complete.** refcpu now dequantizes every dtype Qwen4 uses — IQ4_NL, Q5_K, Q4_K,
+  Q6_K, Q8_0, F16, BF16, F32 (`eaa9fe9`). IQ4_NL/Q5_K verified by hand-computed unit tests from
+  the ggml source *and* real-data sanity (token_embd, per_layer_token_embd, ffn_down_exps,
+  ffn_gate_exps, attn_qkv_gate from the actual file: all finite, no NaN, sensible ranges —
+  `crates/core/examples/qwen4_dequant_check`).
+- **Architecture mapped** (full 912-tensor inventory in `/tmp/opencode/qwen4_tensors.txt`):
+  41 blocks = 30 SSM + 11 full-attn (`full_attention_interval=4`); per-block MoE 256 experts
+  (Q4_K gate/up + Q5_K down) + shared Q8_0 expert; SSM layers carry `attn_qkv_gate` [12288,2048]
+  Q8_0 (hyperconnection mixing); attn layers carry `indexer.*` (lightning indexer, top_k 2048);
+  hyperconnections 4×2048 streams, low_rank 256; PLE (ngram 3) on the 11.5 GiB IQ4_NL table;
+  MTP `nextn.*` (1 predict layer). Vocab 248320, context 1M, M-RoPE (rope dim 64, 4 sections).
+
+### Feasibility: is 100 tok/s physically possible on this box?
+
+Qwen4-35B-A3B activates ~3 B params/token (8 of 256 experts + shared + attention/SSM). At this
+model's mixed quant mix (~0.56 B/param active) that is **~1.7–1.8 GB of weight traffic per
+token**. 100 tok/s therefore needs **~170–180 GB/s effective** — against a measured raw roofline
+of 240–246 GB/s. **Verdict: physically plausible, but only with the port plus the remaining
+kernel work** (fused launches, better L2 behavior, HIP graphs). At the *current* in-sequence
+efficiency (~115–130 GB/s) the same model projects to ~55–75 tok/s post-port. The kernels built
+here (vectorized/warp/fused GEMV, full quant coverage) are the direct prerequisite.
+
+### Correctness oracle: llama.cpp
+
+- **CPU build: working.** Qwen4-35B runs (32 threads): prompt 64.9 t/s, generation **26.2 t/s**
+  (greedy, "The capital of France is" → the model's thinking-model continuation). This is the
+  correctness reference for the port (per-component + E2E comparison).
+- **ROCm build: compiles and runs, but GPU offload is 0%.** Built with `GGML_HIP=ON`,
+  `AMDGPU_TARGETS=gfx1151`; qwen4exp generation 27.8–42.4 t/s but `rocm-smi` shows **GPU use 0%**
+  throughout — ggml-hip does not offload to this Strix Halo iGPU (a known llama.cpp APU
+  integration gap, not a hardware limit: tezllm drives the same GPU at 115–130 GB/s on Qwen3).
+  So there is **no GPU oracle** on this box; the CPU build is the reference, and its ~26–42 t/s
+  (≈65 GB/s effective) is consistent with the analytical estimate above.
 
 ## Where the bytes go (Qwen3-4B Q4_K_M)
 
@@ -234,12 +295,13 @@ the most expensive dequantization path (6-bit, interleaved `ql`/`qh`, per-group 
    uint16 weight loads + float4/float2 activations) and opt 4 (warp-per-row).
 5. ~~**GEMV reduction** — wave-aware warp-shuffle pre-reduce.~~ **DONE** — opt 3
    (`wave_block_sum`: shuffle butterfly + 1 barrier, wave-agnostic).
-6. **Fused multi-pointer GEMV launches** (new, after the warp-per-row campaign): q/k/v and
+6. ~~**Fused multi-pointer GEMV launches** (new, after the warp-per-row campaign): q/k/v and
    gate/up GEMVs are independent — one launch over concatenated row ranges (row-independent ⇒
    per-row bit-identical) cuts 108 launches/step and improves L2 locality between adjacent
-   shapes. The main remaining in-sequence inefficiency (130 vs 240 GB/s raw) is L2 thrash +
-   per-kernel overhead; this attacks both.
-7. **HIP graphs** (new): 687 launches/step → 1 replay, with device-side token/pos indirection
+   shapes.~~ **DONE** — opt 5 (commit `a94f21d`): load-time weight concatenation, 687 → 579
+   launches/step, 46.0 tok/s best-of-3. The remaining in-sequence inefficiency (~130 vs 240 GB/s
+   raw) is L2 thrash + per-kernel overhead; item 7 attacks both.
+7. **HIP graphs** (new): 579 launches/step → 1 replay, with device-side token/pos indirection
    for the per-step-varying parameters. ~1 ms/token of launch overhead.
 
 Each step must keep the `refcpu` golden reference within the 2e-3 tolerance gate (the vectorized
@@ -255,6 +317,11 @@ tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo tes
 - [x] Roadmap item 4: vectorized loads — **done** (opt 2: 17.1 → 32.1 tok/s).
 - [x] Roadmap item 5: wave-shuffle GEMV reduction — **done** (opt 3).
 - [x] Warp-per-row GEMV (opt 4) — **done** (decode 44.7–45.6 tok/s, 2.65× vs the 17.1 baseline).
+- [x] Roadmap item 6: fused multi-pointer launches — **done** (opt 5: 46.0 tok/s, 579 launches/step).
 - [ ] Roadmap items 2–3: fused/batched prefill, flash-attention tiling — **remaining**.
-- [ ] Roadmap items 6–7: fused multi-pointer launches, HIP graphs — **remaining** (the path from
-  ~130 GB/s in-sequence to the 240 GB/s roofline).
+- [ ] Roadmap item 7: HIP graphs — **remaining** (the path from ~130 GB/s in-sequence to the
+  240 GB/s roofline).
+- [x] Qwen4-35B feasibility answer — **done**: ~1.8 GB active/token ⇒ 100 tok/s needs ~170–180
+  GB/s effective vs 240 GB/s roofline ⇒ physically plausible with the T-009 port + remaining
+  kernel work. CPU oracle (llama.cpp) established at 26.2 tok/s; ROCm build runs but does not
+  offload to this iGPU (0% GPU use — llama.cpp APU gap, not hardware). See "Qwen4-35B-A3B status".

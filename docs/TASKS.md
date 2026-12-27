@@ -45,6 +45,49 @@ Unless told otherwise, work the highest-priority incomplete task first.
   `block_size=32` (~4.5 bpw), so its size is underestimated 8×. Full support still requires a
   `qwen4exp` forward pass (41 blocks, 256-expert MoE w/ 8 active, SSM layers, sparse-attention
   indexer, hyper-connections, nextn, PLE) — a new model family, out of scope for this run.
+- **Note (2026-12-26, kernel campaign):** *Foundations landed; full port plan below.* Done this
+  run: IQ4_NL block-size fix verified end-to-end (total tensor bytes 24.12 → **33.74 GiB ≈ file
+  size**; all 912 tensors addressable, zero size errors — `9f7788e`); refcpu IQ4_NL + Q5_K
+  dequant added and verified by hand-computed unit tests + real-data sanity on the actual file
+  (`eaa9fe9`, `crates/core/examples/qwen4_dequant_check`) — the quant layer now covers every
+  dtype Qwen4 uses; full 912-tensor architecture mapped; **llama.cpp CPU oracle established**
+  (26.2 tok/s gen, greedy reference continuation) — the ROCm build compiles/runs but does not
+  offload to this iGPU (0% GPU use; llama.cpp APU gap), so CPU is the correctness reference.
+  Feasibility: ~1.8 GB active weights/token ⇒ 100 tok/s needs ~170–180 GB/s effective vs the
+  240–246 GB/s measured roofline ⇒ **physically plausible** with the port + remaining kernel work.
+
+  **Port plan (phased; each phase lands with tests + oracle comparison before the next):**
+
+  - **A. Config + weights.** Parse `qwen4exp` hparams (block_count 41, embedding_length 2048,
+    head_count 16 / kv 2, key/value_length 256, rope dim 64 freq 1e7 + 4 dimension_sections
+    → M-RoPE, expert_count 256 / used 8 / ffn 512, shared_ffn 512, ssm inner 4096 / state 128 /
+    groups 16 / time_step_rank 32 / conv_kernel 4, hyper_connection count 4 / low_rank 256,
+    indexer head_count 4 / key_length 128 / top_k 2048, ple.layers 1 / ngram 3, nextn 1,
+    vocab 248320). Handle 3-D expert tensors `[256, rows, cols]` and the per-block tensor map.
+  - **B. SSM layers (30 of 41).** Gated-delta linear attention: conv1d(k=4) → dt projection
+    (rank 32) → beta/alpha gating → recurrent state update per head (head_k_dim = head_v_dim =
+    128; 16 K-groups, 32 V-heads; state [K,V] per head kept in VRAM, per-layer) → output norm +
+    out-proj to 2048. New kernels: depthwise conv1d, SSM scan (stateful, the novel piece).
+  - **C. Full-attn layers (11 of 41, interval 4).** Lightning indexer: `index_k_proj`/`index_q_proj`
+    (head_count 4, key_length 128), pooled-K block cache, top-k 2048 selection, masked MHA over
+    the selected subset. New kernels: indexer scoring + top-k; reuse the existing attention kernel
+    with a selection mask. M-RoPE (4 position sections).
+  - **D. Hyperconnections.** 4×2048 residual streams; per-layer low-rank (256) mixing projections;
+    SSM layers' `attn_qkv_gate` [12288,2048] Q8_0 provides the gating. Mostly GEMV + elementwise.
+  - **E. MoE.** Router → top-8 of 256 experts (Q4_K gate/up + Q5_K down) + shared Q8_0 expert.
+    New kernel: grouped/expert-dispatch GEMV (gather selected experts, scatter-add outputs).
+    IQ4_NL + Q5_K GPU GEMV kernels needed (dequant exists in refcpu only).
+  - **F. PLE.** 11.5 GiB IQ4_NL `per_layer_token_embd` table (160,003,584 × 128), ngram-3 conv;
+    feeds the per-layer input. IQ4_NL GEMV/lookup kernel needed.
+  - **G. MTP (optional, last).** `nextn.*` 1-predict-layer head (eh_proj, hnorm/enorm); skippable
+    for first correct generation.
+  - **H. Validation.** Per-component vs llama.cpp oracle (CPU build), then E2E greedy comparison
+    on "The capital of France is"; tolerance gate 2e-3 rel; E2E smoke stability.
+
+  **Remaining kernel work (prereqs, partly done by T-011 campaign):** IQ4_NL/Q5_K GPU GEMV
+  (dequant landed in refcpu), conv1d, SSM scan, indexer top-k, MoE dispatch, hyperconn mixing;
+  then fused launches + HIP graphs to reach ~100 tok/s (feasibility: see BENCHMARKS.md).
+  Estimated multi-day effort; the GGUF + quant + oracle foundations are in place.
 
 ---
 
@@ -90,6 +133,14 @@ Unless told otherwise, work the highest-priority incomplete task first.
   remaining items). **Remaining** (roadmap items 2–3, 6–7): fused/batched prefill (biggest
   structural win; also T-013/T-014's prerequisite), flash-attention tiling, fused multi-pointer
   GEMV launches (q/k/v + gate/up; the main in-sequence L2/launch-overhead win), HIP graphs.
+- **Note (2026-12-26, part 3):** *Fused QKV + gate/up GEMVs landed (opt 5, roadmap item 6);
+  45 → 46 tok/s.* `attn_q/k/v` and `ffn_gate/up` are same-dtype, same-cols row-major matrices —
+  concatenated into one device buffer at load time (`WeightTensor::upload_concat`) and run as a
+  single GEMV each (rows independent ⇒ per-row bit-identical). Launches/step **687 → 579**.
+  Decode **46.0 tok/s best / 45.3 mean, peak 114.5 GB/s**; prefill-32 49.1. Verified: 75
+  workspace tests, 4/4 `tezllm-hip --ignored`, E2E smoke "Paris." unchanged (`a94f21d`).
+  **Remaining** (roadmap items 2–3, 7): fused/batched prefill, flash-attention tiling, HIP graphs
+  (579 launches → 1 replay; the path from ~130 GB/s in-sequence to the 240 GB/s roofline).
 
 ### T-012 · Radeon AI PRO R9700 (gfx1201) support
 
