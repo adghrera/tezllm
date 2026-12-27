@@ -329,6 +329,30 @@ impl HostTensor {
         bytes_to_f32_slice(&g.y_pin.borrow().take(rows * 4))
     }
 
+    /// `y = W·x` where `x` is already a device buffer (no H2D upload); the
+    /// result is downloaded. Used to chain a GEMV straight off a device
+    /// producer (e.g. the SSM step's normed output).
+    pub fn gemv_from_device(&self, x_dev: *const f32) -> Result<Vec<f32>> {
+        let g = self.gpu.as_ref().ok_or_else(|| {
+            CoreError::Config("gemv_from_device: tensor has no device backing".into())
+        })?;
+        let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
+        unsafe {
+            tezllm_hip::gemv(
+                g.w.ptr(),
+                self.dtype,
+                self.rows,
+                self.cols,
+                x_dev,
+                g.y.ptr().cast::<f32>(),
+            )
+        }
+        .expect("gpu gemv_from_device: launch");
+        g.y.download_to_pinned(&mut g.y_pin.borrow_mut(), self.rows * 4)
+            .expect("gpu gemv_from_device: download y");
+        Ok(bytes_to_f32_slice(&g.y_pin.borrow().take(self.rows * 4)))
+    }
+
     /// Upload this tensor's weights to the device and allocate the scratch
     /// input/output buffers. After this, [`Self::gemv`] / [`Self::gemv_rows`]
     /// run the HIP GEMV kernels instead of the CPU path.
@@ -569,6 +593,11 @@ struct BatchBufs {
     y_pin: tezllm_hip::Pinned,
     desc_pin: tezllm_hip::Pinned,
     cum_pin: tezllm_hip::Pinned,
+    /// Uploaded descriptor/prefix-sum pairs, keyed by a hash of their bytes.
+    /// Batch shapes repeat every token (same tensors, inputs and output
+    /// buffers), so re-uploading descriptors per call wastes ~2 pinned
+    /// copies per batch; cached entries skip straight to the launch.
+    desc_cache: std::collections::HashMap<u64, (Buffer, Buffer)>,
 }
 
 const MAX_BATCH_GROUPS: usize = 32;
@@ -770,6 +799,18 @@ impl Qwen4Weights {
         Ok(())
     }
 
+    /// Run a batch whose inputs are already device buffers, leaving outputs
+    /// in the caller-provided device buffer `y_dev` (no download).
+    pub fn gemv_batch_to_device_from_device(
+        &self,
+        reqs: &[GemvReq],
+        x_dev: &[*const f32],
+        y_dev: *mut f32,
+    ) -> Result<()> {
+        self.gemv_batch_impl(reqs, BatchInputs::Device(x_dev), Some(y_dev))?;
+        Ok(())
+    }
+
     /// Run a batch whose inputs are already device buffers (`x_dev[i]` is
     /// `reqs[i]`'s input vector), downloading outputs to host Vecs.
     pub fn gemv_batch_from_device(
@@ -857,6 +898,7 @@ impl Qwen4Weights {
                     MAX_BATCH_GROUPS * std::mem::size_of::<GemvMultiDesc>(),
                 )?,
                 cum_pin: tezllm_hip::Pinned::alloc((MAX_BATCH_GROUPS + 1) * 4)?,
+                desc_cache: std::collections::HashMap::new(),
             });
         }
         let bufs = state.as_mut().unwrap();
@@ -917,12 +959,29 @@ impl Qwen4Weights {
                 descs.len() * std::mem::size_of::<GemvMultiDesc>(),
             )
         };
-        bufs.desc_pin.store(desc_bytes)?;
-        bufs.descs.copy_from_pinned(&bufs.desc_pin, desc_bytes.len())?;
         let cum_bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(row_cum.as_ptr() as *const u8, row_cum.len() * 4) };
-        bufs.cum_pin.store(cum_bytes)?;
-        bufs.row_cum.copy_from_pinned(&bufs.cum_pin, cum_bytes.len())?;
+        // Cache uploaded descriptors: identical batch shapes recur every
+        // token, so a hit skips both pinned uploads.
+        use std::hash::Hasher as _;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash_slice(desc_bytes, &mut hasher);
+        std::hash::Hash::hash_slice(cum_bytes, &mut hasher);
+        let cache_key = hasher.finish();
+        let (desc_ptr, cum_ptr) = match bufs.desc_cache.get(&cache_key) {
+            Some((d, c)) => (d.ptr(), c.ptr()),
+            None => {
+                let d = Buffer::alloc(desc_bytes.len())?;
+                let c = Buffer::alloc(cum_bytes.len())?;
+                bufs.desc_pin.store(desc_bytes)?;
+                d.copy_from_pinned(&bufs.desc_pin, desc_bytes.len())?;
+                bufs.cum_pin.store(cum_bytes)?;
+                c.copy_from_pinned(&bufs.cum_pin, cum_bytes.len())?;
+                bufs.desc_cache.insert(cache_key, (d, c));
+                let (d, c) = bufs.desc_cache.get(&cache_key).unwrap();
+                (d.ptr(), c.ptr())
+            }
+        };
 
         let debug = std::env::var_os("TEZLLM_DEBUG_BATCH").is_some();
         if debug {
@@ -942,8 +1001,8 @@ impl Qwen4Weights {
 
         let launch = unsafe {
             tezllm_hip::gemv_multi(
-                bufs.descs.ptr() as *const GemvMultiDesc,
-                bufs.row_cum.ptr() as *const i32,
+                desc_ptr as *const GemvMultiDesc,
+                cum_ptr as *const i32,
                 n,
                 total_rows,
             )

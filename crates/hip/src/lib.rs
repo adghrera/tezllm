@@ -151,6 +151,9 @@ extern "C" {
     fn tezllm_gemv(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
     ) -> i32;
+    fn tezllm_gemv_q8_0_silu(
+        w: *const c_void, rows: i32, cols: i32, x: *const f32, y: *mut f32, inv: f32,
+    ) -> i32;
     fn tezllm_gemv_multi(
         descs: *const GemvMultiDesc, row_cum: *const i32, n_groups: i32, total_rows: i32,
     ) -> i32;
@@ -161,8 +164,12 @@ extern "C" {
         x: *const f32, w: *const f32, y: *mut f32,
         n_rows: i32, n_cols: i32, x_stride: i64, y_stride: i64, eps: f32,
     ) -> i32;
+    fn tezllm_moe_reduce(
+        dn: *const f32, w: *const f32, out: *mut f32, n_slots: i32, e: i32,
+    ) -> i32;
     fn tezllm_add(a: *const f32, b: *const f32, c: *mut f32, n: i32) -> i32;
     fn tezllm_swiglu(gate: *const f32, up: *const f32, out: *mut f32, n: i32) -> i32;
+    fn tezllm_swiglu_multi(gu: *const f32, act: *mut f32, pairs: i32, n: i32) -> i32;
     fn tezllm_rope(x: *mut f32, n_heads: i32, head_dim: i32, pos: i32, theta: f32) -> i32;
     fn tezllm_cache_write(
         cache: *mut f32, src: *const f32, pos: i32, n: i32, row_stride: i64,
@@ -189,6 +196,10 @@ extern "C" {
     ) -> i32;
     fn tezllm_hc_lo(
         lo_inject: *const f32, lo: *mut f32, inject: *mut f32,
+        n_lo: i32, hc: i32, inv_hc: f32,
+    ) -> i32;
+    fn tezllm_hc_inject(
+        lo_inject: *const f32, inject: *mut f32,
         n_lo: i32, hc: i32, inv_hc: f32,
     ) -> i32;
     fn tezllm_hc_gated_mean(
@@ -474,6 +485,14 @@ pub unsafe fn gemv(
     finish(tezllm_gemv(w, dtype, rows as i32, cols as i32, x, y))
 }
 
+/// Q8_0 GEMV with `silu(inv*x[i])` applied to the input on the fly.
+/// Fuses the hc low-rank activation into the up-projection.
+pub unsafe fn gemv_q8_0_silu(
+    w: *const c_void, rows: usize, cols: usize, x: *const f32, y: *mut f32, inv: f32,
+) -> Result<()> {
+    finish(tezllm_gemv_q8_0_silu(w, rows as i32, cols as i32, x, y, inv))
+}
+
 /// Batched GEMV: run `descs.len()` independent row-groups in ONE launch.
 /// `row_cum` is the prefix sum of per-group `rows` (len = groups+1, last entry
 /// = total rows); `descs`/`row_cum` must be **device** memory. Each group's
@@ -503,6 +522,13 @@ pub unsafe fn rmsnorm(
     ))
 }
 
+/// out[d] = Σ_slot w[slot] * dn[slot*e + d] (MoE down weighted sum).
+pub unsafe fn moe_reduce(
+    dn: *const f32, w: *const f32, out: *mut f32, n_slots: usize, e: usize,
+) -> Result<()> {
+    finish(tezllm_moe_reduce(dn, w, out, n_slots as i32, e as i32))
+}
+
 /// c = a + b (may alias).
 pub unsafe fn add(a: *const f32, b: *const f32, c: *mut f32, n: usize) -> Result<()> {
     finish(tezllm_add(a, b, c, n as i32))
@@ -511,6 +537,12 @@ pub unsafe fn add(a: *const f32, b: *const f32, c: *mut f32, n: usize) -> Result
 /// out = silu(gate)·up.
 pub unsafe fn swiglu(gate: *const f32, up: *const f32, out: *mut f32, n: usize) -> Result<()> {
     finish(tezllm_swiglu(gate, up, out, n as i32))
+}
+
+/// SwiGLU for `pairs` gate/up pairs laid out consecutively in `gu` into
+/// `act`, in one launch.
+pub unsafe fn swiglu_multi(gu: *const f32, act: *mut f32, pairs: usize, n: usize) -> Result<()> {
+    finish(tezllm_swiglu_multi(gu, act, pairs as i32, n as i32))
 }
 
 /// One gated-delta SSM step (one token, one layer) on device. `qkv_mixed`,
@@ -549,6 +581,14 @@ pub unsafe fn hc_lo(
     n_lo: usize, hc: usize, inv_hc: f32,
 ) -> Result<()> {
     finish(tezllm_hc_lo(lo_inject, lo, inject, n_lo as i32, hc as i32, inv_hc))
+}
+
+/// Hyper-connection inject only: `inject[i] = lo_inject[n_lo + i] * inv_hc`.
+pub unsafe fn hc_inject(
+    lo_inject: *const f32, inject: *mut f32,
+    n_lo: usize, hc: usize, inv_hc: f32,
+) -> Result<()> {
+    finish(tezllm_hc_inject(lo_inject, inject, n_lo as i32, hc as i32, inv_hc))
 }
 
 /// Hyper-connection gated stream mean: `mixed[d] = mean_c(xn * sigmoid(gate))`.

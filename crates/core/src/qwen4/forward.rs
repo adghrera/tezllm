@@ -441,8 +441,9 @@ impl DevSsm {
 
     /// Run one SSM step for `slot`: `qkvz` is the `[channels + d_inner]`
     /// qkv-gate GEMV output and `ba` the `[2*n_v_heads]` beta/alpha output.
-    /// Returns the gated-norm output `[d_inner]`.
-    fn step(&mut self, slot: usize, qkvz: &[f32], ba: &[f32]) -> Result<Vec<f32>> {
+    /// Returns the gated-norm output `[d_inner]` on the device (no download),
+    /// so the following `ssm_out` GEMV can read it directly.
+    fn step_ptr(&mut self, slot: usize, qkvz: &[f32], ba: &[f32]) -> Result<*const f32> {
         let mut bytes = f32_slice_to_bytes(qkvz);
         bytes.extend_from_slice(&f32_slice_to_bytes(ba));
         self.in_pin.store(&bytes)?;
@@ -473,6 +474,12 @@ impl DevSsm {
                 self.scale,
             )
         }?;
+        Ok(self.normed.ptr().cast::<f32>())
+    }
+
+    /// Run one SSM step and download the gated-norm output `[d_inner]`.
+    fn step(&mut self, slot: usize, qkvz: &[f32], ba: &[f32]) -> Result<Vec<f32>> {
+        self.step_ptr(slot, qkvz, ba)?;
         self.normed.download_to_pinned(&mut self.out_pin, self.d_inner * 4)?;
         Ok(bytes_to_f32_slice(&self.out_pin.take(self.d_inner * 4)))
     }
@@ -539,23 +546,46 @@ impl DevHc {
                 self.xn.ptr().cast::<f32>(),
                 self.lo_inject.ptr().cast::<f32>(),
             )?;
-            tezllm_hip::hc_lo(
-                self.lo_inject.ptr().cast::<f32>(),
-                self.lo.ptr().cast::<f32>(),
-                self.inject.ptr().cast::<f32>(),
-                self.n_lo,
-                if want_inject { self.hc } else { 0 },
-                1.0 / self.hc as f32,
-            )?;
-            let ug = up.gpu.as_ref().unwrap();
-            tezllm_hip::gemv(
-                ug.w.ptr(),
-                up.dtype,
-                up.rows,
-                up.cols,
-                self.lo.ptr().cast::<f32>(),
-                self.gate.ptr().cast::<f32>(),
-            )?;
+            if up.dtype == tezllm_hip::refcpu::Q8_0 && up.cols % 128 == 0 {
+                // Fused: the up GEMV applies silu(inv_hc * lo_inject) itself,
+                // skipping the lo materialization round trip.
+                if want_inject {
+                    tezllm_hip::hc_inject(
+                        self.lo_inject.ptr().cast::<f32>(),
+                        self.inject.ptr().cast::<f32>(),
+                        self.n_lo,
+                        self.hc,
+                        1.0 / self.hc as f32,
+                    )?;
+                }
+                let ug = up.gpu.as_ref().unwrap();
+                tezllm_hip::gemv_q8_0_silu(
+                    ug.w.ptr(),
+                    up.rows,
+                    up.cols,
+                    self.lo_inject.ptr().cast::<f32>(),
+                    self.gate.ptr().cast::<f32>(),
+                    1.0 / self.hc as f32,
+                )?;
+            } else {
+                tezllm_hip::hc_lo(
+                    self.lo_inject.ptr().cast::<f32>(),
+                    self.lo.ptr().cast::<f32>(),
+                    self.inject.ptr().cast::<f32>(),
+                    self.n_lo,
+                    if want_inject { self.hc } else { 0 },
+                    1.0 / self.hc as f32,
+                )?;
+                let ug = up.gpu.as_ref().unwrap();
+                tezllm_hip::gemv(
+                    ug.w.ptr(),
+                    up.dtype,
+                    up.rows,
+                    up.cols,
+                    self.lo.ptr().cast::<f32>(),
+                    self.gate.ptr().cast::<f32>(),
+                )?;
+            }
             tezllm_hip::hc_gated_mean(
                 self.xn.ptr().cast::<f32>(),
                 self.gate.ptr().cast::<f32>(),
@@ -578,14 +608,91 @@ impl DevHc {
 }
 
 /// Device scratch for the MoE epilogue: gate/up outputs stay on device,
-/// SwiGLU runs per pair, and the down batch reads the activations directly
-/// (one fewer H2D/D2H round trip per layer). `TEZLLM_DEV_MOE=0` falls back
-/// to the host activation path.
+/// SwiGLU runs per pair, the down batch reads the activations directly and
+/// the weighted sum over experts runs on device too (one D2H of [n_embd]
+/// per layer). `TEZLLM_DEV_MOE=0` falls back to the host activation path.
 struct DevMoe {
     /// gate/up outputs, `(2*n_used + 2) * expert_ffn` floats.
     gu: Buffer,
     /// SwiGLU activations, `(n_used + 1) * expert_ffn` floats.
     act: Buffer,
+    /// down outputs, `(n_used + 1) * n_embd` floats.
+    dn: Buffer,
+    /// weighted-sum output, `n_embd` floats.
+    out: Buffer,
+    /// reduction weights (expert weights + shared gate), `n_used + 1` floats.
+    wgt: Buffer,
+    wgt_pin: Pinned,
+    out_pin: Pinned,
+}
+
+/// Parallel GQA attention job: worker `w` handles heads `w, w+n, …`, each
+/// writing only its own `attn_out` row with the serial loop's accumulation
+/// order — bit-identical to the serial version.
+struct AttnJob {
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    out: *mut f32,
+    n_head: usize,
+    head_dim: usize,
+    kv_dim: usize,
+    group: usize,
+    pos: usize,
+    kq_scale: f32,
+}
+
+// SAFETY: heads are partitioned by worker; each worker only reads its own
+// q row and writes its own attn_out row (k/v caches are read-only here).
+unsafe impl Sync for AttnJob {}
+
+impl AttnJob {
+    /// Run this worker's share (`w` of `n` participants).
+    fn run(&self, w: usize, n: usize) {
+        let mut h = w;
+        while h < self.n_head {
+            let hk = h / self.group;
+            // scores over positions 0..=pos
+            let mut scores = Vec::with_capacity(self.pos + 1);
+            let mut max_s = f32::NEG_INFINITY;
+            for p in 0..=self.pos {
+                let mut dot = 0.0f32;
+                for d in 0..self.head_dim {
+                    dot += unsafe { *self.q.add(h * self.head_dim + d) }
+                        * unsafe { *self.k.add(p * self.kv_dim + hk * self.head_dim + d) };
+                }
+                dot *= self.kq_scale;
+                scores.push(dot);
+                if dot > max_s {
+                    max_s = dot;
+                }
+            }
+            // Softmax weights once per position (p-outer/d-inner keeps the
+            // same per-d accumulation order as the serial loop).
+            let mut weights = Vec::with_capacity(self.pos + 1);
+            let mut sum_exp = 0.0f32;
+            for &s in scores.iter() {
+                let ew = (s - max_s).exp();
+                sum_exp += ew;
+                weights.push(ew);
+            }
+            for wgt in weights.iter_mut() {
+                *wgt /= sum_exp;
+            }
+            // weighted sum of v into this head's row (zeroed; += in p order)
+            let out_row = unsafe {
+                std::slice::from_raw_parts_mut(self.out.add(h * self.head_dim), self.head_dim)
+            };
+            for p in 0..=self.pos {
+                let wgt = weights[p];
+                let v_base = p * self.kv_dim + hk * self.head_dim;
+                for d in 0..self.head_dim {
+                    out_row[d] += wgt * unsafe { *self.v.add(v_base + d) };
+                }
+            }
+            h += n;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -789,6 +896,11 @@ impl Qwen4Forward {
             Some(DevMoe {
                 gu: Buffer::alloc((2 * n_used + 2) * ff * 4)?,
                 act: Buffer::alloc((n_used + 1) * ff * 4)?,
+                dn: Buffer::alloc((n_used + 1) * cfg.n_embd * 4)?,
+                out: Buffer::alloc(cfg.n_embd * 4)?,
+                wgt: Buffer::alloc((n_used + 1) * 4)?,
+                wgt_pin: Pinned::alloc((n_used + 1) * 4)?,
+                out_pin: Pinned::alloc(cfg.n_embd * 4)?,
             })
         } else {
             None
@@ -967,12 +1079,13 @@ impl Qwen4Forward {
         let ba = &batched[1];
 
         // GPU path: conv + recurrence + gated norm on device, state resident.
+        // The normed output stays on device and feeds ssm_out directly.
         if self.dev_ssm.borrow().is_some() {
-            let normed = {
+            let x_dev = {
                 let mut dev = self.dev_ssm.borrow_mut();
-                dev.as_mut().unwrap().step(slot, qkvz, ba)?
+                dev.as_mut().unwrap().step_ptr(slot, qkvz, ba)?
             };
-            return Ok(layer.ssm_out.as_ref().unwrap().gemv(&normed));
+            return layer.ssm_out.as_ref().unwrap().gemv_from_device(x_dev);
         }
 
         let qkv_mixed = &qkvz[..conv_channels]; // 8192
@@ -1134,52 +1247,29 @@ impl Qwen4Forward {
         state.k_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_normed);
         state.v_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_cur);
 
-        // causal GQA attention: q head h uses kv head h / (n_head / n_head_kv)
+        // Causal GQA attention: q head h uses kv head h / (n_head / n_head_kv).
+        // Heads are independent (each writes only its own attn_out row, with
+        // the same per-d accumulation order as the serial loop), so they run
+        // across the worker pool — bit-identical to serial.
         let group = n_head / n_head_kv;
         let kq_scale = 1.0 / (head_dim as f32).sqrt();
         let mut attn_out = vec![0.0f32; n_head * head_dim];
-        for h in 0..n_head {
-            let hk = h / group;
-            // scores over positions 0..=pos
-            let mut scores = Vec::with_capacity(pos + 1);
-            let mut max_s = f32::NEG_INFINITY;
-            for p in 0..=pos {
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q[h * head_dim + d] * state.k_cache[slot][p * kv_dim + hk * head_dim + d];
-                }
-                dot *= kq_scale;
-                scores.push(dot);
-                if dot > max_s {
-                    max_s = dot;
-                }
-            }
-            // Softmax weights once per position. The previous form re-evaluated
-            // exp() for *every* (d, p) pair — head_dim × (pos+1) exp calls per
-            // head instead of pos+1 — and the d-outer/p-inner loop read v at a
-            // kv_dim stride. p-outer/d-inner keeps the same per-d accumulation
-            // order (p = 0..=pos over a zeroed row), so results are
-            // bit-identical while reading each v row contiguously.
-            let mut weights = Vec::with_capacity(pos + 1);
-            let mut sum_exp = 0.0f32;
-            for &s in scores.iter() {
-                let ew = (s - max_s).exp();
-                sum_exp += ew;
-                weights.push(ew);
-            }
-            for wgt in weights.iter_mut() {
-                *wgt /= sum_exp;
-            }
-            // weighted sum of v (attn_out starts zeroed; += over p in order)
-            let out_row = &mut attn_out[h * head_dim..(h + 1) * head_dim];
-            for p in 0..=pos {
-                let w = weights[p];
-                let v_base = p * kv_dim + hk * head_dim;
-                let v_row = &state.v_cache[slot][v_base..v_base + head_dim];
-                for d in 0..head_dim {
-                    out_row[d] += w * v_row[d];
-                }
-            }
+        {
+            // Job struct (like SsmParJob): each worker touches only its own
+            // heads' rows, so sharing the raw pointers is safe.
+            let job = AttnJob {
+                q: q.as_ptr(),
+                k: state.k_cache[slot].as_ptr(),
+                v: state.v_cache[slot].as_ptr(),
+                out: attn_out.as_mut_ptr(),
+                n_head,
+                head_dim,
+                kv_dim,
+                group,
+                pos,
+                kq_scale,
+            };
+            self.pool.run(|w, total| job.run(w, total));
         }
 
         // per-head sigmoid gate, then wo projection
@@ -1238,22 +1328,18 @@ impl Qwen4Forward {
         // GPU path: gate/up outputs stay on device, SwiGLU runs on device,
         // and the down batch reads the activations directly.
         if self.dev_moe.borrow().is_some() {
-            let (gu_ptr, act_ptr) = {
+            let (gu_ptr, act_ptr, dn_ptr, out_ptr) = {
                 let dm = self.dev_moe.borrow();
                 let dm = dm.as_ref().unwrap();
-                (dm.gu.ptr().cast::<f32>(), dm.act.ptr().cast::<f32>())
+                (
+                    dm.gu.ptr().cast::<f32>(),
+                    dm.act.ptr().cast::<f32>(),
+                    dm.dn.ptr().cast::<f32>(),
+                    dm.out.ptr().cast::<f32>(),
+                )
             };
             self.w.gemv_batch_to_device(&gu_reqs, &gu_xs, gu_ptr)?;
-            for slot in 0..n_used + 1 {
-                unsafe {
-                    tezllm_hip::swiglu(
-                        gu_ptr.add(2 * slot * ff),
-                        gu_ptr.add((2 * slot + 1) * ff),
-                        act_ptr.add(slot * ff),
-                        ff,
-                    )?;
-                }
-            }
+            unsafe { tezllm_hip::swiglu_multi(gu_ptr, act_ptr, n_used + 1, ff)?; }
             let mut dn_reqs: Vec<GemvReq> = Vec::with_capacity(n_used + 1);
             for &e_id in top.iter() {
                 dn_reqs.push(GemvReq { t: down_experts, r0: e_id * e, r1: (e_id + 1) * e });
@@ -1262,22 +1348,29 @@ impl Qwen4Forward {
             let x_dev: Vec<*const f32> = (0..n_used + 1)
                 .map(|slot| unsafe { act_ptr.add(slot * ff) } as *const f32)
                 .collect();
-            let downs = self.w.gemv_batch_from_device(&dn_reqs, &x_dev)?;
-            let mut moe_out = vec![0.0f32; e];
-            for slot in 0..n_used {
-                let wgt = weights[slot];
-                let down = &downs[slot];
-                for i in 0..e {
-                    moe_out[i] += wgt * down[i];
-                }
-            }
+            self.w.gemv_batch_to_device_from_device(&dn_reqs, &x_dev, dn_ptr)?;
+            // Weighted sum (experts + shared gate) on device; one D2H of [e].
             let shared_gate = sigmoid(dot(&layer.ffn_gate_inp_shexp, x));
             dump.dump(&format!("{il}.shared_gate"), &[shared_gate]);
-            let shared = &downs[n_used];
-            for i in 0..e {
-                moe_out[i] += shared[i] * shared_gate;
+            let mut w_arr: Vec<f32> = weights.clone();
+            w_arr.push(shared_gate);
+            {
+                let mut dm = self.dev_moe.borrow_mut();
+                let dm = dm.as_mut().unwrap();
+                dm.wgt_pin.store(&f32_slice_to_bytes(&w_arr))?;
+                dm.wgt.copy_from_pinned(&dm.wgt_pin, w_arr.len() * 4)?;
+                unsafe {
+                    tezllm_hip::moe_reduce(
+                        dn_ptr,
+                        dm.wgt.ptr().cast::<f32>(),
+                        out_ptr,
+                        n_used + 1,
+                        e,
+                    )?;
+                }
+                dm.out.download_to_pinned(&mut dm.out_pin, e * 4)?;
+                return Ok(bytes_to_f32_slice(&dm.out_pin.take(e * 4)));
             }
-            return Ok(moe_out);
         }
         let gu = self.w.gemv_batch(&gu_reqs, &gu_xs)?;
 

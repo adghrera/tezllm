@@ -25,6 +25,8 @@
 #define TEZLLM_HOST __host__
 #define TEZLLM_DEV __device__
 
+TEZLLM_DEV __forceinline__ float dev_silu(float x) { return x / (1.f + __expf(-x)); }
+
 // ---------------------------------------------------------------------------
 // dtype codes passed from Rust (GGUF type enum values)
 // ---------------------------------------------------------------------------
@@ -687,6 +689,50 @@ TEZLLM_DEV __forceinline__ float q8_warp_row_acc(
     return q8_warp_row_acc_range(wrow, x, 0, cols >> 7, lane);
 }
 
+// Q8_0 warp row dot with the input transformed on the fly:
+// x'[i] = silu(x[i] * inv). Used by the hc up-projection, whose input is
+// the down GEMV output still needing its silu/inv_hc activation.
+TEZLLM_DEV __forceinline__ float q8_warp_row_acc_silu(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int cols, int lane, float inv) {
+    float acc0 = 0.f, acc1 = 0.f;
+    int n_iter = cols >> 7;
+    int it = 0;
+    for (; it + 1 < n_iter; it += 2) {
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int v0 = ((it + k) << 7) + (lane << 2);
+            int b = v0 >> 5;
+            int r0 = v0 & 31;
+            const uint8_t* blk = wrow + (long long)b * 34;
+            float d = fp16_to_fp32(*(const uint16_t*)blk);
+            uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
+            uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
+            float4 xv = *reinterpret_cast<const float4*>(x + v0);
+            float& acc = (k == 0) ? acc0 : acc1;
+            acc = fmaf((float)(int8_t)(q01 & 0xFF) * d, dev_silu(xv.x * inv), acc);
+            acc = fmaf((float)(int8_t)(q01 >> 8) * d, dev_silu(xv.y * inv), acc);
+            acc = fmaf((float)(int8_t)(q23 & 0xFF) * d, dev_silu(xv.z * inv), acc);
+            acc = fmaf((float)(int8_t)(q23 >> 8) * d, dev_silu(xv.w * inv), acc);
+        }
+    }
+    for (; it < n_iter; ++it) {
+        int v0 = (it << 7) + (lane << 2);
+        int b = v0 >> 5;
+        int r0 = v0 & 31;
+        const uint8_t* blk = wrow + (long long)b * 34;
+        float d = fp16_to_fp32(*(const uint16_t*)blk);
+        uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
+        uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
+        float4 xv = *reinterpret_cast<const float4*>(x + v0);
+        acc0 = fmaf((float)(int8_t)(q01 & 0xFF) * d, dev_silu(xv.x * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q01 >> 8) * d, dev_silu(xv.y * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q23 & 0xFF) * d, dev_silu(xv.z * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q23 >> 8) * d, dev_silu(xv.w * inv), acc0);
+    }
+    return acc0 + acc1;
+}
+
 TEZLLM_DEV __forceinline__ float q4k_warp_row_acc_range(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
     int sb0, int sb1, int lane) {
@@ -995,6 +1041,23 @@ __global__ void gemv_multi_warp_kernel(const GemvMultiDesc* __restrict__ descs,
     if (lane == 0) d.y[local] = acc;
 }
 
+// Q8_0 warp-per-row GEMV with silu(inv*x) applied to the input on the fly
+// (hc up-projection: input is the down GEMV output, not yet activated).
+__global__ void gemv_q8_0_silu_warp_kernel(const uint8_t* __restrict__ W,
+                                           const float* __restrict__ x,
+                                           float* __restrict__ y,
+                                           int rows, long long row_bytes,
+                                           int cols, float inv) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    float acc = q8_warp_row_acc_silu(W + (long long)warp * row_bytes, x, cols, lane, inv);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+    if (lane == 0) y[warp] = acc;
+}
+
 // ---------------------------------------------------------------------------
 // Split-K GEMV for occupancy-bound small-row shapes (hc down/inject 260x8192,
 // head hc 256x8192, router 256x2048): one warp per output row leaves most of
@@ -1193,7 +1256,6 @@ __global__ void hc_rmsnorm_kernel(const float* __restrict__ x,
 // warp-shuffle tree instead of a serial sum — ~1 ulp, same relaxation as
 // the warp GEMV paths).
 // ---------------------------------------------------------------------------
-TEZLLM_DEV __forceinline__ float dev_silu(float x) { return x / (1.f + __expf(-x)); }
 TEZLLM_DEV __forceinline__ float dev_sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
 TEZLLM_DEV __forceinline__ float dev_softplus(float x) { return x > 20.f ? x : log1pf(__expf(x)); }
 
@@ -1337,6 +1399,16 @@ __global__ void hc_lo_kernel(const float* __restrict__ lo_inject,
     if (i < hc) inject[i] = lo_inject[n_lo + i] * inv_hc;
 }
 
+// Hyper-connection inject only: inject[i] = lo_inject[n_lo + i] * inv_hc.
+// Used when the up GEMV fuses the silu activation itself, so the lo half of
+// hc_lo_kernel is not needed.
+__global__ void hc_inject_kernel(const float* __restrict__ lo_inject,
+                                 float* __restrict__ inject,
+                                 int n_lo, int hc, float inv_hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < hc) inject[i] = lo_inject[n_lo + i] * inv_hc;
+}
+
 // Gated stream mean: mixed[d] = mean_c(xn[c*e + d] * sigmoid(gate[c*e + d])).
 __global__ void hc_gated_mean_kernel(const float* __restrict__ xn,
                                      const float* __restrict__ gate,
@@ -1350,6 +1422,22 @@ __global__ void hc_gated_mean_kernel(const float* __restrict__ xn,
         sum += xn[idx] * dev_sigmoid(gate[idx]);
     }
     mixed[d] = sum * inv_hc;
+}
+
+// MoE down weighted sum on device: out[d] = Σ_slot w[slot] * dn[slot*e + d].
+// `dn` holds one [e] down-projection output per slot (experts, then shared
+// expert); `w` holds the matching weights (expert weights, then shared gate).
+__global__ void moe_reduce_kernel(const float* __restrict__ dn,
+                                  const float* __restrict__ w,
+                                  float* __restrict__ out,
+                                  int n_slots, int e) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= e) return;
+    float sum = 0.f;
+    for (int s = 0; s < n_slots; ++s) {
+        sum = fmaf(w[s], dn[(long long)s * e + d], sum);
+    }
+    out[d] = sum;
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,6 +1461,20 @@ __global__ void swiglu_kernel(const float* __restrict__ gate,
         float g = gate[i];
         out[i] = g / (1.f + __expf(-g)) * up[i];
     }
+}
+
+// SwiGLU for `pairs` gate/up pairs laid out consecutively in `gu`
+// (pair p: gate at gu[2p*n ..], up at gu[(2p+1)*n ..]) into `act`
+// (pair p at act[p*n ..]). One launch for all pairs.
+__global__ void swiglu_multi_kernel(const float* __restrict__ gu,
+                                    float* __restrict__ act,
+                                    int pairs, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= pairs * n) return;
+    int p = idx / n;
+    int i = idx - p * n;
+    float g = gu[2 * p * n + i];
+    act[p * n + i] = g / (1.f + __expf(-g)) * gu[(2 * p + 1) * n + i];
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,6 +1583,16 @@ static long long row_bytes_of(int32_t dtype, int64_t cols) {
 }
 
 extern "C" {
+
+int32_t tezllm_gemv_q8_0_silu(const void* w, int32_t rows, int32_t cols,
+                              const float* x, float* y, float inv) {
+    long long rb = row_bytes_of(8, cols);
+    if (rb < 0 || (cols % 128) != 0) return -1;
+    dim3 wgrid((unsigned)((rows + 7) / 8)), wblock(256);
+    gemv_q8_0_silu_warp_kernel<<<wgrid, wblock>>>(
+        (const uint8_t*)w, x, y, rows, rb, cols, inv);
+    return launch_ok();
+}
 
 int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
                     const float* x, float* y) {
@@ -1592,6 +1704,13 @@ int32_t tezllm_rmsnorm(const float* x, const float* w, float* y,
     return launch_ok();
 }
 
+int32_t tezllm_moe_reduce(const float* dn, const float* w, float* out,
+                          int32_t n_slots, int32_t e) {
+    dim3 grid((unsigned)((e + 255) / 256)), block(256);
+    moe_reduce_kernel<<<grid, block>>>(dn, w, out, n_slots, e);
+    return launch_ok();
+}
+
 int32_t tezllm_add(const float* a, const float* b, float* c, int32_t n) {
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
     add_kernel<<<grid, block>>>(a, b, c, n);
@@ -1601,6 +1720,12 @@ int32_t tezllm_add(const float* a, const float* b, float* c, int32_t n) {
 int32_t tezllm_swiglu(const float* gate, const float* up, float* out, int32_t n) {
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
     swiglu_kernel<<<grid, block>>>(gate, up, out, n);
+    return launch_ok();
+}
+
+int32_t tezllm_swiglu_multi(const float* gu, float* act, int32_t pairs, int32_t n) {
+    dim3 grid((unsigned)(((long long)pairs * n + 255) / 256)), block(256);
+    swiglu_multi_kernel<<<grid, block>>>(gu, act, pairs, n);
     return launch_ok();
 }
 
@@ -1616,6 +1741,13 @@ int32_t tezllm_hc_lo(const float* lo_inject, float* lo, float* inject,
     int n = n_lo > hc ? n_lo : hc;
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
     hc_lo_kernel<<<grid, block>>>(lo_inject, lo, inject, n_lo, hc, inv_hc);
+    return launch_ok();
+}
+
+int32_t tezllm_hc_inject(const float* lo_inject, float* inject,
+                         int32_t n_lo, int32_t hc, float inv_hc) {
+    dim3 grid((unsigned)((hc + 255) / 256)), block(256);
+    hc_inject_kernel<<<grid, block>>>(lo_inject, inject, n_lo, hc, inv_hc);
     return launch_ok();
 }
 
