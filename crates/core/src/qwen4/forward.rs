@@ -577,6 +577,17 @@ impl DevHc {
     }
 }
 
+/// Device scratch for the MoE epilogue: gate/up outputs stay on device,
+/// SwiGLU runs per pair, and the down batch reads the activations directly
+/// (one fewer H2D/D2H round trip per layer). `TEZLLM_DEV_MOE=0` falls back
+/// to the host activation path.
+struct DevMoe {
+    /// gate/up outputs, `(2*n_used + 2) * expert_ffn` floats.
+    gu: Buffer,
+    /// SwiGLU activations, `(n_used + 1) * expert_ffn` floats.
+    act: Buffer,
+}
+
 // ---------------------------------------------------------------------------
 // the forward runner
 // ---------------------------------------------------------------------------
@@ -601,6 +612,9 @@ pub struct Qwen4Forward {
     /// Device-resident `hc_mix` scratch (GPU path only; `None` on the CPU
     /// path or when `TEZLLM_DEV_HC=0`).
     dev_hc: std::cell::RefCell<Option<DevHc>>,
+    /// Device scratch for the MoE gate/up → SwiGLU → down chain (GPU path
+    /// only; `None` on the CPU path or when `TEZLLM_DEV_MOE=0`).
+    dev_moe: std::cell::RefCell<Option<DevMoe>>,
 }
 
 impl Qwen4Forward {
@@ -767,6 +781,19 @@ impl Qwen4Forward {
             None
         };
 
+        let dev_moe = if std::env::var("TEZLLM_DEV_MOE").map(|v| v != "0").unwrap_or(true)
+            && w.layers.first().map_or(false, |l| l.ffn_gate_exps.gpu.is_some())
+        {
+            let ff = cfg.expert_ffn;
+            let n_used = cfg.expert_used;
+            Some(DevMoe {
+                gu: Buffer::alloc((2 * n_used + 2) * ff * 4)?,
+                act: Buffer::alloc((n_used + 1) * ff * 4)?,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             w,
             cfg,
@@ -779,6 +806,7 @@ impl Qwen4Forward {
             pool: crate::pool::Pool::new(),
             dev_ssm: std::cell::RefCell::new(dev_ssm),
             dev_hc: std::cell::RefCell::new(dev_hc),
+            dev_moe: std::cell::RefCell::new(dev_moe),
         })
     }
 
@@ -1207,6 +1235,50 @@ impl Qwen4Forward {
         gu_reqs.push(GemvReq::full(&layer.ffn_gate_shexp));
         gu_reqs.push(GemvReq::full(&layer.ffn_up_shexp));
         let gu_xs: Vec<&[f32]> = std::iter::repeat(x).take(gu_reqs.len()).collect();
+        // GPU path: gate/up outputs stay on device, SwiGLU runs on device,
+        // and the down batch reads the activations directly.
+        if self.dev_moe.borrow().is_some() {
+            let (gu_ptr, act_ptr) = {
+                let dm = self.dev_moe.borrow();
+                let dm = dm.as_ref().unwrap();
+                (dm.gu.ptr().cast::<f32>(), dm.act.ptr().cast::<f32>())
+            };
+            self.w.gemv_batch_to_device(&gu_reqs, &gu_xs, gu_ptr)?;
+            for slot in 0..n_used + 1 {
+                unsafe {
+                    tezllm_hip::swiglu(
+                        gu_ptr.add(2 * slot * ff),
+                        gu_ptr.add((2 * slot + 1) * ff),
+                        act_ptr.add(slot * ff),
+                        ff,
+                    )?;
+                }
+            }
+            let mut dn_reqs: Vec<GemvReq> = Vec::with_capacity(n_used + 1);
+            for &e_id in top.iter() {
+                dn_reqs.push(GemvReq { t: down_experts, r0: e_id * e, r1: (e_id + 1) * e });
+            }
+            dn_reqs.push(GemvReq::full(&layer.ffn_down_shexp));
+            let x_dev: Vec<*const f32> = (0..n_used + 1)
+                .map(|slot| unsafe { act_ptr.add(slot * ff) } as *const f32)
+                .collect();
+            let downs = self.w.gemv_batch_from_device(&dn_reqs, &x_dev)?;
+            let mut moe_out = vec![0.0f32; e];
+            for slot in 0..n_used {
+                let wgt = weights[slot];
+                let down = &downs[slot];
+                for i in 0..e {
+                    moe_out[i] += wgt * down[i];
+                }
+            }
+            let shared_gate = sigmoid(dot(&layer.ffn_gate_inp_shexp, x));
+            dump.dump(&format!("{il}.shared_gate"), &[shared_gate]);
+            let shared = &downs[n_used];
+            for i in 0..e {
+                moe_out[i] += shared[i] * shared_gate;
+            }
+            return Ok(moe_out);
+        }
         let gu = self.w.gemv_batch(&gu_reqs, &gu_xs)?;
 
         // per-expert activation: silu(gate) * up (8 experts, then shared last).

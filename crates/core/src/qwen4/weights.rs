@@ -589,6 +589,22 @@ impl<'a> GemvReq<'a> {
     }
 }
 
+/// Batch input source for [`Qwen4Weights::gemv_batch_impl`]: host slices
+/// (uploaded once) or already-device pointers.
+enum BatchInputs<'a> {
+    Host(&'a [&'a [f32]]),
+    Device(&'a [*const f32]),
+}
+
+impl BatchInputs<'_> {
+    fn len(&self) -> usize {
+        match self {
+            BatchInputs::Host(xs) => xs.len(),
+            BatchInputs::Device(x) => x.len(),
+        }
+    }
+}
+
 /// All Qwen4 weights in host memory.
 pub struct Qwen4Weights {
     pub token_embd: HostTensor,
@@ -738,51 +754,94 @@ impl Qwen4Weights {
     }
 
     fn gemv_batch_inner(&self, reqs: &[GemvReq], xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
-        assert_eq!(reqs.len(), xs.len(), "one input per request");
+        self.gemv_batch_impl(reqs, BatchInputs::Host(xs), None)
+    }
+
+    /// Run a batch, leaving outputs in the caller-provided device buffer
+    /// `y_dev` (row-major, `total_rows` floats) without downloading. Used to
+    /// chain device-side epilogues (e.g. MoE SwiGLU) between batches.
+    pub fn gemv_batch_to_device(
+        &self,
+        reqs: &[GemvReq],
+        xs: &[&[f32]],
+        y_dev: *mut f32,
+    ) -> Result<()> {
+        self.gemv_batch_impl(reqs, BatchInputs::Host(xs), Some(y_dev))?;
+        Ok(())
+    }
+
+    /// Run a batch whose inputs are already device buffers (`x_dev[i]` is
+    /// `reqs[i]`'s input vector), downloading outputs to host Vecs.
+    pub fn gemv_batch_from_device(
+        &self,
+        reqs: &[GemvReq],
+        x_dev: &[*const f32],
+    ) -> Result<Vec<Vec<f32>>> {
+        self.gemv_batch_impl(reqs, BatchInputs::Device(x_dev), None)
+    }
+
+    fn gemv_batch_impl(
+        &self,
+        reqs: &[GemvReq],
+        inputs: BatchInputs<'_>,
+        y_dev_out: Option<*mut f32>,
+    ) -> Result<Vec<Vec<f32>>> {
         let n = reqs.len();
         if n == 0 {
             return Ok(Vec::new());
         }
-        // CPU fallback: any group without device backing → individual calls.
-        if reqs.iter().any(|r| r.t.gpu.is_none()) {
-            return reqs
-                .iter()
-                .zip(xs.iter())
-                .map(|(r, x)| Ok(r.t.gemv_rows(r.r0, r.r1, x)))
-                .collect();
+        // CPU fallback: any group without device backing → individual calls
+        // (host inputs only; device inputs imply device backing).
+        if let BatchInputs::Host(xs) = &inputs {
+            if reqs.iter().any(|r| r.t.gpu.is_none()) {
+                return reqs
+                    .iter()
+                    .zip(xs.iter())
+                    .map(|(r, x)| Ok(r.t.gemv_rows(r.r0, r.r1, x)))
+                    .collect();
+            }
+            if n == 1 {
+                return Ok(vec![reqs[0].t.gemv_rows(reqs[0].r0, reqs[0].r1, xs[0])]);
+            }
+            for (r, x) in reqs.iter().zip(xs.iter()) {
+                assert_eq!(x.len(), r.t.cols, "batch input length must equal tensor cols");
+            }
         }
-        // Single group: the tuned single-matrix dispatch beats the multi-kernel.
-        if n == 1 {
-            return Ok(vec![reqs[0].t.gemv_rows(reqs[0].r0, reqs[0].r1, xs[0])]);
-        }
-        for (r, x) in reqs.iter().zip(xs.iter()) {
-            assert_eq!(x.len(), r.t.cols, "batch input length must equal tensor cols");
-        }
+        assert_eq!(inputs.len(), n, "one input per request");
 
         let total_rows: usize = reqs.iter().map(|r| r.r1 - r.r0).sum();
         assert!(n <= MAX_BATCH_GROUPS, "batch of {n} exceeds {MAX_BATCH_GROUPS}");
         assert!(total_rows <= MAX_BATCH_Y, "batch of {total_rows} rows exceeds {MAX_BATCH_Y}");
 
-        // Concatenate inputs, deduplicating groups that share one buffer. The
-        // stored offset is the group's *start* byte offset (recorded before the
-        // copy extends the buffer), so every group sharing a buffer points at
-        // the same copy of the input.
+        // Host inputs: concatenate, deduplicating groups that share one
+        // buffer. The stored offset is the group's *start* byte offset
+        // (recorded before the copy extends the buffer), so every group
+        // sharing a buffer points at the same copy of the input.
+        // Device inputs: use the pointers directly, no upload.
         let mut x_bytes: Vec<u8> = Vec::new();
         let mut x_off = vec![0usize; n];
-        let mut seen: Vec<(*const f32, usize)> = Vec::new();
-        for (gi, x) in xs.iter().enumerate() {
-            let ptr = x.as_ptr();
-            match seen.iter().find(|&&(p, _)| p == ptr) {
-                Some(&(_, off)) => x_off[gi] = off,
-                None => {
-                    let off = x_bytes.len();
-                    x_off[gi] = off;
-                    seen.push((ptr, off));
-                    x_bytes.extend_from_slice(&f32_slice_to_bytes(x));
+        let mut x_dev_ptrs: Vec<*const f32> = Vec::new();
+        match &inputs {
+            BatchInputs::Host(xs) => {
+                let mut seen: Vec<(*const f32, usize)> = Vec::new();
+                for (gi, x) in xs.iter().enumerate() {
+                    let ptr = x.as_ptr();
+                    match seen.iter().find(|&&(p, _)| p == ptr) {
+                        Some(&(_, off)) => x_off[gi] = off,
+                        None => {
+                            let off = x_bytes.len();
+                            x_off[gi] = off;
+                            seen.push((ptr, off));
+                            x_bytes.extend_from_slice(&f32_slice_to_bytes(x));
+                        }
+                    }
                 }
+                assert!(x_bytes.len() / 4 <= MAX_BATCH_X, "batch input exceeds {MAX_BATCH_X} floats");
+            }
+            BatchInputs::Device(x) => {
+                x_dev_ptrs = x.to_vec();
             }
         }
-        assert!(x_bytes.len() / 4 <= MAX_BATCH_X, "batch input exceeds {MAX_BATCH_X} floats");
 
         // Lazy-allocate the persistent buffers.
         let mut state = self.batch.borrow_mut();
@@ -814,8 +873,13 @@ impl Qwen4Weights {
                 .ok_or_else(|| CoreError::Config(format!("gemv_batch: unsupported dtype {}", t.dtype)))?;
             let rows = (r.r1 - r.r0) as i32;
             let w_dev = unsafe { (gpu.w.ptr() as *mut u8).add(r.r0 * rb) } as *const c_void;
-            let x_dev = unsafe { (bufs.xbuf.ptr() as *const f32).add(x_off[gi] / 4) };
-            let y_dev = unsafe { (bufs.ybuf.ptr() as *mut f32).add(*row_cum.last().unwrap() as usize) };
+            let x_dev = if x_dev_ptrs.is_empty() {
+                unsafe { (bufs.xbuf.ptr() as *const f32).add(x_off[gi] / 4) }
+            } else {
+                x_dev_ptrs[gi]
+            };
+            let y_base = y_dev_out.unwrap_or(bufs.ybuf.ptr().cast::<f32>());
+            let y_dev = unsafe { y_base.add(*row_cum.last().unwrap() as usize) };
             descs.push(GemvMultiDesc {
                 w: w_dev,
                 x: x_dev,
@@ -843,8 +907,10 @@ impl Qwen4Weights {
         // copies are synchronous hipMemcpy on the default stream, so the H2D
         // copies order before the kernel and the D2H copy after it — no
         // explicit synchronize needed. Stage via pinned memory (see above).
-        bufs.x_pin.store(&x_bytes)?;
-        bufs.xbuf.copy_from_pinned(&bufs.x_pin, x_bytes.len())?;
+        if !x_bytes.is_empty() {
+            bufs.x_pin.store(&x_bytes)?;
+            bufs.xbuf.copy_from_pinned(&bufs.x_pin, x_bytes.len())?;
+        }
         let desc_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
                 descs.as_ptr() as *const u8,
@@ -888,11 +954,15 @@ impl Qwen4Weights {
             }
             return Err(CoreError::Hip(e));
         }
-        bufs.ybuf.download_to_pinned(&mut bufs.y_pin, total_rows * 4)?;
-        let y_all = bytes_to_f32_slice(&bufs.y_pin.take(total_rows * 4));
         if debug {
             eprintln!("[gemv_batch] done n={n} total_rows={total_rows}");
         }
+        if y_dev_out.is_some() {
+            // Outputs left in the caller's device buffer; nothing to split.
+            return Ok(Vec::new());
+        }
+        bufs.ybuf.download_to_pinned(&mut bufs.y_pin, total_rows * 4)?;
+        let y_all = bytes_to_f32_slice(&bufs.y_pin.take(total_rows * 4));
 
         // Split the flat output into one Vec per group.
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(n);
