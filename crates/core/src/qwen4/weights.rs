@@ -197,6 +197,10 @@ pub struct GpuTensor {
     pub x: Buffer,
     /// Scratch output vector, `rows` floats.
     pub y: Buffer,
+    /// Pinned staging for the input upload (`cols` floats).
+    pub x_pin: RefCell<tezllm_hip::Pinned>,
+    /// Pinned staging for the output download (`rows` floats).
+    pub y_pin: RefCell<tezllm_hip::Pinned>,
 }
 
 fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -309,7 +313,10 @@ impl HostTensor {
     fn gpu_gemv_inner(&self, g: &GpuTensor, r0: usize, r1: usize, x: &[f32]) -> Vec<f32> {
         let rows = r1 - r0;
         let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
-        g.x.copy_from_host(&f32_slice_to_bytes(x)).expect("gpu gemv: upload x");
+        // Stage through pinned memory: memcpy host->pinned, then a direct DMA
+        // copy. Pageable hipMemcpy pays a driver staging copy per call.
+        g.x_pin.borrow_mut().store(&f32_slice_to_bytes(x)).expect("gpu gemv: stage x");
+        g.x.copy_from_pinned(&g.x_pin.borrow(), x.len() * 4).expect("gpu gemv: upload x");
         let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * rb) } as *const c_void;
         unsafe {
             tezllm_hip::gemv(
@@ -318,8 +325,8 @@ impl HostTensor {
             )
         }
         .expect("gpu gemv: launch");
-        let yb = g.y.download_partial(rows * 4).expect("gpu gemv: download y");
-        bytes_to_f32_slice(&yb)
+        g.y.download_to_pinned(&mut g.y_pin.borrow_mut(), rows * 4).expect("gpu gemv: download y");
+        bytes_to_f32_slice(&g.y_pin.borrow().take(rows * 4))
     }
 
     /// Upload this tensor's weights to the device and allocate the scratch
@@ -329,7 +336,9 @@ impl HostTensor {
         let w = Buffer::upload(&self.bytes)?;
         let x = Buffer::alloc(self.cols * 4)?;
         let y = Buffer::alloc(self.rows * 4)?;
-        self.gpu = Some(GpuTensor { w, x, y });
+        let x_pin = RefCell::new(tezllm_hip::Pinned::alloc(self.cols * 4)?);
+        let y_pin = RefCell::new(tezllm_hip::Pinned::alloc(self.rows * 4)?);
+        self.gpu = Some(GpuTensor { w, x, y, x_pin, y_pin });
         Ok(())
     }
 
@@ -555,6 +564,11 @@ struct BatchBufs {
     descs: Buffer,
     /// Row prefix-sum, `MAX_BATCH_GROUPS + 1` i32s.
     row_cum: Buffer,
+    /// Pinned staging for uploads/downloads (see `GpuTensor` pins).
+    x_pin: tezllm_hip::Pinned,
+    y_pin: tezllm_hip::Pinned,
+    desc_pin: tezllm_hip::Pinned,
+    cum_pin: tezllm_hip::Pinned,
 }
 
 const MAX_BATCH_GROUPS: usize = 32;
@@ -778,9 +792,15 @@ impl Qwen4Weights {
                 ybuf: Buffer::alloc(MAX_BATCH_Y * 4)?,
                 descs: Buffer::alloc(MAX_BATCH_GROUPS * std::mem::size_of::<GemvMultiDesc>())?,
                 row_cum: Buffer::alloc((MAX_BATCH_GROUPS + 1) * 4)?,
+                x_pin: tezllm_hip::Pinned::alloc(MAX_BATCH_X * 4)?,
+                y_pin: tezllm_hip::Pinned::alloc(MAX_BATCH_Y * 4)?,
+                desc_pin: tezllm_hip::Pinned::alloc(
+                    MAX_BATCH_GROUPS * std::mem::size_of::<GemvMultiDesc>(),
+                )?,
+                cum_pin: tezllm_hip::Pinned::alloc((MAX_BATCH_GROUPS + 1) * 4)?,
             });
         }
-        let bufs = state.as_ref().unwrap();
+        let bufs = state.as_mut().unwrap();
 
         // Build descriptors + row prefix-sum (host side; pointers are device).
         let mut descs: Vec<GemvMultiDesc> = Vec::with_capacity(n);
@@ -822,18 +842,21 @@ impl Qwen4Weights {
         // Upload x + descriptors + row_cum, launch, download outputs. Both
         // copies are synchronous hipMemcpy on the default stream, so the H2D
         // copies order before the kernel and the D2H copy after it — no
-        // explicit synchronize needed.
-        bufs.xbuf.copy_from_host(&x_bytes)?;
+        // explicit synchronize needed. Stage via pinned memory (see above).
+        bufs.x_pin.store(&x_bytes)?;
+        bufs.xbuf.copy_from_pinned(&bufs.x_pin, x_bytes.len())?;
         let desc_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
                 descs.as_ptr() as *const u8,
                 descs.len() * std::mem::size_of::<GemvMultiDesc>(),
             )
         };
-        bufs.descs.copy_from_host(desc_bytes)?;
+        bufs.desc_pin.store(desc_bytes)?;
+        bufs.descs.copy_from_pinned(&bufs.desc_pin, desc_bytes.len())?;
         let cum_bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(row_cum.as_ptr() as *const u8, row_cum.len() * 4) };
-        bufs.row_cum.copy_from_host(cum_bytes)?;
+        bufs.cum_pin.store(cum_bytes)?;
+        bufs.row_cum.copy_from_pinned(&bufs.cum_pin, cum_bytes.len())?;
 
         let debug = std::env::var_os("TEZLLM_DEBUG_BATCH").is_some();
         if debug {
@@ -865,7 +888,8 @@ impl Qwen4Weights {
             }
             return Err(CoreError::Hip(e));
         }
-        let y_all = bytes_to_f32_slice(&bufs.ybuf.download_partial(total_rows * 4)?);
+        bufs.ybuf.download_to_pinned(&mut bufs.y_pin, total_rows * 4)?;
+        let y_all = bytes_to_f32_slice(&bufs.y_pin.take(total_rows * 4));
         if debug {
             eprintln!("[gemv_batch] done n={n} total_rows={total_rows}");
         }
@@ -969,6 +993,8 @@ mod tests {
                 w: Buffer::upload(&gpu_t.bytes).unwrap(),
                 x: Buffer::alloc(cols * 4).unwrap(),
                 y: Buffer::alloc(rows * 4).unwrap(),
+                x_pin: RefCell::new(tezllm_hip::Pinned::alloc(cols * 4).unwrap()),
+                y_pin: RefCell::new(tezllm_hip::Pinned::alloc(rows * 4).unwrap()),
             });
             tensors.push(gpu_t);
         }

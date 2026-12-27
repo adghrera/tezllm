@@ -85,9 +85,12 @@ pub fn start(period_us: u64) -> Option<Heartbeat> {
                     let _ = gemv(wp, 8, 1, 32, xp, yp);
                 }
                 i += 1;
+                // Busy-wait (not sleep): sleep granularity on Linux is tens of
+                // µs, which would let the GPU idle long enough to pay the
+                // wake penalty the heartbeat exists to prevent.
                 let target = Duration::from_micros(period.saturating_mul(i));
-                if next.elapsed() < target {
-                    std::thread::sleep(target - next.elapsed());
+                while next.elapsed() < target {
+                    std::hint::spin_loop();
                 }
             }
         })

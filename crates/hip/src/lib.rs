@@ -93,9 +93,14 @@ extern "C" {
     fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> i32;
     fn hipFree(ptr: *mut c_void) -> i32;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: i32) -> i32;
+    fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> i32;
+    fn hipHostFree(ptr: *mut c_void) -> i32;
     fn hipDeviceSynchronize() -> i32;
     fn hipGetErrorString(err: i32) -> *const c_char;
 }
+
+/// `hipHostMalloc` flag: default (page-locked, DMA-able) host memory.
+const HIP_HOST_MALLOC_DEFAULT: u32 = 0;
 
 // ---------------------------------------------------------------------------
 // kernel entry points (libtezllm_kernels.a)
@@ -166,6 +171,16 @@ extern "C" {
         q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
         n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos: i32, scale: f32,
         kv_row_stride: i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn tezllm_ssm_step(
+        qkv_mixed: *const f32, z: *const f32, ba: *const f32,
+        conv_state: *mut f32, state: *mut f32,
+        conv_w: *const f32, norm_w: *const f32, dt: *const f32,
+        conv_out: *mut f32, normed: *mut f32,
+        channels: i32, d_inner: i32, d_state: i32,
+        n_k_heads: i32, n_v_heads: i32, k: i32,
+        eps: f32, scale: f32,
     ) -> i32;
 }
 
@@ -308,12 +323,114 @@ impl Buffer {
         Ok(out)
     }
 
+    /// Copy `len` bytes from a [`Pinned`] staging buffer to the device.
+    /// Pinned (page-locked) sources use a direct DMA path; pageable sources
+    /// pay a driver-side staging copy per call (~10-20µs even for small
+    /// buffers), which dominated short GEMV round trips.
+    pub fn copy_from_pinned(&self, pin: &Pinned, len: usize) -> Result<()> {
+        if len > self.size || len > pin.size {
+            return Err(Error {
+                code: -1,
+                message: format!("copy_from_pinned: {len} bytes exceed buffer/pin size"),
+            });
+        }
+        if len > 0 {
+            check(unsafe {
+                hipMemcpy(self.ptr, pin.ptr, len, HIP_MEMCPY_HOST_TO_DEVICE)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Copy the first `len` device bytes into a [`Pinned`] staging buffer.
+    /// The caller then `memcpy`s the pinned bytes into a host `Vec`.
+    pub fn download_to_pinned(&self, pin: &mut Pinned, len: usize) -> Result<()> {
+        if len > self.size || len > pin.size {
+            return Err(Error {
+                code: -1,
+                message: format!("download_to_pinned: {len} bytes exceed buffer/pin size"),
+            });
+        }
+        if len > 0 {
+            check(unsafe {
+                hipMemcpy(pin.ptr, self.ptr, len, HIP_MEMCPY_DEVICE_TO_HOST)
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn ptr(&self) -> *mut c_void {
         self.ptr
     }
 
     pub fn size(&self) -> usize {
         self.size
+    }
+}
+
+/// Page-locked (pinned) host memory for staging `hipMemcpy` transfers.
+/// Allocated once and reused across launches; the hot GEMV paths copy the
+/// activation into a `Pinned` buffer (plain `memcpy`) and then issue the
+/// DMA copy from it, avoiding the driver's per-call pageable staging.
+pub struct Pinned {
+    ptr: *mut c_void,
+    size: usize,
+}
+
+unsafe impl Send for Pinned {}
+unsafe impl Sync for Pinned {}
+
+impl Pinned {
+    pub fn alloc(size: usize) -> Result<Self> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        check(unsafe { hipHostMalloc(&mut ptr, size, HIP_HOST_MALLOC_DEFAULT) })?;
+        Ok(Self { ptr, size })
+    }
+
+    /// Copy host bytes into this pinned buffer (`memcpy`, not a DMA copy).
+    pub fn store(&mut self, host: &[u8]) -> Result<()> {
+        if host.len() > self.size {
+            return Err(Error {
+                code: -1,
+                message: format!("Pinned::store: {} bytes exceed {}", host.len(), self.size),
+            });
+        }
+        if !host.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(host.as_ptr().cast(), self.ptr, host.len());
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the first `len` bytes of this pinned buffer into a fresh `Vec`.
+    pub fn take(&self, len: usize) -> Vec<u8> {
+        let len = len.min(self.size);
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.ptr.cast::<u8>(), out.as_mut_ptr(), len);
+            }
+        }
+        out
+    }
+
+    pub fn ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                hipHostFree(self.ptr);
+            }
+        }
     }
 }
 
@@ -376,6 +493,26 @@ pub unsafe fn add(a: *const f32, b: *const f32, c: *mut f32, n: usize) -> Result
 /// out = silu(gate)·up.
 pub unsafe fn swiglu(gate: *const f32, up: *const f32, out: *mut f32, n: usize) -> Result<()> {
     finish(tezllm_swiglu(gate, up, out, n as i32))
+}
+
+/// One gated-delta SSM step (one token, one layer) on device. `qkv_mixed`,
+/// `z` and `ba` are device buffers; the conv/recurrent state is device
+/// resident and updated in place; `normed` receives the gated-norm output.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn ssm_step(
+    qkv_mixed: *const f32, z: *const f32, ba: *const f32,
+    conv_state: *mut f32, state: *mut f32,
+    conv_w: *const f32, norm_w: *const f32, dt: *const f32,
+    conv_out: *mut f32, normed: *mut f32,
+    channels: usize, d_inner: usize, d_state: usize,
+    n_k_heads: usize, n_v_heads: usize, k: usize,
+    eps: f32, scale: f32,
+) -> Result<()> {
+    finish(tezllm_ssm_step(
+        qkv_mixed, z, ba, conv_state, state, conv_w, norm_w, dt, conv_out, normed,
+        channels as i32, d_inner as i32, d_state as i32,
+        n_k_heads as i32, n_v_heads as i32, k as i32, eps, scale,
+    ))
 }
 
 /// NeoX-style RoPE in place over `n_heads` rows of `head_dim` at position `pos`.
@@ -1438,6 +1575,54 @@ mod tests {
                 per * 1e3
             );
         }
+    }
+
+    /// Engine-loop shape: pinned H2D + launch + pinned D2H, with a CPU spin
+    /// gap between iterations (like host logic between GEMVs), heartbeat on.
+    /// Decomposes the per-call fixed overhead vs the kernel itself.
+    #[test]
+    #[ignore]
+    fn gemv_engine_loop_overhead() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x1111_2222_3333_4444_u64;
+        // hc_down_inject shape: 260x8192 Q8_0 (split-K path)
+        let w = Buffer::upload(&make_matrix(refcpu::Q8_0, 260, 8192, &mut seed)).unwrap();
+        let x = random_f32s(8192, &mut seed);
+        let xbuf = Buffer::alloc(8192 * 4).unwrap();
+        let ybuf = Buffer::alloc(260 * 4).unwrap();
+        let mut xpin = Pinned::alloc(8192 * 4).unwrap();
+        let mut ypin = Pinned::alloc(260 * 4).unwrap();
+        xpin.store(&f32s_to_bytes(&x)).unwrap();
+        let _hb = crate::heartbeat::start(25);
+        for &gap_us in &[0usize, 100, 300] {
+            for _ in 0..3 {
+                xbuf.copy_from_pinned(&xpin, 8192 * 4).unwrap();
+                unsafe { gemv(w.ptr(), 8, 260, 8192, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+                ybuf.download_to_pinned(&mut ypin, 260 * 4).unwrap();
+            }
+            let n = 100;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                if gap_us > 0 {
+                    let g0 = std::time::Instant::now();
+                    while g0.elapsed().as_micros() < gap_us as u128 {
+                        std::hint::spin_loop();
+                    }
+                }
+                xbuf.copy_from_pinned(&xpin, 8192 * 4).unwrap();
+                unsafe { gemv(w.ptr(), 8, 260, 8192, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+                ybuf.download_to_pinned(&mut ypin, 260 * 4).unwrap();
+            }
+            let per = t0.elapsed().as_secs_f64() / n as f64;
+            println!("[eng] gap {gap_us:>4}us: full round trip = {:.3}ms", per * 1e3);
+        }
+        // Kernel-only back-to-back for comparison.
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            unsafe { gemv(w.ptr(), 8, 260, 8192, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+        }
+        Device::synchronize().unwrap();
+        println!("[eng] kernel-only back-to-back = {:.3}ms", t0.elapsed().as_secs_f64() / 200.0 * 1e3);
     }
 
     /// Does a background heartbeat kernel (tiny GEMV every `period_us` on the

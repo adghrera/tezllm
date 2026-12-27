@@ -638,12 +638,33 @@ struct GemvMultiDesc {
     int n_blocks;  // cols/256 for K-quants, else 0
 };
 
-TEZLLM_DEV __forceinline__ float q8_warp_row_acc(
+// Q8_0 warp row dot over the 128-value iteration range [it0, it1). Two
+// independent accumulators break the serial fmaf chain (ILP); the split-K
+// kernel calls this with a K-chunk range and reduces partials deterministically.
+TEZLLM_DEV __forceinline__ float q8_warp_row_acc_range(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
-    int cols, int lane) {
-    float acc = 0.f;
-    int n_iter = cols >> 7;
-    for (int it = 0; it < n_iter; ++it) {
+    int it0, int it1, int lane) {
+    float acc0 = 0.f, acc1 = 0.f;
+    int it = it0;
+    for (; it + 1 < it1; it += 2) {
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int v0 = ((it + k) << 7) + (lane << 2);
+            int b = v0 >> 5;
+            int r0 = v0 & 31;
+            const uint8_t* blk = wrow + (long long)b * 34;
+            float d = fp16_to_fp32(*(const uint16_t*)blk);
+            uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
+            uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
+            float4 xv = *reinterpret_cast<const float4*>(x + v0);
+            float& acc = (k == 0) ? acc0 : acc1;
+            acc = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc);
+            acc = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc);
+            acc = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc);
+            acc = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc);
+        }
+    }
+    for (; it < it1; ++it) {
         int v0 = (it << 7) + (lane << 2);
         int b = v0 >> 5;
         int r0 = v0 & 31;
@@ -652,22 +673,72 @@ TEZLLM_DEV __forceinline__ float q8_warp_row_acc(
         uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
         uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
         float4 xv = *reinterpret_cast<const float4*>(x + v0);
-        acc = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc);
-        acc = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc);
-        acc = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc);
-        acc = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc);
+        acc0 = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc0);
+        acc0 = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc0);
+        acc0 = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc0);
+        acc0 = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc0);
     }
-    return acc;
+    return acc0 + acc1;
 }
 
-TEZLLM_DEV __forceinline__ float q4k_warp_row_acc(
+TEZLLM_DEV __forceinline__ float q8_warp_row_acc(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
-    int n_blocks, int lane) {
+    int cols, int lane) {
+    return q8_warp_row_acc_range(wrow, x, 0, cols >> 7, lane);
+}
+
+TEZLLM_DEV __forceinline__ float q4k_warp_row_acc_range(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int sb0, int sb1, int lane) {
     int m = lane;
     int g = m >> 3;
     int b4 = (m & 7) << 2;
-    float acc = 0.f;
-    for (int sb = 0; sb < n_blocks; ++sb) {
+    float acc0 = 0.f, acc1 = 0.f;
+    int sb = sb0;
+    for (; sb + 1 < sb1; sb += 2) {
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int s = sb + k;
+            const uint8_t* blk = wrow + (long long)s * 144;
+            uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
+            uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+            uint32_t s0 = *reinterpret_cast<const uint32_t*>(blk + 4);
+            uint32_t s1 = *reinterpret_cast<const uint32_t*>(blk + 8);
+            uint32_t s2 = *reinterpret_cast<const uint32_t*>(blk + 12);
+            float d = fp16_to_fp32((uint16_t)(hd & 0xFFFF));
+            float dmin = fp16_to_fp32((uint16_t)(hd >> 16));
+            int j0 = g << 1;
+            auto byteat = [&](int j) -> uint8_t {
+                uint32_t w = j < 4 ? s0 : (j < 8 ? s1 : s2);
+                return (uint8_t)(w >> (8 * (j & 3)));
+            };
+            uint8_t sj0 = byteat(j0), sj1 = byteat(j0 + 1);
+            uint8_t sm0 = byteat(j0 + 4), sm1 = byteat(j0 + 5);
+            float A0, B0, A1, B1;
+            if (j0 < 4) {
+                A0 = d * (float)(sj0 & 63);  B0 = dmin * (float)(sm0 & 63);
+                A1 = d * (float)(sj1 & 63);  B1 = dmin * (float)(sm1 & 63);
+            } else {
+                A0 = d * (float)((sm0 & 0xF) | ((byteat(j0 - 4) >> 6) << 4));
+                B0 = dmin * (float)((sm0 >> 4) | ((sj0 >> 6) << 4));
+                A1 = d * (float)((sm1 & 0xF) | ((byteat(j0 - 3) >> 6) << 4));
+                B1 = dmin * (float)((sm1 >> 4) | ((sj1 >> 6) << 4));
+            }
+            int r = s * 256 + (g << 6) + b4;
+            float4 xl = *reinterpret_cast<const float4*>(x + r);
+            float4 xh = *reinterpret_cast<const float4*>(x + r + 32);
+            float& acc = (k == 0) ? acc0 : acc1;
+            acc = fmaf(fmaf(A0, (float)(u & 0xFu),         -B0), xl.x, acc);
+            acc = fmaf(fmaf(A0, (float)((u >> 8)  & 0xFu), -B0), xl.y, acc);
+            acc = fmaf(fmaf(A0, (float)((u >> 16) & 0xFu), -B0), xl.z, acc);
+            acc = fmaf(fmaf(A0, (float)((u >> 24) & 0xFu), -B0), xl.w, acc);
+            acc = fmaf(fmaf(A1, (float)((u >> 4)  & 0xFu), -B1), xh.x, acc);
+            acc = fmaf(fmaf(A1, (float)((u >> 12) & 0xFu), -B1), xh.y, acc);
+            acc = fmaf(fmaf(A1, (float)((u >> 20) & 0xFu), -B1), xh.z, acc);
+            acc = fmaf(fmaf(A1, (float)(u >> 28),          -B1), xh.w, acc);
+        }
+    }
+    for (; sb < sb1; ++sb) {
         const uint8_t* blk = wrow + (long long)sb * 144;
         uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
         uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
@@ -696,16 +767,22 @@ TEZLLM_DEV __forceinline__ float q4k_warp_row_acc(
         int r = sb * 256 + (g << 6) + b4;
         float4 xl = *reinterpret_cast<const float4*>(x + r);
         float4 xh = *reinterpret_cast<const float4*>(x + r + 32);
-        acc = fmaf(fmaf(A0, (float)(u & 0xFu),         -B0), xl.x, acc);
-        acc = fmaf(fmaf(A0, (float)((u >> 8)  & 0xFu), -B0), xl.y, acc);
-        acc = fmaf(fmaf(A0, (float)((u >> 16) & 0xFu), -B0), xl.z, acc);
-        acc = fmaf(fmaf(A0, (float)((u >> 24) & 0xFu), -B0), xl.w, acc);
-        acc = fmaf(fmaf(A1, (float)((u >> 4)  & 0xFu), -B1), xh.x, acc);
-        acc = fmaf(fmaf(A1, (float)((u >> 12) & 0xFu), -B1), xh.y, acc);
-        acc = fmaf(fmaf(A1, (float)((u >> 20) & 0xFu), -B1), xh.z, acc);
-        acc = fmaf(fmaf(A1, (float)(u >> 28),          -B1), xh.w, acc);
+        acc0 = fmaf(fmaf(A0, (float)(u & 0xFu),         -B0), xl.x, acc0);
+        acc0 = fmaf(fmaf(A0, (float)((u >> 8)  & 0xFu), -B0), xl.y, acc0);
+        acc0 = fmaf(fmaf(A0, (float)((u >> 16) & 0xFu), -B0), xl.z, acc0);
+        acc0 = fmaf(fmaf(A0, (float)((u >> 24) & 0xFu), -B0), xl.w, acc0);
+        acc0 = fmaf(fmaf(A1, (float)((u >> 4)  & 0xFu), -B1), xh.x, acc0);
+        acc0 = fmaf(fmaf(A1, (float)((u >> 12) & 0xFu), -B1), xh.y, acc0);
+        acc0 = fmaf(fmaf(A1, (float)((u >> 20) & 0xFu), -B1), xh.z, acc0);
+        acc0 = fmaf(fmaf(A1, (float)(u >> 28),          -B1), xh.w, acc0);
     }
-    return acc;
+    return acc0 + acc1;
+}
+
+TEZLLM_DEV __forceinline__ float q4k_warp_row_acc(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int n_blocks, int lane) {
+    return q4k_warp_row_acc_range(wrow, x, 0, n_blocks, lane);
 }
 
 // Q5_K fast path — same lane mapping and scale unpack as q4k_warp_row_acc
@@ -717,17 +794,63 @@ TEZLLM_DEV __forceinline__ float q4k_warp_row_acc(
 // single rounding of the exact value — the same value dequant_at computes as
 // ((d*s)*q) - (dmin*m). Only the accumulation ORDER differs from the generic
 // lane-strided loop (same relaxation the Q4_K/Q6_K fast paths make).
-TEZLLM_DEV __forceinline__ float q5k_warp_row_acc(
+TEZLLM_DEV __forceinline__ float q5k_warp_row_acc_range(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
-    int n_blocks, int lane) {
+    int sb0, int sb1, int lane) {
     int m = lane;
     int g = m >> 3;
     int b4 = (m & 7) << 2;
-    float acc = 0.f;
-    for (int sb = 0; sb < n_blocks; ++sb) {
+    float acc0 = 0.f, acc1 = 0.f;
+    int sb = sb0;
+    for (; sb + 1 < sb1; sb += 2) {
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int s = sb + k;
+            const uint8_t* blk = wrow + (long long)s * 176;
+            uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 48 + (m << 2));       // ql
+            uint32_t uh = *reinterpret_cast<const uint32_t*>(blk + 16 + ((m & 7) << 2)); // qh
+            uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+            uint32_t s0 = *reinterpret_cast<const uint32_t*>(blk + 4);
+            uint32_t s1 = *reinterpret_cast<const uint32_t*>(blk + 8);
+            uint32_t s2 = *reinterpret_cast<const uint32_t*>(blk + 12);
+            float d = fp16_to_fp32((uint16_t)(hd & 0xFFFF));
+            float dmin = fp16_to_fp32((uint16_t)(hd >> 16));
+            int j0 = g << 1;
+            auto byteat = [&](int j) -> uint8_t {
+                uint32_t w = j < 4 ? s0 : (j < 8 ? s1 : s2);
+                return (uint8_t)(w >> (8 * (j & 3)));
+            };
+            uint8_t sj0 = byteat(j0), sj1 = byteat(j0 + 1);
+            uint8_t sm0 = byteat(j0 + 4), sm1 = byteat(j0 + 5);
+            float A0, B0, A1, B1;
+            if (j0 < 4) {
+                A0 = d * (float)(sj0 & 63);  B0 = dmin * (float)(sm0 & 63);
+                A1 = d * (float)(sj1 & 63);  B1 = dmin * (float)(sm1 & 63);
+            } else {
+                A0 = d * (float)((sm0 & 0xF) | ((byteat(j0 - 4) >> 6) << 4));
+                B0 = dmin * (float)((sm0 >> 4) | ((sj0 >> 6) << 4));
+                A1 = d * (float)((sm1 & 0xF) | ((byteat(j0 - 3) >> 6) << 4));
+                B1 = dmin * (float)((sm1 >> 4) | ((sj1 >> 6) << 4));
+            }
+            int r = s * 256 + (g << 6) + b4;
+            float4 xl = *reinterpret_cast<const float4*>(x + r);
+            float4 xh = *reinterpret_cast<const float4*>(x + r + 32);
+            int sh_e = 2 * g, sh_o = 2 * g + 1;
+            float& acc = (k == 0) ? acc0 : acc1;
+            acc = fmaf(fmaf(A0, (float)((u & 0xFu)          + (((uh >> sh_e      ) & 1u) << 4)), -B0), xl.x, acc);
+            acc = fmaf(fmaf(A0, (float)(((u >>  8) & 0xFu)  + (((uh >> (sh_e +  8)) & 1u) << 4)), -B0), xl.y, acc);
+            acc = fmaf(fmaf(A0, (float)(((u >> 16) & 0xFu)  + (((uh >> (sh_e + 16)) & 1u) << 4)), -B0), xl.z, acc);
+            acc = fmaf(fmaf(A0, (float)(((u >> 24) & 0xFu)  + (((uh >> (sh_e + 24)) & 1u) << 4)), -B0), xl.w, acc);
+            acc = fmaf(fmaf(A1, (float)(((u >>  4) & 0xFu)  + (((uh >> sh_o      ) & 1u) << 4)), -B1), xh.x, acc);
+            acc = fmaf(fmaf(A1, (float)(((u >> 12) & 0xFu)  + (((uh >> (sh_o +  8)) & 1u) << 4)), -B1), xh.y, acc);
+            acc = fmaf(fmaf(A1, (float)(((u >> 20) & 0xFu)  + (((uh >> (sh_o + 16)) & 1u) << 4)), -B1), xh.z, acc);
+            acc = fmaf(fmaf(A1, (float)(((u >> 28) & 0xFu)  + (((uh >> (sh_o + 24)) & 1u) << 4)), -B1), xh.w, acc);
+        }
+    }
+    for (; sb < sb1; ++sb) {
         const uint8_t* blk = wrow + (long long)sb * 176;
-        uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 48 + (m << 2));       // ql
-        uint32_t uh = *reinterpret_cast<const uint32_t*>(blk + 16 + ((m & 7) << 2)); // qh
+        uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 48 + (m << 2));
+        uint32_t uh = *reinterpret_cast<const uint32_t*>(blk + 16 + ((m & 7) << 2));
         uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
         uint32_t s0 = *reinterpret_cast<const uint32_t*>(blk + 4);
         uint32_t s1 = *reinterpret_cast<const uint32_t*>(blk + 8);
@@ -754,26 +877,30 @@ TEZLLM_DEV __forceinline__ float q5k_warp_row_acc(
         int r = sb * 256 + (g << 6) + b4;
         float4 xl = *reinterpret_cast<const float4*>(x + r);
         float4 xh = *reinterpret_cast<const float4*>(x + r + 32);
-        // 5th bit for the 4 even-sub-block values (xl) and 4 odd ones (xh):
-        // byte j of uh is qh[b4 + j]; bit = (qh[l] >> (2g + parity)) & 1.
         int sh_e = 2 * g, sh_o = 2 * g + 1;
-        acc = fmaf(fmaf(A0, (float)((u & 0xFu)          + (((uh >> sh_e      ) & 1u) << 4)), -B0), xl.x, acc);
-        acc = fmaf(fmaf(A0, (float)(((u >>  8) & 0xFu)  + (((uh >> (sh_e +  8)) & 1u) << 4)), -B0), xl.y, acc);
-        acc = fmaf(fmaf(A0, (float)(((u >> 16) & 0xFu)  + (((uh >> (sh_e + 16)) & 1u) << 4)), -B0), xl.z, acc);
-        acc = fmaf(fmaf(A0, (float)(((u >> 24) & 0xFu)  + (((uh >> (sh_e + 24)) & 1u) << 4)), -B0), xl.w, acc);
-        acc = fmaf(fmaf(A1, (float)(((u >>  4) & 0xFu)  + (((uh >> sh_o      ) & 1u) << 4)), -B1), xh.x, acc);
-        acc = fmaf(fmaf(A1, (float)(((u >> 12) & 0xFu)  + (((uh >> (sh_o +  8)) & 1u) << 4)), -B1), xh.y, acc);
-        acc = fmaf(fmaf(A1, (float)(((u >> 20) & 0xFu)  + (((uh >> (sh_o + 16)) & 1u) << 4)), -B1), xh.z, acc);
-        acc = fmaf(fmaf(A1, (float)(((u >> 28) & 0xFu)  + (((uh >> (sh_o + 24)) & 1u) << 4)), -B1), xh.w, acc);
+        acc0 = fmaf(fmaf(A0, (float)((u & 0xFu)          + (((uh >> sh_e      ) & 1u) << 4)), -B0), xl.x, acc0);
+        acc0 = fmaf(fmaf(A0, (float)(((u >>  8) & 0xFu)  + (((uh >> (sh_e +  8)) & 1u) << 4)), -B0), xl.y, acc0);
+        acc0 = fmaf(fmaf(A0, (float)(((u >> 16) & 0xFu)  + (((uh >> (sh_e + 16)) & 1u) << 4)), -B0), xl.z, acc0);
+        acc0 = fmaf(fmaf(A0, (float)(((u >> 24) & 0xFu)  + (((uh >> (sh_e + 24)) & 1u) << 4)), -B0), xl.w, acc0);
+        acc0 = fmaf(fmaf(A1, (float)(((u >>  4) & 0xFu)  + (((uh >> sh_o      ) & 1u) << 4)), -B1), xh.x, acc0);
+        acc0 = fmaf(fmaf(A1, (float)(((u >> 12) & 0xFu)  + (((uh >> (sh_o +  8)) & 1u) << 4)), -B1), xh.y, acc0);
+        acc0 = fmaf(fmaf(A1, (float)(((u >> 20) & 0xFu)  + (((uh >> (sh_o + 16)) & 1u) << 4)), -B1), xh.z, acc0);
+        acc0 = fmaf(fmaf(A1, (float)(((u >> 28) & 0xFu)  + (((uh >> (sh_o + 24)) & 1u) << 4)), -B1), xh.w, acc0);
     }
-    return acc;
+    return acc0 + acc1;
 }
 
-TEZLLM_DEV __forceinline__ float q6k_warp_row_acc(
+TEZLLM_DEV __forceinline__ float q5k_warp_row_acc(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
     int n_blocks, int lane) {
-    float acc = 0.f;
-    for (int sb = 0; sb < n_blocks; ++sb) {
+    return q5k_warp_row_acc_range(wrow, x, 0, n_blocks, lane);
+}
+
+TEZLLM_DEV __forceinline__ float q6k_warp_row_acc_range(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int sb0, int sb1, int lane) {
+    float acc0 = 0.f, acc1 = 0.f;
+    for (int sb = sb0; sb < sb1; ++sb) {
         const uint8_t* blk = wrow + (long long)sb * 210;
         uint16_t sc[16];
 #pragma unroll
@@ -791,6 +918,7 @@ TEZLLM_DEV __forceinline__ float q6k_warp_row_acc(
             float P = d * (float)(int8_t)(sc[p_idx] & 0xFF);
             int sh = 2 * g;
             bool low = g < 2;
+            float& acc = (k & 1) ? acc1 : acc0;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 uint32_t qb = (ql >> (8*j)) & 0xFF;
@@ -800,7 +928,13 @@ TEZLLM_DEV __forceinline__ float q6k_warp_row_acc(
             }
         }
     }
-    return acc;
+    return acc0 + acc1;
+}
+
+TEZLLM_DEV __forceinline__ float q6k_warp_row_acc(
+    const uint8_t* __restrict__ wrow, const float* __restrict__ x,
+    int n_blocks, int lane) {
+    return q6k_warp_row_acc_range(wrow, x, 0, n_blocks, lane);
 }
 
 // Lane-strided generic row: each of the 32 lanes accumulates cols/32 values
@@ -862,6 +996,137 @@ __global__ void gemv_multi_warp_kernel(const GemvMultiDesc* __restrict__ descs,
 }
 
 // ---------------------------------------------------------------------------
+// Split-K GEMV for occupancy-bound small-row shapes (hc down/inject 260x8192,
+// head hc 256x8192, router 256x2048): one warp per output row leaves most of
+// the 40 CUs idle. S warps per row each compute a K-chunk partial into
+// partials[row*S + s]; a second kernel reduces the S partials in fixed
+// split order (deterministic — no atomics, no nondeterministic ordering).
+// Q8_0 chunks are 128-value iterations; K-quant chunks are 256-value
+// superblocks; F32 chunks are 128-value iterations.
+// ---------------------------------------------------------------------------
+template <int MODE>
+TEZLLM_DEV __forceinline__ float splitk_warp_acc(const uint8_t* __restrict__ wrow,
+                                                 const float* __restrict__ x,
+                                                 int chunk0, int chunk1, int lane) {
+    if constexpr (MODE == MODE_Q8_0) {
+        return q8_warp_row_acc_range(wrow, x, chunk0, chunk1, lane);
+    } else if constexpr (MODE == MODE_Q4_K) {
+        return q4k_warp_row_acc_range(wrow, x, chunk0, chunk1, lane);
+    } else if constexpr (MODE == MODE_Q5_K) {
+        return q5k_warp_row_acc_range(wrow, x, chunk0, chunk1, lane);
+    } else if constexpr (MODE == MODE_Q6_K) {
+        return q6k_warp_row_acc_range(wrow, x, chunk0, chunk1, lane);
+    } else if constexpr (MODE == MODE_F32) {
+        float acc0 = 0.f, acc1 = 0.f;
+        int it = chunk0;
+        for (; it + 1 < chunk1; it += 2) {
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                int v0 = ((it + k) << 7) + (lane << 2);
+                float4 xv = *reinterpret_cast<const float4*>(x + v0);
+                float& acc = (k == 0) ? acc0 : acc1;
+                acc = fmaf(xv.x, reinterpret_cast<const float*>(wrow)[v0], acc);
+                acc = fmaf(xv.y, reinterpret_cast<const float*>(wrow)[v0 + 1], acc);
+                acc = fmaf(xv.z, reinterpret_cast<const float*>(wrow)[v0 + 2], acc);
+                acc = fmaf(xv.w, reinterpret_cast<const float*>(wrow)[v0 + 3], acc);
+            }
+        }
+        for (; it < chunk1; ++it) {
+            int v0 = (it << 7) + (lane << 2);
+            float4 xv = *reinterpret_cast<const float4*>(x + v0);
+            acc0 = fmaf(xv.x, reinterpret_cast<const float*>(wrow)[v0], acc0);
+            acc0 = fmaf(xv.y, reinterpret_cast<const float*>(wrow)[v0 + 1], acc0);
+            acc0 = fmaf(xv.z, reinterpret_cast<const float*>(wrow)[v0 + 2], acc0);
+            acc0 = fmaf(xv.w, reinterpret_cast<const float*>(wrow)[v0 + 3], acc0);
+        }
+        return acc0 + acc1;
+    } else {
+        return 0.f;
+    }
+}
+
+template <int MODE>
+__global__ void gemv_splitk_kernel(const uint8_t* __restrict__ W,
+                                   const float* __restrict__ x,
+                                   float* __restrict__ partials,
+                                   int rows, long long row_bytes,
+                                   int n_chunks, int splits) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int total = rows * splits;
+    if (warp >= total) return;
+    int row = warp / splits;
+    int s = warp % splits;
+    // Balanced chunk ranges: split s covers [s*n/S, (s+1)*n/S) in chunk units.
+    int chunk0 = (int)((long long)s * n_chunks / splits);
+    int chunk1 = (int)((long long)(s + 1) * n_chunks / splits);
+    const uint8_t* wrow = W + (long long)row * row_bytes;
+    float acc = splitk_warp_acc<MODE>(wrow, x, chunk0, chunk1, lane);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+    if (lane == 0) partials[row * splits + s] = acc;
+}
+
+__global__ void gemv_splitk_reduce_kernel(const float* __restrict__ partials,
+                                          float* __restrict__ y,
+                                          int rows, int splits) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    // One thread per split, summed in fixed split order, then shuffle-reduced.
+    int lane = threadIdx.x & 31;
+    float acc = 0.f;
+    if (lane < splits) acc = partials[row * splits + lane];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
+// Host-side split-K launch. Returns 0 on success, -1 when the shape does not
+// qualify (caller falls back to the regular warp kernel). Splits target
+// ~320 resident warps (40 CUs x 8 warps), capped at 8.
+static inline int launch_ok() {
+    hipError_t e = hipGetLastError();
+    return e == hipSuccess ? 0 : (int)e;
+}
+
+static float* splitk_partials_buf = nullptr;
+
+static int32_t launch_splitk(const uint8_t* w, int mode, int rows, int cols,
+                             const float* x, float* y, long long row_bytes) {
+    int n_chunks;
+    if (mode == MODE_Q8_0 || mode == MODE_F32) {
+        if ((cols & 127) != 0) return -1;
+        n_chunks = cols >> 7;
+    } else {
+        if ((cols & 255) != 0) return -1;
+        n_chunks = cols >> 8;
+    }
+    if (rows > 2048 || n_chunks < 2) return -1;
+    int splits = (320 + rows - 1) / rows;
+    if (splits < 2) return -1;
+    if (splits > 8) splits = 8;
+    if (splits > n_chunks) splits = n_chunks;
+    if (splits < 2) return -1;
+    if (!splitk_partials_buf) {
+        if (hipMalloc(&splitk_partials_buf, (size_t)2048 * 8 * sizeof(float)) != 0) return -1;
+    }
+    dim3 grid((unsigned)((rows * splits + 7) / 8)), block(256);
+    switch (mode) {
+        case MODE_Q8_0: gemv_splitk_kernel<MODE_Q8_0><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q4_K: gemv_splitk_kernel<MODE_Q4_K><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q5_K: gemv_splitk_kernel<MODE_Q5_K><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q6_K: gemv_splitk_kernel<MODE_Q6_K><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_F32:  gemv_splitk_kernel<MODE_F32><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        default: return -1;
+    }
+    gemv_splitk_reduce_kernel<<<dim3((unsigned)rows), dim3(32)>>>(
+        splitk_partials_buf, y, rows, splits);
+    return launch_ok();
+}
+
+// ---------------------------------------------------------------------------
 // embedding gather: out[0..cols) = dequant(table[token])
 // ---------------------------------------------------------------------------
 template <int MODE>
@@ -896,6 +1161,134 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x,
     for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
         yr[i] = xr[i] * scale * w[i];
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gated-delta SSM step (one token, one layer), on device. The host version
+// (SsmParJob) is the oracle; these kernels mirror it op-for-op (same f32
+// order per element, except the L2-norm / RMS reductions which use a
+// warp-shuffle tree instead of a serial sum — ~1 ulp, same relaxation as
+// the warp GEMV paths).
+// ---------------------------------------------------------------------------
+TEZLLM_DEV __forceinline__ float dev_silu(float x) { return x / (1.f + __expf(-x)); }
+TEZLLM_DEV __forceinline__ float dev_sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+TEZLLM_DEV __forceinline__ float dev_softplus(float x) { return x > 20.f ? x : log1pf(__expf(x)); }
+
+// Depthwise causal conv1d + state shift, one thread per channel. Reads the
+// (k-1) history slots and the current input, writes silu(sum) to `out`, then
+// shifts this channel's history slots left and appends the current input.
+// All accesses are per-channel, so the read-then-write order is safe.
+__global__ void ssm_conv_kernel(const float* __restrict__ input,
+                                float* __restrict__ conv_state,
+                                const float* __restrict__ conv_w,
+                                float* __restrict__ out,
+                                int channels, int k) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    float sum = 0.f;
+    for (int i0 = 0; i0 < k - 1; ++i0)
+        sum += conv_state[i0 * channels + ch] * conv_w[ch * k + i0];
+    sum += input[ch] * conv_w[ch * k + (k - 1)];
+    out[ch] = dev_silu(sum);
+    for (int i0 = 0; i0 < k - 2; ++i0)
+        conv_state[i0 * channels + ch] = conv_state[(i0 + 1) * channels + ch];
+    conv_state[(k - 2) * channels + ch] = input[ch];
+}
+
+// L2-normalize q and k heads in place: x / sqrt(sum(x^2) + eps). One block
+// (128 threads) per head; q heads occupy [0, n_k_heads*d_state), k heads the
+// next block of the same size.
+__global__ void ssm_l2norm_kernel(float* __restrict__ qk,
+                                  int n_k_heads, int d_state, float eps) {
+    int head = blockIdx.x;              // 0..2*n_k_heads-1
+    int i = threadIdx.x;                // 0..d_state-1 (blockDim == d_state)
+    float* blk = qk + (long long)head * d_state;
+    float v = blk[i];
+    float ss = v * v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        ss += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, ss, off);
+    // The shuffle tree covers 32 lanes; reduce the 4 lane-groups via shared mem.
+    __shared__ float red[4];
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        float s = red[threadIdx.x];
+        if (threadIdx.x == 0) {
+            float tot = s + red[1] + red[2] + red[3];
+            red[0] = 1.f / sqrtf(tot + eps);
+        }
+    }
+    __syncthreads();
+    blk[i] = v * red[0];
+}
+
+// Gated-delta recurrence for one token: one block (d_state threads) per
+// v-head; thread j owns state row j. Mirrors SsmParJob::rec_head exactly:
+// state *= exp(gate); delta[j] = (v[j] - state[j,:]·k) * beta;
+// state[j,:] += delta[j] * k; out[j] = state[j,:]·q * scale.
+// `ba` is the [2*n_v_heads] beta/alpha GEMV output; `dt` packs
+// [dt_bias (n_v_heads) | a (n_v_heads)].
+__global__ void ssm_rec_kernel(const float* __restrict__ q,
+                               const float* __restrict__ k,
+                               const float* __restrict__ v,
+                               float* __restrict__ state,
+                               const float* __restrict__ ba,
+                               const float* __restrict__ dt,
+                               float* __restrict__ out,
+                               int d_state, int n_k_heads, int n_v_heads, float scale) {
+    int hv = blockIdx.x;
+    int j = threadIdx.x;
+    int qk_head = hv % n_k_heads;
+    const float* q_h = q + (long long)qk_head * d_state;
+    const float* k_h = k + (long long)qk_head * d_state;
+    const float* v_h = v + (long long)hv * d_state;
+    float* row = state + ((long long)hv * d_state + j) * d_state;
+    float g = __expf(dev_softplus(ba[n_v_heads + hv] + dt[hv]) * dt[n_v_heads + hv]);
+    float beta = dev_sigmoid(ba[hv]);
+    float sum = 0.f;
+    for (int i = 0; i < d_state; ++i) {
+        row[i] *= g;
+        sum += row[i] * k_h[i];
+    }
+    float delta = (v_h[j] - sum) * beta;
+    float dot = 0.f;
+    for (int i = 0; i < d_state; ++i) {
+        row[i] += delta * k_h[i];
+        dot += row[i] * q_h[i];
+    }
+    out[(long long)hv * d_state + j] = dot * scale;
+}
+
+// Gated RMSNorm for one token: normed[hv] = out[hv] * rsqrt(mean+eps) *
+// norm_w * sigmoid(z[hv]). One block (d_state threads) per v-head.
+__global__ void ssm_norm_kernel(const float* __restrict__ out,
+                                const float* __restrict__ z,
+                                const float* __restrict__ norm_w,
+                                float* __restrict__ normed,
+                                int d_state, int n_v_heads, float eps) {
+    int hv = blockIdx.x;
+    int i = threadIdx.x;
+    const float* oh = out + (long long)hv * d_state;
+    double v = (double)oh[i];
+    double ss = v * v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        ss += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, ss, off);
+    __shared__ double red[4];
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        double s = red[threadIdx.x];
+        if (threadIdx.x == 0) {
+            double tot = s + red[1] + red[2] + red[3];
+            red[0] = 1.0 / sqrt(tot / (double)d_state + (double)eps);
+        }
+    }
+    __syncthreads();
+    float scale = (float)red[0];
+    normed[(long long)hv * d_state + i] =
+        oh[i] * scale * norm_w[i] * dev_sigmoid(z[(long long)hv * d_state + i]);
 }
 
 // ---------------------------------------------------------------------------
@@ -995,11 +1388,6 @@ __global__ void attn_kernel(const float* __restrict__ q,
 // ---------------------------------------------------------------------------
 // host API
 // ---------------------------------------------------------------------------
-static inline int launch_ok() {
-    hipError_t e = hipGetLastError();
-    return e == hipSuccess ? 0 : (int)e;
-}
-
 static int mode_of(int32_t dtype, int* mode) {
     switch (dtype) {
         case 0:  *mode = MODE_F32;  return 0;
@@ -1044,6 +1432,15 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     // every mode also reserves the 128-float block-reduction buffer.
     int n_blocks = (mode == MODE_Q4_K || mode == MODE_Q6_K) ? (cols / 256) : 0;
     size_t smem = (size_t)n_blocks * 16 * sizeof(float) + 128 * sizeof(float);
+    // Split-K for occupancy-bound small-row shapes (hc down/inject, router,
+    // head hc): S warps per row + a deterministic reduce pass. Falls back to
+    // the regular warp kernels when the shape does not qualify.
+    if ((mode == MODE_Q8_0 || mode == MODE_F32 || mode == MODE_Q4_K ||
+         mode == MODE_Q5_K || mode == MODE_Q6_K) && rows <= 2048) {
+        int32_t sk = launch_splitk((const uint8_t*)w, mode, rows, cols, x, y, rb);
+        if (sk == 0) return 0;
+        if (sk > 0) return sk;  // launch error: propagate
+    }
     // Q8_0: the warp-per-row kernel is much faster than the block-per-row
     // scalar path (it keeps 8x more rows in flight and loads x as float4).
     // Needs cols % 128 == 0; otherwise fall through to the generic kernel.
@@ -1167,6 +1564,35 @@ int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
     dim3 grid((unsigned)n_heads_q), block(256);
     attn_kernel<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
                                  head_dim, pos, scale, kv_row_stride);
+    return launch_ok();
+}
+
+// One gated-delta SSM step (one token, one layer) on device. `qkv_mixed` is
+// the [conv_channels] qkv GEMV output, `z` its [d_inner] gate companion and
+// `ba` the [2*n_v_heads] beta/alpha output — all device buffers. Writes the
+// gated-norm output to `normed`. The conv/recurrent state is device-resident
+// and updated in place.
+int32_t tezllm_ssm_step(const float* qkv_mixed, const float* z, const float* ba,
+                        float* conv_state, float* state,
+                        const float* conv_w, const float* norm_w,
+                        const float* dt, float* conv_out, float* normed,
+                        int32_t channels, int32_t d_inner, int32_t d_state,
+                        int32_t n_k_heads, int32_t n_v_heads, int32_t k,
+                        float eps, float scale) {
+    ssm_conv_kernel<<<dim3((unsigned)((channels + 255) / 256)), dim3(256)>>>(
+        qkv_mixed, conv_state, conv_w, conv_out, channels, k);
+    ssm_l2norm_kernel<<<dim3((unsigned)(2 * n_k_heads)), dim3((unsigned)d_state)>>>(
+        conv_out, n_k_heads, d_state, eps);
+    // Recurrence writes the raw output into `normed`; the gated-norm kernel
+    // then transforms it in place (per-head reduction completes before any
+    // thread writes, so the in-place update is safe).
+    ssm_rec_kernel<<<dim3((unsigned)n_v_heads), dim3((unsigned)d_state)>>>(
+        conv_out, conv_out + (long long)n_k_heads * d_state,
+        conv_out + (long long)2 * n_k_heads * d_state,
+        state, ba, dt, normed, d_state, n_k_heads, n_v_heads, scale);
+    ssm_norm_kernel<<<dim3((unsigned)n_v_heads), dim3((unsigned)d_state)>>>(
+        normed, z, norm_w, normed, d_state, n_v_heads, eps);
+    (void)d_inner;
     return launch_ok();
 }
 
