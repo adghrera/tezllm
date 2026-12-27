@@ -568,6 +568,50 @@ __global__ void gemv_q6k_warp_kernel(const uint8_t* __restrict__ W,
 }
 
 // ---------------------------------------------------------------------------
+// warp-per-row Q8_0 GEMV: one warp (32 lanes) per output row, 8 rows per
+// 256-thread block. A Q8_0 block is 34 bytes (fp16 scale d + 32 int8 values),
+// so the quantized bytes are only 2-byte aligned (34 is even but not 4) ->
+// each lane loads its 4 values as two uint16 (2 values each), like the Q6_K
+// warp kernel's uint16 path. The warp covers 128 values (4 blocks) per
+// iteration; lane l's 4 values sit in block (it*4 + l/8) at offset 4*(l%8),
+// all sharing that block's single scale. The scale is a redundant uint16 load
+// per lane (8 lanes share a block; the duplicate hits the same cache line).
+// x is loaded as aligned float4. Reduction is a 32-lane butterfly shuffle
+// (offsets 16..1 stay inside a 32-lane group under wave32 and wave64).
+// Requires cols % 128 == 0 and 16B-aligned x (hipMalloc buffers are 256B).
+// ---------------------------------------------------------------------------
+__global__ void gemv_q8_0_warp_kernel(const uint8_t* __restrict__ W,
+                                      const float* __restrict__ x,
+                                      float* __restrict__ y,
+                                      int rows, long long row_bytes,
+                                      int cols) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    float acc = 0.f;
+    int n_iter = cols >> 7;              // cols / 128 values per warp iteration
+    for (int it = 0; it < n_iter; ++it) {
+        int v0 = (it << 7) + (lane << 2);  // this lane's first global value
+        int b = v0 >> 5;                   // 32-value block index
+        int r0 = v0 & 31;                  // offset in block (multiple of 4)
+        const uint8_t* blk = wrow + (long long)b * 34;
+        float d = fp16_to_fp32(*(const uint16_t*)blk);
+        uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);   // values r0, r0+1
+        uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);   // values r0+2, r0+3
+        float4 xv = *reinterpret_cast<const float4*>(x + v0);
+        acc = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc);
+        acc = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc);
+        acc = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc);
+        acc = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+    if (lane == 0) y[warp] = acc;
+}
+
+// ---------------------------------------------------------------------------
 // embedding gather: out[0..cols) = dequant(table[token])
 // ---------------------------------------------------------------------------
 template <int MODE>
@@ -750,6 +794,15 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     // every mode also reserves the 128-float block-reduction buffer.
     int n_blocks = (mode == MODE_Q4_K || mode == MODE_Q6_K) ? (cols / 256) : 0;
     size_t smem = (size_t)n_blocks * 16 * sizeof(float) + 128 * sizeof(float);
+    // Q8_0: the warp-per-row kernel is much faster than the block-per-row
+    // scalar path (it keeps 8x more rows in flight and loads x as float4).
+    // Needs cols % 128 == 0; otherwise fall through to the generic kernel.
+    if (mode == MODE_Q8_0 && (cols % 128) == 0) {
+        dim3 wgrid((unsigned)((rows + 7) / 8)), wblock(256);
+        gemv_q8_0_warp_kernel<<<wgrid, wblock>>>(
+            (const uint8_t*)w, x, y, rows, rb, cols);
+        return launch_ok();
+    }
     // Vectorized K-quant path. Needs cols % 256 == 0 and 16B-aligned x
     // (hipMalloc buffers are 256B).
     //  - Q4_K: warp-per-row wins on every shape (1.7-2.3x on gfx1151).
