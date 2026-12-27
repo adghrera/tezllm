@@ -27,8 +27,118 @@ static PROFILE_BATCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static PROFILE_SINGLE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PROFILE_BATCH_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Per-component GEMV attribution: forward.rs tags the current phase
+// (SSM / attn / MoE / hyper-conn / PLE / head) and every GEMV call adds its
+// time to the tagged component's bucket.
+pub const PROFILE_COMP_NONE: u32 = 0;
+pub const PROFILE_COMP_SSM: u32 = 1;
+pub const PROFILE_COMP_ATTN: u32 = 2;
+pub const PROFILE_COMP_MOE: u32 = 3;
+pub const PROFILE_COMP_HC: u32 = 4;
+pub const PROFILE_COMP_PLE: u32 = 5;
+pub const PROFILE_COMP_HEAD: u32 = 6;
+pub const PROFILE_N_COMP: usize = 7;
+
+pub const PROFILE_COMP_NAMES: [&str; PROFILE_N_COMP] =
+    ["none", "ssm", "attn", "moe", "hc", "ple", "head"];
+
+static PROFILE_COMP_NS: [std::sync::atomic::AtomicU64; PROFILE_N_COMP] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PROFILE_N_COMP];
+static PROFILE_COMP_CALLS: [std::sync::atomic::AtomicU64; PROFILE_N_COMP] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PROFILE_N_COMP];
+/// Weight bytes read per component (rows × row_bytes), for implied bandwidth.
+static PROFILE_COMP_BYTES: [std::sync::atomic::AtomicU64; PROFILE_N_COMP] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PROFILE_N_COMP];
+
+thread_local! {
+    static PROFILE_COMPONENT: std::cell::Cell<u32> = const { std::cell::Cell::new(PROFILE_COMP_NONE) };
+}
+
+/// Per-call-type log (TEZLLM_PROFILE_CALLS=1, implies TEZLLM_PROFILE): every
+/// GEMV call's time/bytes are aggregated by (component, single/batch, rows,
+/// dtype/group-count) and dumped by [`profile_dump_calls`], so a driver can
+/// see which call shapes dominate and at what effective bandwidth.
+static PROFILE_CALLS_LOG_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static PROFILE_CALL_LOG: std::sync::Mutex<Option<std::collections::HashMap<(u32, u8, u32, i32, u32), (u64, u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+fn profile_calls_log_on() -> bool {
+    *PROFILE_CALLS_LOG_ON.get_or_init(|| std::env::var_os("TEZLLM_PROFILE_CALLS").is_some())
+}
+
+/// kind: 0 = single, 1 = batch. value: (count, ns, bytes).
+fn profile_log_call(kind: u8, rows: u32, dtype: i32, groups: u32, ns: u64, bytes: u64) {
+    if !profile_calls_log_on() {
+        return;
+    }
+    let comp = profile_component_now();
+    let mut guard = PROFILE_CALL_LOG.lock().unwrap();
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    let entry = map.entry((comp, kind, rows, dtype, groups)).or_insert((0, 0, 0));
+    entry.0 += 1;
+    entry.1 += ns;
+    entry.2 += bytes;
+}
+
+/// Dump the per-call-type log, slowest first. Meaningful only when
+/// `TEZLLM_PROFILE_CALLS` was set.
+pub fn profile_dump_calls() -> String {
+    let guard = PROFILE_CALL_LOG.lock().unwrap();
+    let Some(map) = guard.as_ref() else {
+        return "  (no call log: set TEZLLM_PROFILE_CALLS=1)\n".to_string();
+    };
+    let mut rows: Vec<(&_, &(u64, u64, u64))> = map.iter().collect();
+    rows.sort_by_key(|&(_, &(c, _, _))| std::cmp::Reverse(c));
+    let mut out = String::from("  comp kind  rows  dtype grp   count    total_ms     avg_us   bytes/call   GB/s\n");
+    for (&(comp, kind, rows_n, dtype, groups), &(count, ns, bytes)) in rows.iter() {
+        let comp_name = weights_comp_name(comp);
+        let gbs = if ns > 0 { (bytes as f64 / 1e9) / (ns as f64 / 1e9) } else { 0.0 };
+        out.push_str(&format!(
+            "  {comp_name:<5} {} {rows_n:>6} {dtype:>5} {groups:>3} {count:>7} {:>10.1} {:>9.1} {:>12.0} {:>7.0}\n",
+            if kind == 0 { 'S' } else { 'B' },
+            ns as f64 / 1e6,
+            ns as f64 / count as f64 / 1e3,
+            bytes as f64 / count as f64,
+            gbs
+        ));
+    }
+    out
+}
+
+fn weights_comp_name(id: u32) -> &'static str {
+    PROFILE_COMP_NAMES.get(id as usize).copied().unwrap_or("?")
+}
+
 fn profile_on() -> bool {
-    *PROFILE_ON.get_or_init(|| std::env::var_os("TEZLLM_PROFILE").is_some())
+    *PROFILE_ON.get_or_init(|| {
+        std::env::var_os("TEZLLM_PROFILE").is_some() || std::env::var_os("TEZLLM_PROFILE_CALLS").is_some()
+    })
+}
+
+/// Whether GEMV profiling is enabled (`TEZLLM_PROFILE` set).
+pub fn profile_enabled() -> bool {
+    profile_on()
+}
+
+/// Tag subsequent GEMV calls with component `id` until the next call. No-op
+/// unless `TEZLLM_PROFILE` is set.
+pub fn profile_set_component(id: u32) {
+    if profile_on() {
+        PROFILE_COMPONENT.with(|c| c.set(id));
+    }
+}
+
+fn profile_component_now() -> u32 {
+    PROFILE_COMPONENT.with(|c| c.get())
+}
+
+fn profile_accum_component(ns: u64, bytes: u64) {
+    let id = profile_component_now() as usize;
+    if id < PROFILE_N_COMP {
+        PROFILE_COMP_NS[id].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        PROFILE_COMP_CALLS[id].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PROFILE_COMP_BYTES[id].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Reset the GEMV profiling counters (call right before the phase to measure).
@@ -38,12 +148,29 @@ pub fn profile_reset() {
     PROFILE_BATCH_NS.store(0, Relaxed);
     PROFILE_SINGLE_CALLS.store(0, Relaxed);
     PROFILE_BATCH_CALLS.store(0, Relaxed);
+    for i in 0..PROFILE_N_COMP {
+        PROFILE_COMP_NS[i].store(0, Relaxed);
+        PROFILE_COMP_CALLS[i].store(0, Relaxed);
+        PROFILE_COMP_BYTES[i].store(0, Relaxed);
+    }
+    *PROFILE_CALL_LOG.lock().unwrap() = None;
 }
 
 /// Total GEMV time accumulated since the last [`profile_reset`], in seconds.
 pub fn profile_gemv_secs() -> f64 {
     use std::sync::atomic::Ordering::Relaxed;
     (PROFILE_SINGLE_NS.load(Relaxed) + PROFILE_BATCH_NS.load(Relaxed)) as f64 / 1e9
+}
+
+/// GEMV time, call count and weight bytes for one component
+/// (see `PROFILE_COMP_NAMES`).
+pub fn profile_component_stats(id: u32) -> (f64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        PROFILE_COMP_NS[id as usize].load(Relaxed) as f64 / 1e9,
+        PROFILE_COMP_CALLS[id as usize].load(Relaxed),
+        PROFILE_COMP_BYTES[id as usize].load(Relaxed),
+    )
 }
 
 /// One-line GEMV profiling report (meaningful only when `TEZLLM_PROFILE` was set).
@@ -169,8 +296,13 @@ impl HostTensor {
         }
         let t0 = std::time::Instant::now();
         let out = self.gpu_gemv_inner(g, r0, r1, x);
-        PROFILE_SINGLE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        PROFILE_SINGLE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
         PROFILE_SINGLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rb = refcpu::row_bytes(self.dtype, self.cols).unwrap_or(0) as u64;
+        let bytes = (r1 - r0) as u64 * rb;
+        profile_accum_component(ns, bytes);
+        profile_log_call(0, (r1 - r0) as u32, self.dtype, 0, ns, bytes);
         out
     }
 
@@ -507,8 +639,19 @@ impl Qwen4Weights {
         }
         let t0 = std::time::Instant::now();
         let out = self.gemv_batch_inner(reqs, xs);
-        PROFILE_BATCH_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        PROFILE_BATCH_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
         PROFILE_BATCH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes: u64 = reqs
+            .iter()
+            .map(|r| {
+                (r.r1 - r.r0) as u64
+                    * refcpu::row_bytes(r.t.dtype, r.t.cols).unwrap_or(0) as u64
+            })
+            .sum();
+        profile_accum_component(ns, bytes);
+        let total_rows: u32 = reqs.iter().map(|r| (r.r1 - r.r0) as u32).sum();
+        profile_log_call(1, total_rows, reqs[0].t.dtype, reqs.len() as u32, ns, bytes);
         out
     }
 

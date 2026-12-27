@@ -1092,6 +1092,429 @@ mod tests {
         assert!(finite > total_rows / 2, "too many non-finite: {finite}/{total_rows}");
     }
 
+    /// Bandwidth microbenchmark: single tuned GEMV kernels vs the batched
+    /// `gemv_multi_warp_kernel`, at the shapes the Qwen4 forward actually uses.
+    /// Prints effective GB/s per path (diagnostic; not a correctness gate).
+    #[test]
+    #[ignore]
+    fn gemv_bandwidth_single_vs_multi() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0xBEEF_1234_CAFE_5678_u64;
+        let cols = 2048usize;
+        let x = random_f32s(cols, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+
+        fn time_n(iters: usize, f: impl Fn(usize)) -> f64 {
+            for i in 0..3 {
+                f(i);
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                f(i);
+            }
+            Device::synchronize().unwrap();
+            t0.elapsed().as_secs_f64() / iters as f64
+        }
+
+        // --- Q8_0 12288x2048: single fast path vs multi (1 group) ------------
+        let q8 = make_matrix(refcpu::Q8_0, 12288, cols, &mut seed);
+        let w_q8 = Buffer::upload(&q8).unwrap();
+        let ybuf = Buffer::alloc(16384 * 4).unwrap();
+        let bytes_q8 = 12288 * refcpu::row_bytes(refcpu::Q8_0, cols).unwrap();
+
+        let t = time_n(10, |_| unsafe {
+            gemv(
+                w_q8.ptr(), refcpu::Q8_0, 12288, cols,
+                xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32,
+            )
+            .unwrap();
+        });
+        println!("[bw] single Q8_0 12288x2048: {:.3}ms  {:.0} GB/s", t * 1e3, bytes_q8 as f64 / t / 1e9);
+
+        // multi-kernel setup shared by the batched cases
+        let descs_buf = Buffer::alloc(32 * std::mem::size_of::<GemvMultiDesc>()).unwrap();
+        let cum_buf = Buffer::alloc(33 * 4).unwrap();
+        let mk_desc = |w: *const c_void, dtype: i32, rows: i32, y_off: i32| -> GemvMultiDesc {
+            GemvMultiDesc {
+                w,
+                x: xbuf.ptr() as *const f32,
+                y: unsafe { (ybuf.ptr() as *mut f32).add(y_off as usize) },
+                row_bytes: refcpu::row_bytes(dtype, cols).unwrap() as i64,
+                rows,
+                cols: cols as i32,
+                mode: gemv_mode_of(dtype).unwrap(),
+                n_blocks: 0,
+            }
+        };
+        let upload_descs = |descs: &[GemvMultiDesc], row_cum: &[i32]| {
+            let db: &[u8] = unsafe {
+                std::slice::from_raw_parts(descs.as_ptr() as *const u8, descs.len() * std::mem::size_of::<GemvMultiDesc>())
+            };
+            descs_buf.copy_from_host(db).unwrap();
+            let cb: &[u8] = unsafe { std::slice::from_raw_parts(row_cum.as_ptr() as *const u8, row_cum.len() * 4) };
+            cum_buf.copy_from_host(cb).unwrap();
+        };
+
+        let d1 = [mk_desc(w_q8.ptr(), refcpu::Q8_0, 12288, 0)];
+        upload_descs(&d1, &[0, 12288]);
+        let t = time_n(10, |_| unsafe {
+            gemv_multi(descs_buf.ptr() as *const GemvMultiDesc, cum_buf.ptr() as *const i32, 1, 12288).unwrap();
+        });
+        println!("[bw] multi  Q8_0 12288x2048 (1 group):  {:.3}ms  {:.0} GB/s", t * 1e3, bytes_q8 as f64 / t / 1e9);
+
+        // --- SSM-like: 12288 + 2048 Q8_0 sharing x ---------------------------
+        let q8s = make_matrix(refcpu::Q8_0, 2048, cols, &mut seed);
+        let w_q8s = Buffer::upload(&q8s).unwrap();
+        let d2 = [
+            mk_desc(w_q8.ptr(), refcpu::Q8_0, 12288, 0),
+            mk_desc(w_q8s.ptr(), refcpu::Q8_0, 2048, 12288),
+        ];
+        upload_descs(&d2, &[0, 12288, 14336]);
+        let bytes2 = bytes_q8 + 2048 * refcpu::row_bytes(refcpu::Q8_0, cols).unwrap();
+        let t = time_n(10, |_| unsafe {
+            gemv_multi(descs_buf.ptr() as *const GemvMultiDesc, cum_buf.ptr() as *const i32, 2, 14336).unwrap();
+        });
+        println!("[bw] multi  Q8_0 12288+2048 (SSM):      {:.3}ms  {:.0} GB/s", t * 1e3, bytes2 as f64 / t / 1e9);
+
+        // --- MoE-like: single Q4_K 512 vs 16 groups of Q4_K 512 ---------------
+        let q4 = make_matrix(refcpu::Q4_K, 512, cols, &mut seed);
+        let w_q4 = Buffer::upload(&q4).unwrap();
+        let rb4 = refcpu::row_bytes(refcpu::Q4_K, cols).unwrap();
+        let t = time_n(10, |_| unsafe {
+            gemv(w_q4.ptr(), refcpu::Q4_K, 512, cols, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32).unwrap();
+        });
+        println!("[bw] single Q4_K 512x2048:              {:.3}ms  {:.0} GB/s", t * 1e3, (512 * rb4) as f64 / t / 1e9);
+
+        let mut descs16: Vec<GemvMultiDesc> = Vec::new();
+        let mut cum = vec![0i32];
+        let w_q4_big = Buffer::upload(&make_matrix(refcpu::Q4_K, 512 * 16, cols, &mut seed)).unwrap();
+        for g in 0..16 {
+            descs16.push(GemvMultiDesc {
+                w: unsafe { (w_q4_big.ptr() as *mut u8).add(g * 512 * rb4) } as *const c_void,
+                x: xbuf.ptr() as *const f32,
+                y: unsafe { (ybuf.ptr() as *mut f32).add(g * 512) },
+                row_bytes: rb4 as i64,
+                rows: 512,
+                cols: cols as i32,
+                mode: gemv_mode_of(refcpu::Q4_K).unwrap(),
+                n_blocks: if cols % 256 == 0 { (cols / 256) as i32 } else { 0 },
+            });
+            cum.push(cum.last().unwrap() + 512);
+        }
+        upload_descs(&descs16, &cum);
+        let bytes16 = 16 * 512 * rb4;
+        let t = time_n(10, |_| unsafe {
+            gemv_multi(descs_buf.ptr() as *const GemvMultiDesc, cum_buf.ptr() as *const i32, 16, 8192).unwrap();
+        });
+        println!("[bw] multi  Q4_K 16x512x2048 (MoE gu):  {:.3}ms  {:.0} GB/s", t * 1e3, bytes16 as f64 / t / 1e9);
+    }
+
+    /// Host-overhead probe: the per-call costs the hybrid forward pays on every
+    /// GEMV (synchronous pageable hipMemcpy, kernel launch, host Vec allocs).
+    /// Diagnostic; prints microseconds per operation.
+    #[test]
+    #[ignore]
+    fn gemv_overhead_probe() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+
+        // --- H2D: copy_from_host, pageable source ----------------------------
+        for &(kb, label) in &[(8usize, "8KB"), (48, "48KB"), (256, "256KB")] {
+            let src = vec![7u8; kb * 1024];
+            let dst = Buffer::alloc(kb * 1024).unwrap();
+            let n = 2000;
+            for _ in 0..50 {
+                dst.copy_from_host(&src).unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                dst.copy_from_host(&src).unwrap();
+            }
+            println!("[ovh] H2D {label:>6} sync pageable: {:6.1} us", t0.elapsed().as_secs_f64() * 1e6 / n as f64);
+        }
+
+        // --- D2H: download_partial -------------------------------------------
+        for &(kb, label) in &[(8usize, "8KB"), (48, "48KB"), (256, "256KB")] {
+            let src = vec![7u8; kb * 1024];
+            let buf = Buffer::upload(&src).unwrap();
+            let n = 2000;
+            for _ in 0..50 {
+                buf.download_partial(kb * 1024).unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                buf.download_partial(kb * 1024).unwrap();
+            }
+            println!("[ovh] D2H {label:>6} sync pageable: {:6.1} us (incl. Vec alloc)", t0.elapsed().as_secs_f64() * 1e6 / n as f64);
+        }
+
+        // --- kernel launch only (1-row Q8_0 GEMV ≈ launch + tiny work) -------
+        let cols = 2048usize;
+        let small = make_matrix(refcpu::Q8_0, 1, cols, &mut seed);
+        let w = Buffer::upload(&small).unwrap();
+        let x = random_f32s(cols, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let ybuf = Buffer::alloc(4).unwrap();
+        let n = 2000;
+        for _ in 0..50 {
+            unsafe { gemv(w.ptr(), refcpu::Q8_0, 1, cols, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+        }
+        Device::synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            unsafe { gemv(w.ptr(), refcpu::Q8_0, 1, cols, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+        }
+        Device::synchronize().unwrap();
+        println!("[ovh] kernel launch (1-row Q8_0, sync-after-all): {:6.1} us", t0.elapsed().as_secs_f64() * 1e6 / n as f64);
+
+        // --- host-side costs: Vec alloc + f32→bytes conversion ---------------
+        let v = vec![1.0f32; 2048];
+        let n2 = 20000;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n2 {
+            let mut out: Vec<u8> = Vec::with_capacity(2048 * 4);
+            for &x in v.iter() {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            std::hint::black_box(out);
+        }
+        println!("[ovh] f32→bytes 2048 elems (alloc+convert): {:6.1} us", t0.elapsed().as_secs_f64() * 1e6 / n2 as f64);
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..n2 {
+            let out = vec![0u8; 48 * 1024];
+            std::hint::black_box(out);
+        }
+        println!("[ovh] vec![0u8; 48KB] alloc:                {:6.1} us", t0.elapsed().as_secs_f64() * 1e6 / n2 as f64);
+
+        // --- Device::synchronize alone (idle) ---------------------------------
+        let n3 = 2000;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n3 {
+            Device::synchronize().unwrap();
+        }
+        println!("[ovh] Device::synchronize (idle):           {:6.1} us", t0.elapsed().as_secs_f64() * 1e6 / n3 as f64);
+    }
+
+    /// Does concurrent CPU load slow the GPU kernels (APU power/clock sharing)?
+    /// Times the same single Q8_0 12288x2048 GEMV with 0 / 1 / 4 / 16 CPU
+    /// spin threads. Diagnostic.
+    #[test]
+    #[ignore]
+    fn gemv_bandwidth_under_cpu_load() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x9999_8888_7777_6666_u64;
+        let cols = 2048usize;
+        let q8 = make_matrix(refcpu::Q8_0, 12288, cols, &mut seed);
+        let w = Buffer::upload(&q8).unwrap();
+        let x = random_f32s(cols, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let ybuf = Buffer::alloc(12288 * 4).unwrap();
+        let bytes = 12288 * refcpu::row_bytes(refcpu::Q8_0, cols).unwrap();
+
+        for &nthreads in &[0usize, 1, 4, 16] {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handles: Vec<_> = (0..nthreads)
+                .map(|_| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        let mut v = 1.0000001f64;
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            for _ in 0..10000 {
+                                v = v.mul_add(1.0000001, 0.5);
+                            }
+                            std::hint::black_box(v);
+                        }
+                    })
+                })
+                .collect();
+            // warmup + timed
+            for _ in 0..3 {
+                unsafe { gemv(w.ptr(), refcpu::Q8_0, 12288, cols, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                unsafe { gemv(w.ptr(), refcpu::Q8_0, 12288, cols, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let t = t0.elapsed().as_secs_f64() / 20.0;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for h in handles {
+                h.join().unwrap();
+            }
+            println!("[load] cpu_threads={nthreads:>2}: {:.3}ms  {:.0} GB/s", t * 1e3, bytes as f64 / t / 1e9);
+        }
+    }
+
+    /// Single-kernel GEMV bandwidth across the exact shapes the Qwen4 forward
+    /// uses (rows × cols × dtype), to find where the fast path cliffs.
+    #[test]
+    #[ignore]
+    fn gemv_single_shape_sweep() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x5555_AAAA_1111_2222_u64;
+        let x2048 = random_f32s(2048, &mut seed);
+        let x4096 = random_f32s(4096, &mut seed);
+        let x8192 = random_f32s(8192, &mut seed);
+        let xbuf2048 = Buffer::upload(&f32s_to_bytes(&x2048)).unwrap();
+        let xbuf4096 = Buffer::upload(&f32s_to_bytes(&x4096)).unwrap();
+        let xbuf8192 = Buffer::upload(&f32s_to_bytes(&x8192)).unwrap();
+        let ybuf = Buffer::alloc(1 << 22).unwrap();
+
+        let mut bench = |label: &str, dtype: i32, rows: usize, cols: usize, xbuf: &Buffer| {
+            let w = Buffer::upload(&make_matrix(dtype, rows, cols, &mut seed)).unwrap();
+            let bytes = rows * refcpu::row_bytes(dtype, cols).unwrap();
+            for _ in 0..3 {
+                unsafe { gemv(w.ptr(), dtype, rows, cols, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let iters = if bytes > 100_000_000 { 20 } else { 200 };
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                unsafe { gemv(w.ptr(), dtype, rows, cols, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let t = t0.elapsed().as_secs_f64() / iters as f64;
+            println!(
+                "[shape] {label:<28} {rows:>7}x{cols:<5} dtype{dtype:<2} {:.3}ms  {:.0} GB/s",
+                t * 1e3,
+                bytes as f64 / t / 1e9
+            );
+        };
+
+        // Q8_0 (dtype 8): ssm_out (2048x4096), hc shapes, attn out
+        bench("ssm_out Q8_0", 8, 2048, 4096, &xbuf4096);
+        bench("hc_up Q8_0", 8, 8192, 256, &xbuf2048); // 256-col row is 8 blocks? cols=256
+        bench("hc_dn Q8_0", 8, 260, 8192, &xbuf8192); // cols=8192 needs x of 8192
+        bench("ssm_batch1 Q8_0", 8, 12288, 2048, &xbuf2048);
+        bench("ssm_batch2 Q8_0", 8, 2048, 2048, &xbuf2048);
+        // Q6_K (14) / Q5_K (13) / Q4_K (12)
+        bench("head Q6_K", 14, 248320, 2048, &xbuf2048);
+        bench("moe_dn Q5_K", 13, 2048, 512, &xbuf2048);
+        bench("moe_gu Q4_K", 12, 512, 2048, &xbuf2048);
+    }
+
+    /// Per-launch wall time with a CPU busy-wait gap between launches, to
+    /// measure GPU wake-up latency after idle (the hybrid forward idles the
+    /// GPU during host-side logic between every GEMV). Diagnostic.
+    #[test]
+    #[ignore]
+    fn gemv_launch_after_idle_gap() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x7777_6666_5555_4444_u64;
+        let cols = 2048usize;
+        let q8 = make_matrix(refcpu::Q8_0, 2048, 4096, &mut seed);
+        let w = Buffer::upload(&q8).unwrap();
+        let x = random_f32s(4096, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let ybuf = Buffer::alloc(2048 * 4).unwrap();
+
+        for &gap_us in &[0usize, 50, 100, 200, 500, 1000] {
+            // warmup
+            for _ in 0..3 {
+                unsafe { gemv(w.ptr(), 8, 2048, 4096, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let n = 100;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                if gap_us > 0 {
+                    // busy-wait `gap_us` on the CPU (GPU idles)
+                    let g0 = std::time::Instant::now();
+                    while g0.elapsed().as_micros() < gap_us as u128 {
+                        std::hint::spin_loop();
+                    }
+                }
+                unsafe { gemv(w.ptr(), 8, 2048, 4096, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+                Device::synchronize().unwrap();
+            }
+            let per = t0.elapsed().as_secs_f64() / n as f64;
+            println!(
+                "[gap] {gap_us:>5}us idle gap: launch+exec = {:.3}ms (kernel alone ~0.030ms)",
+                per * 1e3
+            );
+        }
+    }
+
+    /// Does a background heartbeat kernel (tiny GEMV every `period_us` on the
+    /// default queue) prevent the ~50µs wake-up penalty seen after idle gaps?
+    /// Main thread: 200µs CPU gap + one real GEMV, measured per iteration.
+    #[test]
+    #[ignore]
+    fn gemv_heartbeat_keeps_gpu_awake() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x3333_2222_1111_0000_u64;
+        // real workload: 2048x4096 Q8_0 (the ssm_out shape, ~30µs kernel)
+        let w = Buffer::upload(&make_matrix(refcpu::Q8_0, 2048, 4096, &mut seed)).unwrap();
+        let x = random_f32s(4096, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let ybuf = Buffer::alloc(2048 * 4).unwrap();
+        // heartbeat workload: 1x32 Q8_0 (~2µs kernel)
+        let w_hb = Buffer::upload(&make_matrix(refcpu::Q8_0, 1, 32, &mut seed)).unwrap();
+        let x_hb = random_f32s(32, &mut seed);
+        let xbuf_hb = Buffer::upload(&f32s_to_bytes(&x_hb)).unwrap();
+        let ybuf_hb = Buffer::alloc(4).unwrap();
+
+        for &period_us in &[0usize, 10, 25, 50, 100] {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hb = if period_us > 0 {
+                // Pointers cross the thread boundary as usize (Send); they are
+                // only ever used by this one thread pair, never dereferenced
+                // on the sending side after the channel hand-off.
+                let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, usize)>();
+                tx.send((w_hb.ptr() as usize, xbuf_hb.ptr() as usize, ybuf_hb.ptr() as usize))
+                    .unwrap();
+                let stop2 = stop.clone();
+                Some(std::thread::spawn(move || {
+                    let (wp, xp, yp) = rx.recv().unwrap();
+                    let wp = wp as *mut std::ffi::c_void;
+                    let xp = xp as *const f32;
+                    let yp = yp as *mut f32;
+                    let next = std::time::Instant::now();
+                    let mut i = 0u64;
+                    while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                        unsafe { gemv(wp, 8, 1, 32, xp, yp) }.unwrap();
+                        i += 1;
+                        let target = std::time::Duration::from_micros(period_us as u64 * i);
+                        if next.elapsed() < target {
+                            std::thread::sleep(target - next.elapsed());
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
+            // warmup
+            for _ in 0..3 {
+                unsafe { gemv(w.ptr(), 8, 2048, 4096, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let n = 100;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                // 200µs CPU gap (GPU idles), then one real GEMV + sync
+                let g0 = std::time::Instant::now();
+                while g0.elapsed().as_micros() < 200 {
+                    std::hint::spin_loop();
+                }
+                unsafe { gemv(w.ptr(), 8, 2048, 4096, xbuf.ptr() as *const f32, ybuf.ptr() as *mut f32) }.unwrap();
+                Device::synchronize().unwrap();
+            }
+            let per = (t0.elapsed().as_secs_f64() - 0.0002 * n as f64) / n as f64;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = hb {
+                h.join().unwrap();
+            }
+            println!(
+                "[hb] heartbeat period {period_us:>3}us: launch+exec after 200us gap = {:.3}ms (no-heartbeat baseline 0.281ms, kernel alone 0.030ms)",
+                per * 1e3
+            );
+        }
+    }
+
     #[test]
     #[ignore]
     fn embed_matches_cpu_reference() {

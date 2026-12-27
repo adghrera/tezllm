@@ -18,9 +18,74 @@
 
 use std::collections::HashMap;
 
-use crate::qwen4::weights::{GemvReq, HostTensor, Qwen4Weights};
+use crate::qwen4::weights::{self, GemvReq, HostTensor, Qwen4Weights};
 use crate::qwen4_config::Qwen4Config;
 use crate::{CoreError, Result};
+
+// ---------------------------------------------------------------------------
+// per-phase wall-time profiling (TEZLLM_PROFILE)
+// ---------------------------------------------------------------------------
+// Wraps each forward phase (SSM / attn / MoE / hyper-conn / PLE / head) with a
+// wall-time counter and tags the GEMV profiler with the same component, so a
+// driver can report per-phase total, GEMV and CPU-only time. Disabled (zero
+// cost beyond one OnceLock deref per phase) unless TEZLLM_PROFILE is set.
+
+static FWD_PHASE_NS: [std::sync::atomic::AtomicU64; weights::PROFILE_N_COMP] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; weights::PROFILE_N_COMP];
+
+struct PhaseTimer(Option<std::time::Instant>, u32);
+
+impl PhaseTimer {
+    #[inline]
+    fn start(id: u32) -> Self {
+        weights::profile_set_component(id);
+        if weights::profile_enabled() {
+            PhaseTimer(Some(std::time::Instant::now()), id)
+        } else {
+            PhaseTimer(None, id)
+        }
+    }
+}
+
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        if let (Some(t0), true) = (self.0.as_ref(), weights::profile_enabled()) {
+            FWD_PHASE_NS[self.1 as usize]
+                .fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Reset the per-phase wall-time counters (call alongside
+/// [`weights::profile_reset`]).
+pub fn profile_reset_phases() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for c in FWD_PHASE_NS.iter() {
+        c.store(0, Relaxed);
+    }
+}
+
+/// Per-phase profiling report: total / gemv / cpu-only seconds per component
+/// (meaningful only when `TEZLLM_PROFILE` was set).
+pub fn profile_phase_report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = String::new();
+    for (id, name) in weights::PROFILE_COMP_NAMES.iter().enumerate() {
+        if id == weights::PROFILE_COMP_NONE as usize {
+            continue;
+        }
+        let wall = FWD_PHASE_NS[id].load(Relaxed) as f64 / 1e9;
+        let (gemv, calls, bytes) = weights::profile_component_stats(id as u32);
+        let gbs = if gemv > 0.0 { (bytes as f64 / 1e9) / gemv } else { 0.0 };
+        out.push_str(&format!(
+            "\n  {name:<5} wall {wall:.3}s | gemv {gemv:.3}s ({:.0}%) / {calls} calls / {:.2}GB ({gbs:.0} GB/s) | cpu-only {:.3}s",
+            if wall > 0.0 { 100.0 * gemv / wall } else { 0.0 },
+            bytes as f64 / 1e9,
+            wall - gemv
+        ));
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // math helpers
@@ -877,48 +942,68 @@ impl Qwen4Forward {
         let pos = state.n_tok;
         for il in 0..self.n_trunk {
             if self.is_ple[il] {
-                self.ple(il, &mut res_hc, token, state, dump)?;
+                {
+                    let _t = PhaseTimer::start(weights::PROFILE_COMP_PLE);
+                    self.ple(il, &mut res_hc, token, state, dump)?;
+                }
                 dump.dump(&format!("{il}.ple_out"), &res_hc);
             }
             // Scope each immutable borrow of the layer so it ends before the
             // mutable block call below.
             let (attn_in, inject_a) = {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
                 let layer = &self.w.layers[il];
                 self.hc_mix(&res_hc, &layer.hc_attn_norm, &layer.hc_attn_up, &layer.hc_attn_down_inject)
             };
             dump.dump(&format!("{il}.attn_in"), &attn_in);
 
             let block_out = if self.cfg.is_full_attn(il) {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_ATTN);
                 self.attn_layer(il, &attn_in, state, pos, dump)?
             } else {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_SSM);
                 self.ssm_layer(il, &attn_in, state, dump)?
             };
             dump.dump(&format!("{il}.block_out"), &block_out);
 
-            self.hc_combine(&mut res_hc, &block_out, &inject_a);
+            {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
+                self.hc_combine(&mut res_hc, &block_out, &inject_a);
+            }
             dump.dump(&format!("{il}.hc_mid"), &res_hc);
 
             let (ffn_in, inject_f) = {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
                 let layer = &self.w.layers[il];
                 self.hc_mix(&res_hc, &layer.hc_ffn_norm, &layer.hc_ffn_up, &layer.hc_ffn_down_inject)
             };
             dump.dump(&format!("{il}.ffn_in"), &ffn_in);
 
-            let ffn_out = self.moe_ffn(il, &ffn_in, dump)?;
+            let ffn_out = {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_MOE);
+                self.moe_ffn(il, &ffn_in, dump)?
+            };
             dump.dump(&format!("{il}.ffn_out"), &ffn_out);
 
-            self.hc_combine(&mut res_hc, &ffn_out, &inject_f);
+            {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
+                self.hc_combine(&mut res_hc, &ffn_out, &inject_f);
+            }
             dump.dump(&format!("{il}.l_last"), &res_hc);
         }
         state.n_tok += 1;
 
         // head mixer + output projection
         let head_out = {
+            let _t = PhaseTimer::start(weights::PROFILE_COMP_HEAD);
             let head = &self.w.head;
             self.hc_mix_head(&res_hc, &head.hc_norm, &head.hc_down, &head.hc_up)
         };
         dump.dump("head_mix_out", &head_out);
-        let logits = self.w.head.output.gemv(&head_out);
+        let logits = {
+            let _t = PhaseTimer::start(weights::PROFILE_COMP_HEAD);
+            self.w.head.output.gemv(&head_out)
+        };
         dump.dump("logits", &logits);
         Ok(logits)
     }
