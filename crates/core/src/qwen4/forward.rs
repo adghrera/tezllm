@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 
-use crate::qwen4::weights::{self, GemvReq, HostTensor, Qwen4Weights};
+use tezllm_hip::{Buffer, Pinned};
+
+use crate::qwen4::weights::{self, bytes_to_f32_slice, f32_slice_to_bytes, GemvReq, HostTensor, Qwen4Weights};
 use crate::qwen4_config::Qwen4Config;
 use crate::{CoreError, Result};
 
@@ -392,6 +394,190 @@ impl SsmParJob<'_> {
 }
 
 // ---------------------------------------------------------------------------
+// device-resident SSM step (GPU path)
+// ---------------------------------------------------------------------------
+
+/// Per-SSM-layer device state for [`tezllm_hip::ssm_step`]: the conv history
+/// and gated-delta recurrent state live on the device (zeroed at sequence
+/// start), plus the layer's small f32 weights (`conv1d`, `ssm_norm`, and the
+/// packed `dt` = `[dt_bias | a]`).
+struct DevSsmLayer {
+    conv_state: Buffer,
+    state: Buffer,
+    conv_w: Buffer,
+    norm_w: Buffer,
+    dt: Buffer,
+}
+
+/// Shared scratch + per-layer state for device SSM steps. The host
+/// `Qwen4State` conv/ssm slots are left untouched on the GPU path; the
+/// device state is reset whenever a fresh sequence starts (`pos == 0`).
+/// `TEZLLM_DEV_SSM=0` falls back to the host `SsmParJob` path.
+struct DevSsm {
+    layers: Vec<DevSsmLayer>,
+    input: Buffer,
+    conv_out: Buffer,
+    normed: Buffer,
+    in_pin: Pinned,
+    out_pin: Pinned,
+    channels: usize,
+    d_inner: usize,
+    d_state: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    k: usize,
+    eps: f32,
+    scale: f32,
+}
+
+impl DevSsm {
+    fn reset(&self) -> Result<()> {
+        for l in &self.layers {
+            l.conv_state.memset_zero()?;
+            l.state.memset_zero()?;
+        }
+        Ok(())
+    }
+
+    /// Run one SSM step for `slot`: `qkvz` is the `[channels + d_inner]`
+    /// qkv-gate GEMV output and `ba` the `[2*n_v_heads]` beta/alpha output.
+    /// Returns the gated-norm output `[d_inner]`.
+    fn step(&mut self, slot: usize, qkvz: &[f32], ba: &[f32]) -> Result<Vec<f32>> {
+        let mut bytes = f32_slice_to_bytes(qkvz);
+        bytes.extend_from_slice(&f32_slice_to_bytes(ba));
+        self.in_pin.store(&bytes)?;
+        self.input.copy_from_pinned(&self.in_pin, bytes.len())?;
+        let l = &self.layers[slot];
+        let input_ptr = self.input.ptr().cast::<f32>();
+        let z_ptr = unsafe { input_ptr.add(self.channels) };
+        let ba_ptr = unsafe { input_ptr.add(self.channels + self.d_inner) };
+        unsafe {
+            tezllm_hip::ssm_step(
+                input_ptr,
+                z_ptr,
+                ba_ptr,
+                l.conv_state.ptr().cast::<f32>(),
+                l.state.ptr().cast::<f32>(),
+                l.conv_w.ptr().cast::<f32>(),
+                l.norm_w.ptr().cast::<f32>(),
+                l.dt.ptr().cast::<f32>(),
+                self.conv_out.ptr().cast::<f32>(),
+                self.normed.ptr().cast::<f32>(),
+                self.channels,
+                self.d_inner,
+                self.d_state,
+                self.n_k_heads,
+                self.n_v_heads,
+                self.k,
+                self.eps,
+                self.scale,
+            )
+        }?;
+        self.normed.download_to_pinned(&mut self.out_pin, self.d_inner * 4)?;
+        Ok(bytes_to_f32_slice(&self.out_pin.take(self.d_inner * 4)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// device-resident hyper-connection mixer (GPU path)
+// ---------------------------------------------------------------------------
+
+/// Scratch + norm weights for the device `hc_mix`: one H2D upload of
+/// `res_hc`, then rmsnorm → down GEMV → lo split → up GEMV → gated mean all
+/// on device, one D2H download. `TEZLLM_DEV_HC=0` falls back to the host
+/// version.
+struct DevHc {
+    /// Per trunk layer: (attn norm, ffn norm) device buffers.
+    norms: Vec<(Buffer, Buffer)>,
+    head_norm: Buffer,
+    res: Buffer,
+    xn: Buffer,
+    lo_inject: Buffer,
+    lo: Buffer,
+    inject: Buffer,
+    gate: Buffer,
+    mixed: Buffer,
+    in_pin: Pinned,
+    out_pin: Pinned,
+    inject_pin: Pinned,
+    e: usize,
+    hc: usize,
+    n_lo: usize,
+    eps: f32,
+}
+
+impl DevHc {
+    /// Run one `hc_mix` (or head mixer when `want_inject` is false) on device.
+    /// `norm_ptr` is the device norm buffer for this mixer; `down`/`up` are
+    /// GPU-backed tensors. Returns `(mixed, inject)`; `inject` is empty for
+    /// the head mixer.
+    fn run(
+        &mut self,
+        res_hc: &[f32],
+        norm_ptr: *const f32,
+        down: &HostTensor,
+        up: &HostTensor,
+        want_inject: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.in_pin.store(&f32_slice_to_bytes(res_hc))?;
+        self.res.copy_from_pinned(&self.in_pin, res_hc.len() * 4)?;
+        unsafe {
+            tezllm_hip::hc_rmsnorm(
+                self.res.ptr().cast::<f32>(),
+                norm_ptr,
+                self.xn.ptr().cast::<f32>(),
+                self.e,
+                self.hc,
+                self.eps,
+            )?;
+            let dg = down.gpu.as_ref().unwrap();
+            tezllm_hip::gemv(
+                dg.w.ptr(),
+                down.dtype,
+                down.rows,
+                down.cols,
+                self.xn.ptr().cast::<f32>(),
+                self.lo_inject.ptr().cast::<f32>(),
+            )?;
+            tezllm_hip::hc_lo(
+                self.lo_inject.ptr().cast::<f32>(),
+                self.lo.ptr().cast::<f32>(),
+                self.inject.ptr().cast::<f32>(),
+                self.n_lo,
+                if want_inject { self.hc } else { 0 },
+                1.0 / self.hc as f32,
+            )?;
+            let ug = up.gpu.as_ref().unwrap();
+            tezllm_hip::gemv(
+                ug.w.ptr(),
+                up.dtype,
+                up.rows,
+                up.cols,
+                self.lo.ptr().cast::<f32>(),
+                self.gate.ptr().cast::<f32>(),
+            )?;
+            tezllm_hip::hc_gated_mean(
+                self.xn.ptr().cast::<f32>(),
+                self.gate.ptr().cast::<f32>(),
+                self.mixed.ptr().cast::<f32>(),
+                self.e,
+                self.hc,
+                1.0 / self.hc as f32,
+            )?;
+        }
+        self.mixed.download_to_pinned(&mut self.out_pin, self.e * 4)?;
+        let mixed = bytes_to_f32_slice(&self.out_pin.take(self.e * 4));
+        let inject = if want_inject {
+            self.inject.download_to_pinned(&mut self.inject_pin, self.hc * 4)?;
+            bytes_to_f32_slice(&self.inject_pin.take(self.hc * 4))
+        } else {
+            Vec::new()
+        };
+        Ok((mixed, inject))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the forward runner
 // ---------------------------------------------------------------------------
 
@@ -409,6 +595,12 @@ pub struct Qwen4Forward {
     /// Persistent worker pool for the per-token host-side recurrences (SSM
     /// gated-delta). Created at model load; joins on drop.
     pool: crate::pool::Pool,
+    /// Device-resident SSM step state (GPU path only; `None` on the CPU path
+    /// or when `TEZLLM_DEV_SSM=0`).
+    dev_ssm: std::cell::RefCell<Option<DevSsm>>,
+    /// Device-resident `hc_mix` scratch (GPU path only; `None` on the CPU
+    /// path or when `TEZLLM_DEV_HC=0`).
+    dev_hc: std::cell::RefCell<Option<DevHc>>,
 }
 
 impl Qwen4Forward {
@@ -485,6 +677,96 @@ impl Qwen4Forward {
             }
         }
 
+        // Device-resident SSM state, only when the SSM GEMVs are GPU-backed
+        // (so the qkv/ba outputs land on the device path) and not disabled.
+        let dev_ssm = if nssm > 0
+            && std::env::var("TEZLLM_DEV_SSM").map(|v| v != "0").unwrap_or(true)
+            && w.layers
+                .iter()
+                .find(|l| l.attn_qkv_gate.is_some())
+                .and_then(|l| l.attn_qkv_gate.as_ref())
+                .map_or(false, |t| t.gpu.is_some())
+        {
+            let d_state = cfg.ssm_state;
+            let n_k_heads = cfg.ssm_groups;
+            let n_v_heads = cfg.ssm_dt_rank;
+            let d_inner = n_v_heads * d_state;
+            let channels = d_state * n_k_heads * 2 + d_inner;
+            let k = cfg.ssm_conv_kernel;
+            let mut layers = Vec::with_capacity(nssm);
+            for (il, l) in w.layers.iter().enumerate() {
+                if ssm_slot[il] == usize::MAX {
+                    continue;
+                }
+                let mut dt_packed = l.ssm_dt_bias.as_ref().unwrap().clone();
+                dt_packed.extend_from_slice(l.ssm_a.as_ref().unwrap());
+                layers.push(DevSsmLayer {
+                    conv_state: Buffer::alloc((k - 1) * channels * 4)?,
+                    state: Buffer::alloc(n_v_heads * d_state * d_state * 4)?,
+                    conv_w: Buffer::upload(&f32_slice_to_bytes(l.ssm_conv1d.as_ref().unwrap()))?,
+                    norm_w: Buffer::upload(&f32_slice_to_bytes(l.ssm_norm.as_ref().unwrap()))?,
+                    dt: Buffer::upload(&f32_slice_to_bytes(&dt_packed))?,
+                });
+            }
+            let in_len = channels + d_inner + 2 * n_v_heads;
+            Some(DevSsm {
+                layers,
+                input: Buffer::alloc(in_len * 4)?,
+                conv_out: Buffer::alloc(channels * 4)?,
+                normed: Buffer::alloc(d_inner * 4)?,
+                in_pin: Pinned::alloc(in_len * 4)?,
+                out_pin: Pinned::alloc(d_inner * 4)?,
+                channels,
+                d_inner,
+                d_state,
+                n_k_heads,
+                n_v_heads,
+                k,
+                eps: cfg.rms_eps,
+                scale: 1.0 / (d_state as f32).sqrt(),
+            })
+        } else {
+            None
+        };
+
+        let dev_hc = if std::env::var("TEZLLM_DEV_HC").map(|v| v != "0").unwrap_or(true)
+            && w.layers
+                .first()
+                .and_then(|l| l.hc_attn_down_inject.gpu.as_ref())
+                .is_some()
+        {
+            let e = cfg.n_embd;
+            let hc = cfg.hc_count;
+            let n_lo = cfg.hc_low_rank;
+            let mut norms = Vec::with_capacity(n_trunk);
+            for l in w.layers.iter() {
+                norms.push((
+                    Buffer::upload(&f32_slice_to_bytes(&l.hc_attn_norm))?,
+                    Buffer::upload(&f32_slice_to_bytes(&l.hc_ffn_norm))?,
+                ));
+            }
+            Some(DevHc {
+                norms,
+                head_norm: Buffer::upload(&f32_slice_to_bytes(&w.head.hc_norm))?,
+                res: Buffer::alloc(hc * e * 4)?,
+                xn: Buffer::alloc(hc * e * 4)?,
+                lo_inject: Buffer::alloc((n_lo + hc) * 4)?,
+                lo: Buffer::alloc(n_lo * 4)?,
+                inject: Buffer::alloc(hc * 4)?,
+                gate: Buffer::alloc(hc * e * 4)?,
+                mixed: Buffer::alloc(e * 4)?,
+                in_pin: Pinned::alloc(hc * e * 4)?,
+                out_pin: Pinned::alloc(e * 4)?,
+                inject_pin: Pinned::alloc(hc * 4)?,
+                e,
+                hc,
+                n_lo,
+                eps: cfg.rms_eps,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             w,
             cfg,
@@ -495,6 +777,8 @@ impl Qwen4Forward {
             ssm_slot,
             is_ple,
             pool: crate::pool::Pool::new(),
+            dev_ssm: std::cell::RefCell::new(dev_ssm),
+            dev_hc: std::cell::RefCell::new(dev_hc),
         })
     }
 
@@ -519,11 +803,31 @@ impl Qwen4Forward {
     /// Returns `(mixed [n_embd], inject [hc])`.
     fn hc_mix(
         &self,
+        il: usize,
+        is_attn: bool,
         res_hc: &[f32],
         w_norm: &[f32],
         w_up: &HostTensor,
         w_down_inject: &HostTensor,
     ) -> (Vec<f32>, Vec<f32>) {
+        // GPU path: the whole mixer on device (one round trip).
+        if self.dev_hc.borrow().is_some() {
+            let norm_ptr = {
+                let dh = self.dev_hc.borrow();
+                let dh = dh.as_ref().unwrap();
+                if is_attn {
+                    dh.norms[il].0.ptr().cast::<f32>()
+                } else {
+                    dh.norms[il].1.ptr().cast::<f32>()
+                }
+            };
+            let mut dh = self.dev_hc.borrow_mut();
+            return dh
+                .as_mut()
+                .unwrap()
+                .run(res_hc, norm_ptr, w_down_inject, w_up, true)
+                .expect("hc_mix device");
+        }
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
         // grouped RMSNorm: per stream (n_embd dims), then * w_norm [hc*e].
@@ -572,6 +876,19 @@ impl Qwen4Forward {
     /// Head `hc_mix`: like [`Self::hc_mix`] but with a plain `w_down` (no
     /// inject split) and no inject output. Used for the final mixer only.
     fn hc_mix_head(&self, res_hc: &[f32], w_norm: &[f32], w_down: &HostTensor, w_up: &HostTensor) -> Vec<f32> {
+        if self.dev_hc.borrow().is_some() {
+            let norm_ptr = {
+                let dh = self.dev_hc.borrow();
+                dh.as_ref().unwrap().head_norm.ptr().cast::<f32>()
+            };
+            let mut dh = self.dev_hc.borrow_mut();
+            let (mixed, _) = dh
+                .as_mut()
+                .unwrap()
+                .run(res_hc, norm_ptr, w_down, w_up, false)
+                .expect("hc_mix_head device");
+            return mixed;
+        }
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
         let mut xn = res_hc.to_vec();
@@ -620,6 +937,16 @@ impl Qwen4Forward {
             .gemv_batch(&[GemvReq::full(qkvz_t), GemvReq::full(ba_t)], &[x, x])?;
         let qkvz = &batched[0];
         let ba = &batched[1];
+
+        // GPU path: conv + recurrence + gated norm on device, state resident.
+        if self.dev_ssm.borrow().is_some() {
+            let normed = {
+                let mut dev = self.dev_ssm.borrow_mut();
+                dev.as_mut().unwrap().step(slot, qkvz, ba)?
+            };
+            return Ok(layer.ssm_out.as_ref().unwrap().gemv(&normed));
+        }
+
         let qkv_mixed = &qkvz[..conv_channels]; // 8192
         let z = &qkvz[conv_channels..]; // 4096
 
@@ -1096,6 +1423,13 @@ impl Qwen4Forward {
 
         // Position within the sequence is constant across all layers of a token.
         let pos = state.n_tok;
+        // A fresh sequence (pos 0) resets the device-resident SSM state;
+        // the host state was reset alongside it by the caller.
+        if pos == 0 {
+            if let Some(d) = self.dev_ssm.borrow().as_ref() {
+                d.reset()?;
+            }
+        }
         for il in 0..self.n_trunk {
             if self.is_ple[il] {
                 {
@@ -1109,7 +1443,7 @@ impl Qwen4Forward {
             let (attn_in, inject_a) = {
                 let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
                 let layer = &self.w.layers[il];
-                self.hc_mix(&res_hc, &layer.hc_attn_norm, &layer.hc_attn_up, &layer.hc_attn_down_inject)
+                self.hc_mix(il, true, &res_hc, &layer.hc_attn_norm, &layer.hc_attn_up, &layer.hc_attn_down_inject)
             };
             dump.dump(&format!("{il}.attn_in"), &attn_in);
 
@@ -1131,7 +1465,7 @@ impl Qwen4Forward {
             let (ffn_in, inject_f) = {
                 let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
                 let layer = &self.w.layers[il];
-                self.hc_mix(&res_hc, &layer.hc_ffn_norm, &layer.hc_ffn_up, &layer.hc_ffn_down_inject)
+                self.hc_mix(il, false, &res_hc, &layer.hc_ffn_norm, &layer.hc_ffn_up, &layer.hc_ffn_down_inject)
             };
             dump.dump(&format!("{il}.ffn_in"), &ffn_in);
 

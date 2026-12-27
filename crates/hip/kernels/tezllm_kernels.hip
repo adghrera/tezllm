@@ -1163,6 +1163,29 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x,
     }
 }
 
+// Hyper-connection grouped RMSNorm: one block per stream, per-stream norm
+// weight w[r*e + i] (unlike rmsnorm_kernel, whose w is shared across rows).
+__global__ void hc_rmsnorm_kernel(const float* __restrict__ x,
+                                  const float* __restrict__ w,
+                                  float* __restrict__ y,
+                                  int e, int hc, float eps) {
+    int row = blockIdx.x;
+    if (row >= hc) return;
+    const float* xr = x + (long long)row * e;
+    float* yr = y + (long long)row * e;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < e; i += blockDim.x) {
+        float v = xr[i];
+        acc += v * v;
+    }
+    __shared__ float red[256];
+    float ss = wave_block_sum<256>(acc, red);
+    float scale = rsqrtf(ss / (float)e + eps);
+    for (int i = threadIdx.x; i < e; i += blockDim.x) {
+        yr[i] = xr[i] * scale * w[(long long)row * e + i];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Gated-delta SSM step (one token, one layer), on device. The host version
 // (SsmParJob) is the oracle; these kernels mirror it op-for-op (same f32
@@ -1223,10 +1246,13 @@ __global__ void ssm_l2norm_kernel(float* __restrict__ qk,
     blk[i] = v * red[0];
 }
 
-// Gated-delta recurrence for one token: one block (d_state threads) per
-// v-head; thread j owns state row j. Mirrors SsmParJob::rec_head exactly:
-// state *= exp(gate); delta[j] = (v[j] - state[j,:]·k) * beta;
-// state[j,:] += delta[j] * k; out[j] = state[j,:]·q * scale.
+// Gated-delta recurrence for one token: one warp per state row `j` (32
+// lanes x float4 = one 128-wide row, coalesced). Mirrors
+// SsmParJob::rec_head: state *= exp(gate);
+// delta[j] = (v[j] - state[j,:]·k) * beta; state[j,:] += delta[j] * k;
+// out[j] = state[j,:]·q * scale. Reductions are fixed warp-shuffle trees
+// (deterministic, ~1 ulp from the serial order, same relaxation as the
+// norm kernels).
 // `ba` is the [2*n_v_heads] beta/alpha GEMV output; `dt` packs
 // [dt_bias (n_v_heads) | a (n_v_heads)].
 __global__ void ssm_rec_kernel(const float* __restrict__ q,
@@ -1237,27 +1263,36 @@ __global__ void ssm_rec_kernel(const float* __restrict__ q,
                                const float* __restrict__ dt,
                                float* __restrict__ out,
                                int d_state, int n_k_heads, int n_v_heads, float scale) {
-    int hv = blockIdx.x;
-    int j = threadIdx.x;
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int hv = warp / d_state;
+    int j = warp % d_state;
+    if (hv >= n_v_heads || j >= d_state) return;
     int qk_head = hv % n_k_heads;
     const float* q_h = q + (long long)qk_head * d_state;
     const float* k_h = k + (long long)qk_head * d_state;
     const float* v_h = v + (long long)hv * d_state;
-    float* row = state + ((long long)hv * d_state + j) * d_state;
+    float* row = state + ((long long)hv * d_state + j) * d_state + (lane << 2);
     float g = __expf(dev_softplus(ba[n_v_heads + hv] + dt[hv]) * dt[n_v_heads + hv]);
     float beta = dev_sigmoid(ba[hv]);
-    float sum = 0.f;
-    for (int i = 0; i < d_state; ++i) {
-        row[i] *= g;
-        sum += row[i] * k_h[i];
-    }
-    float delta = (v_h[j] - sum) * beta;
-    float dot = 0.f;
-    for (int i = 0; i < d_state; ++i) {
-        row[i] += delta * k_h[i];
-        dot += row[i] * q_h[i];
-    }
-    out[(long long)hv * d_state + j] = dot * scale;
+    float4 kv = *reinterpret_cast<const float4*>(k_h + (lane << 2));
+    float4 xv = *reinterpret_cast<const float4*>(row);
+    float4 sv;
+    sv.x = xv.x * g; sv.y = xv.y * g; sv.z = xv.z * g; sv.w = xv.w * g;
+    *reinterpret_cast<float4*>(row) = sv;
+    float part = sv.x * kv.x + sv.y * kv.y + sv.z * kv.z + sv.w * kv.w;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        part += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, part, off);
+    float delta = __shfl_sync(0xFFFFFFFFFFFFFFFFULL, (lane == 0) ? (v_h[j] - part) * beta : 0.f, 0);
+    float4 qv = *reinterpret_cast<const float4*>(q_h + (lane << 2));
+    sv.x += delta * kv.x; sv.y += delta * kv.y; sv.z += delta * kv.z; sv.w += delta * kv.w;
+    *reinterpret_cast<float4*>(row) = sv;
+    float dot = sv.x * qv.x + sv.y * qv.y + sv.z * qv.z + sv.w * qv.w;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        dot += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, dot, off);
+    if (lane == 0) out[(long long)hv * d_state + j] = dot * scale;
 }
 
 // Gated RMSNorm for one token: normed[hv] = out[hv] * rsqrt(mean+eps) *
@@ -1289,6 +1324,32 @@ __global__ void ssm_norm_kernel(const float* __restrict__ out,
     float scale = (float)red[0];
     normed[(long long)hv * d_state + i] =
         oh[i] * scale * norm_w[i] * dev_sigmoid(z[(long long)hv * d_state + i]);
+}
+
+// Hyper-connection low-rank gate: lo[i] = silu(lo_inject[i] * inv_hc) for
+// i < n_lo, and inject[i] = lo_inject[n_lo + i] * inv_hc for i < hc.
+// One launch covers both ranges (n = max(n_lo, hc)).
+__global__ void hc_lo_kernel(const float* __restrict__ lo_inject,
+                             float* __restrict__ lo, float* __restrict__ inject,
+                             int n_lo, int hc, float inv_hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_lo) lo[i] = dev_silu(lo_inject[i] * inv_hc);
+    if (i < hc) inject[i] = lo_inject[n_lo + i] * inv_hc;
+}
+
+// Gated stream mean: mixed[d] = mean_c(xn[c*e + d] * sigmoid(gate[c*e + d])).
+__global__ void hc_gated_mean_kernel(const float* __restrict__ xn,
+                                     const float* __restrict__ gate,
+                                     float* __restrict__ mixed,
+                                     int e, int hc, float inv_hc) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= e) return;
+    float sum = 0.f;
+    for (int c = 0; c < hc; ++c) {
+        int idx = c * e + d;
+        sum += xn[idx] * dev_sigmoid(gate[idx]);
+    }
+    mixed[d] = sum * inv_hc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,6 +1604,28 @@ int32_t tezllm_swiglu(const float* gate, const float* up, float* out, int32_t n)
     return launch_ok();
 }
 
+int32_t tezllm_hc_rmsnorm(const float* x, const float* w, float* y,
+                          int32_t e, int32_t hc, float eps) {
+    dim3 grid((unsigned)hc), block(256);
+    hc_rmsnorm_kernel<<<grid, block>>>(x, w, y, e, hc, eps);
+    return launch_ok();
+}
+
+int32_t tezllm_hc_lo(const float* lo_inject, float* lo, float* inject,
+                     int32_t n_lo, int32_t hc, float inv_hc) {
+    int n = n_lo > hc ? n_lo : hc;
+    dim3 grid((unsigned)((n + 255) / 256)), block(256);
+    hc_lo_kernel<<<grid, block>>>(lo_inject, lo, inject, n_lo, hc, inv_hc);
+    return launch_ok();
+}
+
+int32_t tezllm_hc_gated_mean(const float* xn, const float* gate, float* mixed,
+                             int32_t e, int32_t hc, float inv_hc) {
+    dim3 grid((unsigned)((e + 255) / 256)), block(256);
+    hc_gated_mean_kernel<<<grid, block>>>(xn, gate, mixed, e, hc, inv_hc);
+    return launch_ok();
+}
+
 int32_t tezllm_rope(float* x, int32_t n_heads, int32_t head_dim,
                     int32_t pos, float theta) {
     dim3 grid((unsigned)n_heads), block((unsigned)(head_dim / 2));
@@ -1586,7 +1669,7 @@ int32_t tezllm_ssm_step(const float* qkv_mixed, const float* z, const float* ba,
     // Recurrence writes the raw output into `normed`; the gated-norm kernel
     // then transforms it in place (per-head reduction completes before any
     // thread writes, so the in-place update is safe).
-    ssm_rec_kernel<<<dim3((unsigned)n_v_heads), dim3((unsigned)d_state)>>>(
+    ssm_rec_kernel<<<dim3((unsigned)(n_v_heads * ((d_state + 7) / 8))), dim3(256)>>>(
         conv_out, conv_out + (long long)n_k_heads * d_state,
         conv_out + (long long)2 * n_k_heads * d_state,
         state, ba, dt, normed, d_state, n_k_heads, n_v_heads, scale);

@@ -93,6 +93,7 @@ extern "C" {
     fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> i32;
     fn hipFree(ptr: *mut c_void) -> i32;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: i32) -> i32;
+    fn hipMemset(ptr: *mut c_void, value: i32, count: usize) -> i32;
     fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> i32;
     fn hipHostFree(ptr: *mut c_void) -> i32;
     fn hipDeviceSynchronize() -> i32;
@@ -181,6 +182,18 @@ extern "C" {
         channels: i32, d_inner: i32, d_state: i32,
         n_k_heads: i32, n_v_heads: i32, k: i32,
         eps: f32, scale: f32,
+    ) -> i32;
+    fn tezllm_hc_rmsnorm(
+        x: *const f32, w: *const f32, y: *mut f32,
+        e: i32, hc: i32, eps: f32,
+    ) -> i32;
+    fn tezllm_hc_lo(
+        lo_inject: *const f32, lo: *mut f32, inject: *mut f32,
+        n_lo: i32, hc: i32, inv_hc: f32,
+    ) -> i32;
+    fn tezllm_hc_gated_mean(
+        xn: *const f32, gate: *const f32, mixed: *mut f32,
+        e: i32, hc: i32, inv_hc: f32,
     ) -> i32;
 }
 
@@ -359,6 +372,11 @@ impl Buffer {
         Ok(())
     }
 
+    /// Fill the whole buffer with zero bytes.
+    pub fn memset_zero(&self) -> Result<()> {
+        check(unsafe { hipMemset(self.ptr, 0, self.size) })
+    }
+
     pub fn ptr(&self) -> *mut c_void {
         self.ptr
     }
@@ -513,6 +531,32 @@ pub unsafe fn ssm_step(
         channels as i32, d_inner as i32, d_state as i32,
         n_k_heads as i32, n_v_heads as i32, k as i32, eps, scale,
     ))
+}
+
+/// Hyper-connection grouped RMSNorm: `y[r] = x[r] * rsqrt(mean+eps) * w[r]`
+/// with per-stream weights `w` of length `hc * e`.
+pub unsafe fn hc_rmsnorm(
+    x: *const f32, w: *const f32, y: *mut f32,
+    e: usize, hc: usize, eps: f32,
+) -> Result<()> {
+    finish(tezllm_hc_rmsnorm(x, w, y, e as i32, hc as i32, eps))
+}
+
+/// Hyper-connection low-rank split: `lo = silu(lo_inject[..n_lo] * inv_hc)`,
+/// `inject = lo_inject[n_lo..n_lo+hc] * inv_hc`.
+pub unsafe fn hc_lo(
+    lo_inject: *const f32, lo: *mut f32, inject: *mut f32,
+    n_lo: usize, hc: usize, inv_hc: f32,
+) -> Result<()> {
+    finish(tezllm_hc_lo(lo_inject, lo, inject, n_lo as i32, hc as i32, inv_hc))
+}
+
+/// Hyper-connection gated stream mean: `mixed[d] = mean_c(xn * sigmoid(gate))`.
+pub unsafe fn hc_gated_mean(
+    xn: *const f32, gate: *const f32, mixed: *mut f32,
+    e: usize, hc: usize, inv_hc: f32,
+) -> Result<()> {
+    finish(tezllm_hc_gated_mean(xn, gate, mixed, e as i32, hc as i32, inv_hc))
 }
 
 /// NeoX-style RoPE in place over `n_heads` rows of `head_dim` at position `pos`.
@@ -1625,6 +1669,52 @@ mod tests {
         println!("[eng] kernel-only back-to-back = {:.3}ms", t0.elapsed().as_secs_f64() / 200.0 * 1e3);
     }
 
+    /// Cost of one device SSM step (4 kernels) back-to-back vs with a
+    /// pinned H2D/D2H round trip around it, heartbeat on.
+    #[test]
+    #[ignore]
+    fn ssm_step_overhead() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (channels, d_inner, d_state, n_k, n_v, k) = (8192usize, 4096usize, 128usize, 16usize, 32usize, 4usize);
+        let input = Buffer::alloc((channels + d_inner + 2 * n_v) * 4).unwrap();
+        let conv_state = Buffer::alloc((k - 1) * channels * 4).unwrap();
+        let state = Buffer::alloc(n_v * d_state * d_state * 4).unwrap();
+        let conv_w = Buffer::alloc(channels * k * 4).unwrap();
+        let norm_w = Buffer::alloc(d_state * 4).unwrap();
+        let dt = Buffer::alloc(2 * n_v * 4).unwrap();
+        let conv_out = Buffer::alloc(channels * 4).unwrap();
+        let normed = Buffer::alloc(d_inner * 4).unwrap();
+        let mut pin = Pinned::alloc((channels + d_inner + 2 * n_v) * 4).unwrap();
+        let mut out_pin = Pinned::alloc(d_inner * 4).unwrap();
+        pin.store(&vec![0u8; (channels + d_inner + 2 * n_v) * 4]).unwrap();
+        let _hb = crate::heartbeat::start(25);
+        let run = |input: &Buffer, cs: &Buffer, st: &Buffer, cw: &Buffer, nw: &Buffer, d: &Buffer, co: &Buffer, nm: &Buffer| unsafe {
+            ssm_step(
+                input.ptr().cast::<f32>(),
+                input.ptr().cast::<f32>().add(channels),
+                input.ptr().cast::<f32>().add(channels + d_inner),
+                cs.ptr().cast::<f32>(), st.ptr().cast::<f32>(),
+                cw.ptr().cast::<f32>(), nw.ptr().cast::<f32>(), d.ptr().cast::<f32>(),
+                co.ptr().cast::<f32>(), nm.ptr().cast::<f32>(),
+                channels, d_inner, d_state, n_k, n_v, k, 1e-5, 1.0 / (d_state as f32).sqrt(),
+            )
+        };
+        for _ in 0..5 { run(&input, &conv_state, &state, &conv_w, &norm_w, &dt, &conv_out, &normed).unwrap(); }
+        Device::synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 { run(&input, &conv_state, &state, &conv_w, &norm_w, &dt, &conv_out, &normed).unwrap(); }
+        Device::synchronize().unwrap();
+        println!("[ssm] kernels-only back-to-back = {:.3}ms", t0.elapsed().as_secs_f64() / 200.0 * 1e3);
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            input.copy_from_pinned(&pin, (channels + d_inner + 2 * n_v) * 4).unwrap();
+            run(&input, &conv_state, &state, &conv_w, &norm_w, &dt, &conv_out, &normed).unwrap();
+            normed.download_to_pinned(&mut out_pin, d_inner * 4).unwrap();
+        }
+        Device::synchronize().unwrap();
+        println!("[ssm] full round trip = {:.3}ms", t0.elapsed().as_secs_f64() / 200.0 * 1e3);
+    }
+
     /// Does a background heartbeat kernel (tiny GEMV every `period_us` on the
     /// default queue) prevent the ~50µs wake-up penalty seen after idle gaps?
     /// Main thread: 200µs CPU gap + one real GEMV, measured per iteration.
@@ -1665,8 +1755,9 @@ mod tests {
                         unsafe { gemv(wp, 8, 1, 32, xp, yp) }.unwrap();
                         i += 1;
                         let target = std::time::Duration::from_micros(period_us as u64 * i);
-                        if next.elapsed() < target {
-                            std::thread::sleep(target - next.elapsed());
+                        let elapsed = next.elapsed();
+                        if elapsed < target {
+                            std::thread::sleep(target - elapsed);
                         }
                     }
                 }))

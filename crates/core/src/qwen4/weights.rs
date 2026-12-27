@@ -203,7 +203,7 @@ pub struct GpuTensor {
     pub y_pin: RefCell<tezllm_hip::Pinned>,
 }
 
-fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for &x in v {
         out.extend_from_slice(&x.to_le_bytes());
@@ -211,7 +211,7 @@ fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
     out
 }
 
-fn bytes_to_f32_slice(b: &[u8]) -> Vec<f32> {
+pub(crate) fn bytes_to_f32_slice(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
