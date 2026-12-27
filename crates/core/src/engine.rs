@@ -9,6 +9,7 @@
 //! P0 correctness-first path; batching/prefill fusion is P4 work.
 
 use std::path::Path;
+use std::time::Instant;
 
 use tezllm_hip::{self as hip, Buffer, Device};
 use tezllm_tokenizer::Tokenizer;
@@ -224,20 +225,35 @@ impl Engine {
     }
 
     /// Generate up to `max_tokens` tokens after `prompt` (prefill from
-    /// position 0). Returns only the generated ids (not the prompt). Stops
-    /// early on any `stop` token.
-    pub fn generate(&mut self, prompt: &[i32], params: &GenParams, stop: &[i32]) -> Result<Vec<i32>> {
+    /// position 0). Returns only the generated ids (not the prompt), plus
+    /// prefill/decode timing stats. Stops early on any `stop` token.
+    pub fn generate(&mut self, prompt: &[i32], params: &GenParams, stop: &[i32]) -> Result<GenOutput> {
         if prompt.is_empty() {
             return Err(CoreError::EmptyPrompt);
         }
         let n = prompt.len();
         let mut logits = None;
+        let t_prefill = Instant::now();
         for (i, &tok) in prompt.iter().enumerate() {
             logits = self.forward(tok, i, i + 1 == n)?;
         }
+        let prefill_secs = t_prefill.elapsed().as_secs_f64();
+
         let mut out: Vec<i32> = Vec::new();
+        let t_decode = Instant::now();
         self.decode_until_stop(logits, n, params, stop, &mut out)?;
-        Ok(out)
+        let decode_secs = t_decode.elapsed().as_secs_f64();
+
+        let completion_tokens = out.len();
+        Ok(GenOutput {
+            tokens: out,
+            stats: GenStats {
+                prompt_tokens: n,
+                prefill_secs,
+                completion_tokens,
+                decode_secs,
+            },
+        })
     }
 
     /// Sample from `logits` until a stop token or `max_tokens` is reached.
@@ -273,6 +289,46 @@ impl Engine {
     }
 }
 
+/// Timing/throughput stats for one generation (prefill + decode phases).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GenStats {
+    /// Tokens processed during prefill.
+    pub prompt_tokens: usize,
+    /// Wall-clock seconds spent in prefill.
+    pub prefill_secs: f64,
+    /// Tokens generated during decode.
+    pub completion_tokens: usize,
+    /// Wall-clock seconds spent in decode.
+    pub decode_secs: f64,
+}
+
+impl GenStats {
+    /// Prefill throughput (tokens/sec); 0 if unmeasured.
+    pub fn prefill_tps(&self) -> f64 {
+        if self.prefill_secs > 0.0 {
+            self.prompt_tokens as f64 / self.prefill_secs
+        } else {
+            0.0
+        }
+    }
+
+    /// Decode throughput (tokens/sec); 0 if unmeasured.
+    pub fn decode_tps(&self) -> f64 {
+        if self.decode_secs > 0.0 {
+            self.completion_tokens as f64 / self.decode_secs
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Output of [`Engine::generate`]: the generated tokens plus timing stats.
+#[derive(Debug, Clone)]
+pub struct GenOutput {
+    pub tokens: Vec<i32>,
+    pub stats: GenStats,
+}
+
 /// Result of one chat turn.
 #[derive(Debug, Clone)]
 pub struct ChatReply {
@@ -280,6 +336,8 @@ pub struct ChatReply {
     pub text: String,
     /// Number of tokens generated.
     pub n_tokens: usize,
+    /// Prefill/decode timing stats for this turn.
+    pub stats: GenStats,
 }
 
 /// Stateful multi-turn chat over a single [`Engine`].
@@ -354,10 +412,13 @@ impl ChatSession {
         // Forward the new tokens, keeping the last one's logits.
         let mut logits = None;
         let mut pos = prefix;
+        let t_prefill = Instant::now();
         for (i, &tok) in all[prefix..].iter().enumerate() {
             logits = self.engine.forward(tok, pos, i + 1 == all.len() - prefix)?;
             pos += 1;
         }
+        let prefill_secs = t_prefill.elapsed().as_secs_f64();
+        let prefill_tokens = all.len().saturating_sub(prefix);
         self.fed.extend_from_slice(&all[prefix..]);
 
         // Degenerate case: the new encoding added no tokens (the conversation
@@ -372,11 +433,22 @@ impl ChatSession {
         // cache ends up containing exactly `fed` afterwards.
         let stop = chat::stop_token_ids(self.engine.tokenizer.eos());
         let mut out: Vec<i32> = Vec::new();
+        let t_decode = Instant::now();
         self.engine.decode_until_stop(logits, pos, params, &stop, &mut out)?;
+        let decode_secs = t_decode.elapsed().as_secs_f64();
         self.fed.extend_from_slice(&out);
 
         let reply_text = self.engine.tokenizer.decode(&out);
         self.history.push(chat::Message::assistant(reply_text.clone()));
-        Ok(ChatReply { text: reply_text, n_tokens: out.len() })
+        Ok(ChatReply {
+            text: reply_text,
+            n_tokens: out.len(),
+            stats: GenStats {
+                prompt_tokens: prefill_tokens,
+                prefill_secs,
+                completion_tokens: out.len(),
+                decode_secs,
+            },
+        })
     }
 }

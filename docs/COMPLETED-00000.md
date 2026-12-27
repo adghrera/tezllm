@@ -32,3 +32,18 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   completion with `finish_reason: length`, and 400/501 error paths. **SSE streaming
   (`stream: true`) was deliberately split out to T-004** (currently returns 501) to keep this
   change reviewable and let T-004 own incremental token decoding.
+
+### T-015 · Per-turn prefill + decode speed logging
+
+- **Priority:** High
+- **Added:** 2026-12-26
+- **Summary:** Report prefill and decode throughput (tok/s) for every completed turn/prompt.
+- **Description:** Direct user request. Time the prefill and decode phases of each generation and
+  surface tokens/sec for both, in the CLI logs (per turn) and the server logs (per request), so
+  performance is visible without extra tooling.
+- **Completed:** 2026-12-26
+- **Notes:** Added `GenStats` (prompt/completion token counts + prefill/decode seconds, with
+  `prefill_tps()` / `decode_tps()`) and `GenOutput` in `tezllm-core`; `Engine::generate` and
+  `ChatSession::turn` now time both phases and `ChatReply` carries the stats. The CLI prints
+  `[prefill … tok/s | decode … tok/s]` per turn; `tezllm-server` logs the same per request to
+  stderr. Verified live on Qwen3-4B (e.g. prefill 9.6 tok/s, decode 8.7 tok/s).

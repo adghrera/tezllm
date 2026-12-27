@@ -115,19 +115,25 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
 
     match (prompt, chat) {
         (Some(p), _) => {
-            let t = Instant::now();
             let reply = session.send(&p, &params)?;
-            report(&reply.text, reply.n_tokens, t.elapsed().as_secs_f64());
+            report(&reply.text, &reply.stats);
         }
         (None, true) | (None, false) => repl(&mut session, &params)?,
     }
     Ok(())
 }
 
-fn report(text: &str, n_tokens: usize, secs: f64) {
+fn report(text: &str, stats: &tezllm_core::GenStats) {
     println!("{text}");
-    let tps = if secs > 0.0 { n_tokens as f64 / secs } else { 0.0 };
-    eprintln!("[{n_tokens} tokens in {secs:.2}s = {tps:.1} tok/s]");
+    eprintln!(
+        "[prefill {} tok in {:.2}s = {:.1} tok/s | decode {} tok in {:.2}s = {:.1} tok/s]",
+        stats.prompt_tokens,
+        stats.prefill_secs,
+        stats.prefill_tps(),
+        stats.completion_tokens,
+        stats.decode_secs,
+        stats.decode_tps()
+    );
 }
 
 /// Interactive REPL: one user message per line.
@@ -156,9 +162,8 @@ fn repl(session: &mut ChatSession, params: &GenParams) -> tezllm_core::Result<()
                 eprintln!("[conversation reset]");
             }
             _ => {
-                let t = Instant::now();
                 match session.send(line, params) {
-                    Ok(reply) => report(&reply.text, reply.n_tokens, t.elapsed().as_secs_f64()),
+                    Ok(reply) => report(&reply.text, &reply.stats),
                     Err(e) => eprintln!("error: {e} (turn skipped)"),
                 }
             }

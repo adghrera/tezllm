@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use tezllm_core::chat::{self, Message};
-use tezllm_core::{Engine, GenParams};
+use tezllm_core::{Engine, GenParams, GenStats};
 
 use crate::openai::*;
 
@@ -44,8 +44,7 @@ fn gen_id(prefix: &str) -> String {
 
 /// One generation result, ready to be turned into a response.
 struct GenResult {
-    prompt_tokens: usize,
-    completion_tokens: usize,
+    stats: GenStats,
     text: String,
     finish_reason: &'static str,
 }
@@ -116,6 +115,19 @@ fn finish_reason(completion_tokens: usize, max_tokens: usize) -> &'static str {
     }
 }
 
+/// Log prefill/decode throughput for one completed request (stderr).
+fn log_stats(label: &str, stats: &GenStats) {
+    eprintln!(
+        "{label}: prefill {:.1} tok/s ({} tok, {:.2}s) | decode {:.1} tok/s ({} tok, {:.2}s)",
+        stats.prefill_tps(),
+        stats.prompt_tokens,
+        stats.prefill_secs,
+        stats.decode_tps(),
+        stats.completion_tokens,
+        stats.decode_secs
+    );
+}
+
 /// Error response in the OpenAI envelope.
 fn error(status: StatusCode, message: impl Into<String>, kind: impl Into<String>) -> Response {
     (status, Json(ErrorResponse::new(message, kind))).into_response()
@@ -176,34 +188,37 @@ pub async fn chat_completions(
             return Err("empty prompt after tokenization".to_string());
         }
         let stop_ids = chat::stop_token_ids(guard.tokenizer.eos());
-        let out = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
-        let text = apply_stops(&guard.tokenizer.decode(&out), &stops);
+        let gen = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
+        let text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
         Ok(GenResult {
-            prompt_tokens: toks.len(),
-            completion_tokens: out.len(),
+            stats: gen.stats,
             text,
-            finish_reason: finish_reason(out.len(), max_tokens),
+            finish_reason: finish_reason(gen.tokens.len(), max_tokens),
         })
     });
 
     match handle.await {
-        Ok(Ok(r)) => Json(ChatCompletionResponse {
-            id: gen_id("chatcmpl"),
-            object: "chat.completion",
-            created: now(),
-            model: state.model_alias.clone(),
-            choices: vec![ChatChoice {
-                index: 0,
-                message: AssistantMessage { role: "assistant", content: r.text },
-                finish_reason: r.finish_reason,
-            }],
-            usage: Usage {
-                prompt_tokens: r.prompt_tokens,
-                completion_tokens: r.completion_tokens,
-                total_tokens: r.prompt_tokens + r.completion_tokens,
-            },
-        })
-        .into_response(),
+        Ok(Ok(r)) => {
+            let stats = r.stats;
+            log_stats("chat", &stats);
+            Json(ChatCompletionResponse {
+                id: gen_id("chatcmpl"),
+                object: "chat.completion",
+                created: now(),
+                model: state.model_alias.clone(),
+                choices: vec![ChatChoice {
+                    index: 0,
+                    message: AssistantMessage { role: "assistant", content: r.text },
+                    finish_reason: r.finish_reason,
+                }],
+                usage: Usage {
+                    prompt_tokens: stats.prompt_tokens,
+                    completion_tokens: stats.completion_tokens,
+                    total_tokens: stats.prompt_tokens + stats.completion_tokens,
+                },
+            })
+            .into_response()
+        }
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e, SERVER),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"), SERVER),
     }
@@ -236,13 +251,12 @@ pub async fn completions(
                 return Err("empty prompt after tokenization".to_string());
             }
             let stop_ids = chat::stop_token_ids(guard.tokenizer.eos());
-            let out = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
-            let text = apply_stops(&guard.tokenizer.decode(&out), &stops);
+            let gen = guard.generate(&toks, &params, &stop_ids).map_err(|e| e.to_string())?;
+            let text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
             results.push(GenResult {
-                prompt_tokens: toks.len(),
-                completion_tokens: out.len(),
+                stats: gen.stats,
                 text,
-                finish_reason: finish_reason(out.len(), max_tokens),
+                finish_reason: finish_reason(gen.tokens.len(), max_tokens),
             });
         }
         Ok(results)
@@ -256,8 +270,9 @@ pub async fn completions(
                 .into_iter()
                 .enumerate()
                 .map(|(i, r)| {
-                    total_p += r.prompt_tokens;
-                    total_c += r.completion_tokens;
+                    log_stats(&format!("completion[{i}]"), &r.stats);
+                    total_p += r.stats.prompt_tokens;
+                    total_c += r.stats.completion_tokens;
                     CompletionChoice { index: i, text: r.text, finish_reason: r.finish_reason }
                 })
                 .collect();
