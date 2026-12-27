@@ -9,10 +9,14 @@
 //! - `GET  /v1/models`
 //! - `POST /v1/chat/completions`
 //! - `POST /v1/completions`
+//! - `POST /v1/embeddings`
+//! - `GET  /health` — liveness probe
+//! - `GET  /metrics` — Prometheus text exposition
 //!
 //! The engine is single-flight (one generation at a time); requests serialise
 //! on a mutex and run on a blocking thread so the async runtime stays free.
 
+mod metrics;
 mod openai;
 mod server;
 mod stream;
@@ -131,6 +135,7 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
             max_tokens: args.max_tokens,
         },
         created: server::now(),
+        metrics: Arc::new(metrics::Metrics::new()),
     };
 
     let app = axum::Router::new()
@@ -138,6 +143,12 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
         .route("/v1/chat/completions", axum::routing::post(server::chat_completions))
         .route("/v1/completions", axum::routing::post(server::completions))
         .route("/v1/embeddings", axum::routing::post(server::embeddings))
+        .route("/health", axum::routing::get(server::health))
+        .route("/metrics", axum::routing::get(server::metrics_page))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            server::metrics_middleware,
+        ))
         .with_state(state);
 
     let addr = format!("{}:{}", args.host, args.port);

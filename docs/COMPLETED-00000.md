@@ -400,3 +400,27 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   replacement for a trained embedding model. Verified: 30 core + 30 server tests; live —
   norm exactly 1.0, dim 2560, `dimensions:64` → 64 dims, base64/oversize-dims → 400,
   identical inputs → bit-identical vectors.
+
+### T-025 · /health + /metrics (Prometheus)
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** Operational endpoints: liveness probe and Prometheus metrics.
+- **Description:** Add `GET /health` (liveness: the server only binds once the model
+  loaded, so "port answering" is the health signal; body reports status + model) and
+  `GET /metrics` (Prometheus text exposition, `text/plain; version=0.0.4`): requests per
+  traffic endpoint, errors by class (4xx/5xx), prompt/completion token counters, an
+  in-flight gauge, and uptime.
+- **Completed:** 2026-12-26
+- **Notes:** New `metrics` module: `Metrics` (lock-free atomics; RAII `InFlight` gauge
+  guard) + `Endpoint::from_path`; counting via an axum `from_fn_with_state` middleware
+  (ops endpoints — /health, /metrics, /v1/models — are deliberately not traffic); token
+  counters wired into all five generation paths (chat/completions × streaming/non-
+  streaming, embeddings — the echo'd prompt is *not* counted as generated tokens).
+  **Decisions:** mid-stream generation errors surface as SSE events, not status flips,
+  so they're logged but not counted in errors_total (documented in the middleware);
+  no histogram/latency buckets — single-flight engine, per-request logs already carry
+  prefill/decode tps. Verified: 32 server tests (2 new); live — /health ok; after
+  1 chat + 1 completions + 1 embeddings + one 400: requests 2/1/1, client errors 1,
+  prompt tokens 16, completion tokens 6, in_flight back to 0; correct content-type.

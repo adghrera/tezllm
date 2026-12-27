@@ -22,6 +22,7 @@ use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use tezllm_core::chat::{self, Message};
 use tezllm_core::{Engine, GenParams, GenStats, TokenLogprob, Tokenizer};
 
+use crate::metrics::{Endpoint, Metrics};
 use crate::openai::*;
 use crate::stream::{StreamingDecoder, StopFilter};
 
@@ -39,6 +40,8 @@ pub struct AppState {
     /// Defaults used when a request omits a sampling field.
     pub defaults: GenParams,
     pub created: i64,
+    /// Prometheus-style counters/gauges (see [`crate::metrics`]).
+    pub metrics: Arc<Metrics>,
 }
 
 /// Unix seconds.
@@ -246,6 +249,54 @@ pub async fn models(State(state): State<AppState>) -> Json<ModelList> {
     })
 }
 
+/// `GET /health` — liveness probe. The server only binds once the model has
+/// loaded, so "port answering" *is* the health signal; the body reports the
+/// loaded model for convenience.
+pub async fn health(State(state): State<AppState>) -> Response {
+    Json(serde_json::json!({
+        "status": "ok",
+        "model": state.model_alias,
+    }))
+    .into_response()
+}
+
+/// `GET /metrics` — Prometheus text exposition of [`Metrics`].
+pub async fn metrics_page(State(state): State<AppState>) -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        state.metrics.render(),
+    )
+        .into_response()
+}
+
+/// Count traffic-endpoint requests and error classes; raise/lower the
+/// in-flight gauge for the duration of the request. Ops endpoints
+/// (`/health`, `/metrics`, `/v1/models`) are not counted.
+///
+/// Note: for streaming responses the status is 200 when the SSE stream
+/// *starts*; a generation error mid-stream surfaces as an SSE error event
+/// (and is logged) rather than flipping the HTTP status, so it is not
+/// counted here.
+pub async fn metrics_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(ep) = Endpoint::from_path(req.uri().path()) else {
+        return next.run(req).await;
+    };
+    state.metrics.request(ep);
+    let _guard = state.metrics.enter();
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if status.is_client_error() {
+        state.metrics.client_error();
+    } else if status.is_server_error() {
+        state.metrics.server_error();
+    }
+    resp
+}
+
 /// `POST /v1/chat/completions` — stateless chat (full history each request).
 pub async fn chat_completions(
     State(state): State<AppState>,
@@ -349,6 +400,7 @@ pub async fn chat_completions(
                     }
                 })
                 .collect();
+            state.metrics.tokens(total_p, total_c);
             Json(ChatCompletionResponse {
                 id: gen_id("chatcmpl"),
                 object: "chat.completion",
@@ -476,6 +528,7 @@ fn chat_completions_stream(
         )));
         let _ = tx.blocking_send(StreamEvent::Done);
         log_stats("chat(stream)", &stats);
+        st.metrics.tokens(stats.prompt_tokens, stats.completion_tokens);
     });
 
     // Keep the generation task observable (log panics / join failures) without
@@ -602,6 +655,7 @@ fn completions_stream(
         )));
         let _ = tx.blocking_send(StreamEvent::Done);
         log_stats("completion(stream)", &stats);
+        st.metrics.tokens(stats.prompt_tokens, stats.completion_tokens);
     });
 
     // Keep the generation task observable (log panics / join failures) without
@@ -703,11 +757,14 @@ pub async fn completions(
         Ok(Ok(results)) => {
             let mut total_p = 0;
             let mut total_c = 0;
+            // Raw generated tokens (excl. echoed prompt) for metrics.
+            let mut raw_c = 0;
             let choices: Vec<CompletionChoice> = results
                 .into_iter()
                 .map(|r| {
                     log_stats(&format!("completion[{}]", r.index), &r.stats);
                     total_p += r.stats.prompt_tokens;
+                    raw_c += r.stats.completion_tokens;
                     // With `echo`, the echoed prompt counts toward
                     // completion_tokens (OpenAI semantics).
                     total_c += r.stats.completion_tokens + if echo { r.stats.prompt_tokens } else { 0 };
@@ -719,6 +776,7 @@ pub async fn completions(
                     }
                 })
                 .collect();
+            state.metrics.tokens(total_p, raw_c);
             Json(CompletionResponse {
                 id: gen_id("cmpl"),
                 object: "text_completion",
@@ -819,6 +877,7 @@ pub async fn embeddings(
     match handle.await {
         Ok(Ok((data, total_tokens))) => {
             eprintln!("embeddings: {} input(s), {} tokens", data.len(), total_tokens);
+            state.metrics.tokens(total_tokens, 0);
             Json(EmbeddingResponse {
                 object: "list",
                 data,
