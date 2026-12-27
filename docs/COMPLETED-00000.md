@@ -229,3 +229,27 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   unit test (now asserts a request override is honoured and the default kept when absent).
   Verified: 27/27 server tests pass; a live `/v1/chat/completions` request with `"top_k":5` returns
   a valid completion, and the server log shows the per-turn prefill/decode speed lines.
+
+### T-017 · Sampling penalties (repetition / frequency / presence)
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** Support the three standard sampling penalties end-to-end.
+- **Description:** The sampler only did temperature/top-k/top-p. Add llama.cpp-style
+  `repetition_penalty` (multiplicative, once per distinct context token), OpenAI
+  `frequency_penalty` (additive, scaled by count in the completion) and OpenAI
+  `presence_penalty` (additive, flat per distinct completion token) to `GenParams`, the
+  engine decode loop, the CLI (`--repeat-penalty/--freq-penalty/--presence-penalty`) and the
+  HTTP API (`repetition_penalty/frequency_penalty/presence_penalty` on both endpoints).
+- **Completed:** 2026-12-26
+- **Notes:** New `sampler::apply_penalties(logits, params, prompt, generated)` applied in
+  `decode_until_stop` before sampling (works for greedy too; penalties may flip the argmax).
+  **Semantic decisions:** repetition penalty covers the full context (prompt + conversation
+  history for chat turns) and hits each distinct token once; frequency/presence follow OpenAI
+  and count only *generated* tokens. Out-of-range token ids are ignored. `build_params` was
+  refactored from 6 positional args to a `ParamOverrides` struct (8+ overrides would be
+  error-prone). Verified: 5 new unit tests (noop default, multiplicative repetition, count-
+  scaled frequency, flat presence, combination + range guard); 25 core + 27 server tests pass;
+  CLI A/B at temp 1.0 seed 7 shows the penalty visibly changing sampling; a live API request
+  with all three penalties returns a valid completion with per-turn speed logging.

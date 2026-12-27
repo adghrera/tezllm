@@ -86,6 +86,15 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<usize>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// llama.cpp-style repetition penalty (1.0 = disabled).
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    /// OpenAI frequency penalty, scaled by token count (0.0 = disabled).
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    /// OpenAI presence penalty, flat per token (0.0 = disabled).
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
     #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<usize>,
     #[serde(default)]
@@ -214,6 +223,15 @@ pub struct CompletionRequest {
     pub top_k: Option<usize>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// llama.cpp-style repetition penalty (1.0 = disabled).
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    /// OpenAI frequency penalty, scaled by token count (0.0 = disabled).
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    /// OpenAI presence penalty, flat per token (0.0 = disabled).
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
     #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<usize>,
     #[serde(default)]

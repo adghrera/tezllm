@@ -54,6 +54,7 @@ fn greedy(max_tokens: usize) -> GenParams {
         top_p: 1.0,
         seed: 0x5EED,
         max_tokens,
+        ..Default::default()
     }
 }
 

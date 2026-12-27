@@ -11,13 +11,31 @@ pub struct GenParams {
     pub top_k: usize,
     /// Nucleus threshold in `(0, 1]`. `1.0` disables top-p.
     pub top_p: f32,
+    /// llama.cpp-style repetition penalty (multiplicative on the logit):
+    /// `logit > 0 → logit / rp`, `logit < 0 → logit * rp`. `1.0` disables.
+    pub repetition_penalty: f32,
+    /// OpenAI frequency penalty (additive, scaled by the token's count in the
+    /// context): `logit -= fp * count`. `0.0` disables.
+    pub frequency_penalty: f32,
+    /// OpenAI presence penalty (additive, flat per distinct token):
+    /// `logit -= pp`. `0.0` disables.
+    pub presence_penalty: f32,
     pub seed: u64,
     pub max_tokens: usize,
 }
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { temperature: 0.6, top_k: 20, top_p: 0.95, seed: 0x5eed, max_tokens: 256 }
+        Self {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            seed: 0x5eed,
+            max_tokens: 256,
+        }
     }
 }
 
@@ -115,6 +133,62 @@ impl Sampler {
     }
 }
 
+/// Apply repetition / frequency / presence penalties to `logits` in place,
+/// before sampling. All three are no-ops at their default values, so the
+/// fast path is a single comparison chain.
+///
+/// Semantics (matching the tools clients come from):
+/// - `repetition_penalty` (llama.cpp extension): *multiplicative*, applied
+///   once per distinct token in the full context (prompt + generated):
+///   `l > 0 → l / rp`, `l < 0 → l * rp`. `1.0` disables it.
+/// - `frequency_penalty` (OpenAI): *additive*, scaled by the token's count
+///   in the generated tokens: `l -= fp * count`. `0.0` disables it.
+/// - `presence_penalty` (OpenAI): *additive*, flat per distinct generated
+///   token: `l -= pp`. `0.0` disables it.
+///
+/// `prompt` is the prompt token ids, `generated` the tokens produced so far
+/// (both may be empty). Token ids outside `[0, logits.len())` are ignored.
+pub fn apply_penalties(logits: &mut [f32], p: &GenParams, prompt: &[i32], generated: &[i32]) {
+    let rp = p.repetition_penalty;
+    let fp = p.frequency_penalty;
+    let pp = p.presence_penalty;
+    if rp == 1.0 && fp == 0.0 && pp == 0.0 {
+        return; // no penalties configured
+    }
+
+    // Repetition penalty: multiplicative, once per distinct context token.
+    if rp != 1.0 {
+        let mut seen = std::collections::HashSet::new();
+        for &id in prompt.iter().chain(generated.iter()) {
+            if id >= 0 && seen.insert(id) {
+                if let Some(slot) = logits.get_mut(id as usize) {
+                    *slot = if *slot > 0.0 { *slot / rp } else { *slot * rp };
+                }
+            }
+        }
+    }
+
+    // Frequency + presence penalties: over generated tokens only (OpenAI).
+    if fp != 0.0 || pp != 0.0 {
+        let mut counts: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+        for &id in generated {
+            if id >= 0 {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        for (&id, &count) in &counts {
+            if let Some(slot) = logits.get_mut(id as usize) {
+                if fp != 0.0 {
+                    *slot -= fp * count as f32;
+                }
+                if pp != 0.0 {
+                    *slot -= pp;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +252,62 @@ mod tests {
             let t = s.sample(&logits, &p);
             assert!(matches!(t, 1 | 3 | 4), "sampled id {t} outside top-k");
         }
+    }
+
+    #[test]
+    fn penalties_default_is_noop() {
+        let mut logits = vec![1.0f32, -2.0, 3.0];
+        let before = logits.clone();
+        let p = GenParams::default();
+        apply_penalties(&mut logits, &p, &[0, 1], &[2]);
+        assert_eq!(logits, before);
+    }
+
+    #[test]
+    fn repetition_penalty_is_multiplicative_per_distinct_token() {
+        // rp=2: positive logits halved, negative doubled; prompt and generated
+        // both count; a repeated id is only penalized once.
+        let mut logits = vec![4.0f32, -4.0, 8.0];
+        let p = GenParams { repetition_penalty: 2.0, ..Default::default() };
+        apply_penalties(&mut logits, &p, &[0, 0], &[1]);
+        assert_eq!(logits[0], 2.0); // 4 / 2 (id 0 appeared twice, penalized once)
+        assert_eq!(logits[1], -8.0); // -4 * 2
+        assert_eq!(logits[2], 8.0); // untouched
+    }
+
+    #[test]
+    fn frequency_penalty_scales_by_count() {
+        // fp=0.5, id 1 generated twice => -1.0; id 2 once => -0.5.
+        let mut logits = vec![0.0f32, 0.0, 0.0, 0.0];
+        let p = GenParams { frequency_penalty: 0.5, ..Default::default() };
+        apply_penalties(&mut logits, &p, &[3], &[1, 1, 2]);
+        assert_eq!(logits[1], -1.0);
+        assert_eq!(logits[2], -0.5);
+        assert_eq!(logits[0], 0.0);
+        assert_eq!(logits[3], 0.0); // prompt tokens do not count for frequency
+    }
+
+    #[test]
+    fn presence_penalty_is_flat_per_token() {
+        let mut logits = vec![0.0f32, 0.0];
+        let p = GenParams { presence_penalty: 1.5, ..Default::default() };
+        apply_penalties(&mut logits, &p, &[], &[1, 1, 1]);
+        assert_eq!(logits[1], -1.5); // flat, not scaled by count
+        assert_eq!(logits[0], 0.0);
+    }
+
+    #[test]
+    fn penalties_combine_and_ignore_out_of_range_ids() {
+        let mut logits = vec![2.0f32, -2.0];
+        let p = GenParams {
+            repetition_penalty: 2.0,
+            frequency_penalty: 0.5,
+            presence_penalty: 0.5,
+            ..Default::default()
+        };
+        // id 5 is out of range for a 2-element logits vector: ignored.
+        apply_penalties(&mut logits, &p, &[5], &[1, 5]);
+        assert_eq!(logits[0], 2.0); // untouched
+        assert_eq!(logits[1], -2.0 * 2.0 - 0.5 - 0.5); // rp, then fp*1, then pp
     }
 }

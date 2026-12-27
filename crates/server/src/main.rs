@@ -60,6 +60,15 @@ struct Args {
     top_k: usize,
     #[arg(long, default_value_t = 0.95)]
     top_p: f32,
+    /// llama.cpp-style repetition penalty (1.0 = disabled).
+    #[arg(long, default_value_t = 1.0)]
+    repeat_penalty: f32,
+    /// OpenAI frequency penalty, scaled by token count (0.0 = disabled).
+    #[arg(long, default_value_t = 0.0)]
+    freq_penalty: f32,
+    /// OpenAI presence penalty, flat per token (0.0 = disabled).
+    #[arg(long, default_value_t = 0.0)]
+    presence_penalty: f32,
     #[arg(long, default_value_t = 0x5EED)]
     seed: u64,
 }
@@ -108,6 +117,9 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
             temperature: args.temp,
             top_k: args.top_k,
             top_p: args.top_p,
+            repetition_penalty: args.repeat_penalty,
+            frequency_penalty: args.freq_penalty,
+            presence_penalty: args.presence_penalty,
             seed: args.seed,
             max_tokens: args.max_tokens,
         },

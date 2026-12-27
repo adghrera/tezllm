@@ -29,7 +29,7 @@ use crate::chat;
 use crate::config::Qwen3Config;
 use crate::cpu::CpuBackend;
 use crate::kv_cache::KvCache;
-use crate::sampler::{GenParams, Sampler};
+use crate::sampler::{apply_penalties, GenParams, Sampler};
 use crate::weights::Weights;
 use crate::{bytes_to_f32s, CoreError, Result};
 
@@ -369,7 +369,7 @@ impl Engine {
 
         let mut out: Vec<i32> = Vec::new();
         let t_decode = Instant::now();
-        self.decode_until_stop(logits, n, params, stop, &mut out, &mut |tok| on_token(tok))?;
+        self.decode_until_stop(logits, n, params, prompt, stop, &mut out, &mut |tok| on_token(tok))?;
         let decode_secs = t_decode.elapsed().as_secs_f64();
 
         let completion_tokens = out.len();
@@ -389,8 +389,10 @@ impl Engine {
     /// ends up containing exactly the tokens appended to `out` (at
     /// positions `pos`, `pos+1`, ...). `logits` must be the logits produced
     /// by the token at position `pos - 1` (or the prefill's last token).
-    /// `on_token` is invoked for each accepted token (streaming hook); if it
-    /// returns `false`, decoding stops before that token is forwarded.
+    /// `prompt` is the full context (prompt + any prior conversation) used
+    /// by the repetition penalty; `on_token` is invoked for each accepted
+    /// token (streaming hook); if it returns `false`, decoding stops before
+    /// that token is forwarded.
     ///
     /// The sampler is re-seeded from `params.seed` on every call, so each
     /// generation is reproducible for a fixed seed.
@@ -399,13 +401,15 @@ impl Engine {
         mut logits: Option<Vec<f32>>,
         mut pos: usize,
         params: &GenParams,
+        prompt: &[i32],
         stop: &[i32],
         out: &mut Vec<i32>,
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<()> {
         let mut sampler = Sampler::new(params.seed);
         while out.len() < params.max_tokens {
-            let lg = logits.take().ok_or_else(|| CoreError::Config("missing logits".into()))?;
+            let mut lg = logits.take().ok_or_else(|| CoreError::Config("missing logits".into()))?;
+            apply_penalties(&mut lg, params, prompt, out);
             let next = sampler.sample(&lg, params);
             if stop.contains(&next) {
                 break;
@@ -573,7 +577,7 @@ impl ChatSession {
         let mut out: Vec<i32> = Vec::new();
         let t_decode = Instant::now();
         self.engine
-            .decode_until_stop(logits, pos, params, &stop, &mut out, &mut |_: i32| true)?;
+            .decode_until_stop(logits, pos, params, &all, &stop, &mut out, &mut |_: i32| true)?;
         let decode_secs = t_decode.elapsed().as_secs_f64();
         self.fed.extend_from_slice(&out);
 

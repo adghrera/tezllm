@@ -58,6 +58,18 @@ enum Cmd {
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
 
+        /// llama.cpp-style repetition penalty (1.0 = disabled).
+        #[arg(long, default_value_t = 1.0)]
+        repeat_penalty: f32,
+
+        /// OpenAI frequency penalty, scaled by token count (0.0 = disabled).
+        #[arg(long, default_value_t = 0.0)]
+        freq_penalty: f32,
+
+        /// OpenAI presence penalty, flat per token (0.0 = disabled).
+        #[arg(long, default_value_t = 0.0)]
+        presence_penalty: f32,
+
         /// RNG seed (same seed + prompt => same output).
         #[arg(long, default_value_t = 0x5EED)]
         seed: u64,
@@ -132,11 +144,27 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             temp,
             top_k,
             top_p,
+            repeat_penalty,
+            freq_penalty,
+            presence_penalty,
             seed,
             ctx,
             device,
         } => run_model(
-            model, prompt, chat, system, max_tokens, temp, top_k, top_p, seed, ctx, device,
+            model,
+            prompt,
+            chat,
+            system,
+            max_tokens,
+            temp,
+            top_k,
+            top_p,
+            repeat_penalty,
+            freq_penalty,
+            presence_penalty,
+            seed,
+            ctx,
+            device,
         ),
         Cmd::Bench {
             model,
@@ -164,6 +192,9 @@ fn run_model(
     temp: f32,
     top_k: usize,
     top_p: f32,
+    repeat_penalty: f32,
+    freq_penalty: f32,
+    presence_penalty: f32,
     seed: u64,
     ctx: usize,
     device: String,
@@ -172,6 +203,9 @@ fn run_model(
         temperature: temp,
         top_k,
         top_p,
+        repetition_penalty: repeat_penalty,
+        frequency_penalty: freq_penalty,
+        presence_penalty,
         seed,
         max_tokens,
     };
@@ -327,6 +361,7 @@ fn run_bench(
         top_p: 1.0,
         seed: 0x5EED,
         max_tokens,
+        ..Default::default()
     };
 
     // Base prompt (encoded once); cycled to synthesize longer prefill prompts.

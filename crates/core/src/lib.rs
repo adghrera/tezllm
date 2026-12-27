@@ -24,7 +24,7 @@ pub mod weights;
 pub use backend::{Backend, BackendKind};
 pub use config::Qwen3Config;
 pub use engine::{ChatReply, ChatSession, Engine, GenOutput, GenStats};
-pub use sampler::{GenParams, Sampler};
+pub use sampler::{apply_penalties, GenParams, Sampler};
 pub use tezllm_tokenizer::Tokenizer;
 
 use tezllm_gguf::GgufError;

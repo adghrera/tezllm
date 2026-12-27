@@ -93,22 +93,33 @@ pub fn map_messages(msgs: &[ChatMessage]) -> Result<(Option<String>, Vec<Message
     Ok((system, out))
 }
 
-/// Build `GenParams` from request overrides + server defaults. `top_k` is a
-/// non-OpenAI extension ( honoured by most clients, e.g. llama.cpp / vLLM ).
-pub fn build_params(
-    defaults: &GenParams,
-    temperature: Option<f32>,
-    top_k: Option<usize>,
-    top_p: Option<f32>,
-    max_tokens: Option<usize>,
-    seed: Option<u64>,
-) -> GenParams {
+/// Sampling-parameter overrides carried by an API request (all optional;
+/// absent fields fall back to the server defaults).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ParamOverrides {
+    pub temperature: Option<f32>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub max_tokens: Option<usize>,
+    pub seed: Option<u64>,
+}
+
+/// Build `GenParams` from request overrides + server defaults. `top_k` and the
+/// penalty knobs are non-OpenAI extensions (honoured by most clients, e.g.
+/// llama.cpp / vLLM).
+pub fn build_params(defaults: &GenParams, o: &ParamOverrides) -> GenParams {
     GenParams {
-        temperature: temperature.unwrap_or(defaults.temperature),
-        top_k: top_k.unwrap_or(defaults.top_k),
-        top_p: top_p.unwrap_or(defaults.top_p),
-        seed: seed.unwrap_or(defaults.seed),
-        max_tokens: max_tokens.unwrap_or(defaults.max_tokens),
+        temperature: o.temperature.unwrap_or(defaults.temperature),
+        top_k: o.top_k.unwrap_or(defaults.top_k),
+        top_p: o.top_p.unwrap_or(defaults.top_p),
+        repetition_penalty: o.repetition_penalty.unwrap_or(defaults.repetition_penalty),
+        frequency_penalty: o.frequency_penalty.unwrap_or(defaults.frequency_penalty),
+        presence_penalty: o.presence_penalty.unwrap_or(defaults.presence_penalty),
+        seed: o.seed.unwrap_or(defaults.seed),
+        max_tokens: o.max_tokens.unwrap_or(defaults.max_tokens),
     }
 }
 
@@ -200,8 +211,19 @@ pub async fn chat_completions(
                 return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), SERVER)
             }
         };
-    let params =
-        build_params(&state.defaults, req.temperature, req.top_k, req.top_p, req.max_tokens, req.seed);
+    let params = build_params(
+        &state.defaults,
+        &ParamOverrides {
+            temperature: req.temperature,
+            top_k: req.top_k,
+            top_p: req.top_p,
+            repetition_penalty: req.repetition_penalty,
+            frequency_penalty: req.frequency_penalty,
+            presence_penalty: req.presence_penalty,
+            max_tokens: req.max_tokens,
+            seed: req.seed,
+        },
+    );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
 
@@ -407,8 +429,19 @@ pub async fn completions(
     if prompts.is_empty() {
         return error(StatusCode::BAD_REQUEST, "prompt must not be empty", INVALID);
     }
-    let params =
-        build_params(&state.defaults, req.temperature, req.top_k, req.top_p, req.max_tokens, req.seed);
+    let params = build_params(
+        &state.defaults,
+        &ParamOverrides {
+            temperature: req.temperature,
+            top_k: req.top_k,
+            top_p: req.top_p,
+            repetition_penalty: req.repetition_penalty,
+            frequency_penalty: req.frequency_penalty,
+            presence_penalty: req.presence_penalty,
+            max_tokens: req.max_tokens,
+            seed: req.seed,
+        },
+    );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
 
@@ -505,15 +538,36 @@ mod tests {
 
     #[test]
     fn build_params_overrides_and_defaults() {
-        let d = GenParams { temperature: 0.6, top_k: 20, top_p: 0.95, seed: 7, max_tokens: 256 };
-        let p = build_params(&d, Some(0.0), Some(50), None, Some(64), Some(99));
+        let d = GenParams {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            seed: 7,
+            max_tokens: 256,
+        };
+        let o = ParamOverrides {
+            temperature: Some(0.0),
+            top_k: Some(50),
+            repetition_penalty: Some(1.2),
+            frequency_penalty: Some(0.3),
+            max_tokens: Some(64),
+            seed: Some(99),
+            ..Default::default()
+        };
+        let p = build_params(&d, &o);
         assert_eq!(p.temperature, 0.0);
         assert_eq!(p.top_k, 50); // request override honoured
         assert_eq!(p.top_p, 0.95); // default kept
+        assert_eq!(p.repetition_penalty, 1.2);
+        assert_eq!(p.frequency_penalty, 0.3);
+        assert_eq!(p.presence_penalty, 0.0); // default kept
         assert_eq!(p.max_tokens, 64);
         assert_eq!(p.seed, 99);
 
-        let p2 = build_params(&d, None, None, None, None, None);
+        let p2 = build_params(&d, &ParamOverrides::default());
         assert_eq!(p2.temperature, 0.6);
         assert_eq!(p2.top_k, 20); // default kept when absent
         assert_eq!(p2.max_tokens, 256);
