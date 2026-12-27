@@ -997,7 +997,7 @@ mod tests {
         let got = bytes_to_f32s(&ybuf.download().unwrap());
         assert_eq!(got.len(), total_rows);
 
-        for (gi, &(dtype, rows)) in groups.iter().enumerate() {
+        for (gi, &(dtype, _)) in groups.iter().enumerate() {
             let slice = &got[row_cum[gi] as usize..row_cum[gi + 1] as usize];
             for (i, (g, e)) in slice.iter().zip(expected[gi].iter()).enumerate() {
                 if !e.is_finite() {
