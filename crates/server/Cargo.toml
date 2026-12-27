@@ -4,6 +4,10 @@ description = "OpenAI-compatible HTTP serving API for tezllm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "tezllm-server"

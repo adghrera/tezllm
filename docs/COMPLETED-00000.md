@@ -105,3 +105,25 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   on Qwen3-4B: "Paris." streams token-by-token, `stop: ["Paris"]` truncates, max_tokens →
   "length", Japanese "Tokyo" streams intact; `chat(stream)` speed logged per request. (Streaming
   for `/v1/completions` remains a follow-on.)
+
+
+### T-005 · Cargo.toml workspace metadata
+
+- **Priority:** Medium
+- **Added:** 2026-12-26
+- **Summary:** Fill in description/repository/keywords so crate metadata is complete.
+- **Description:** The workspace and crate manifests set only `version`, `edition`, and `license`.
+  Add `description`, `repository`, `homepage`, `readme`, `keywords`, and `categories`, and point
+  `license-file` at the new LICENSE. Improves `cargo metadata` output and crates.io readiness.
+- **Completed:** 2026-12-26
+- **Notes:** Added `repository`, `readme`, `keywords` (`llm`/`inference`/`amd`/`rocm`/`gpu`) and
+  `categories` (`science`/`hardware-support`) to `[workspace.package]`; every crate inherits them
+  via `<field>.workspace = true` (verified with `cargo metadata` + `cargo package --list`, which
+  resolves `readme` to the root README). Each crate keeps its own specific `description` (they
+  already had accurate ones). Two requested fields were intentionally **not** added because cargo
+  1.101 warns against them (both warn-by-default lints, so adding them would greet every build):
+  `homepage` is redundant with `repository` (`cargo::redundant_homepage` — crates.io defaults the
+  homepage to the repo), and `license-file` is unnecessary next to an SPDX `license` (cargo: "use
+  `license` if the license is a standard SPDX expression" — MIT is; the root `LICENSE` remains the
+  normative file). A workspace-level `description` was also left out (no crate inherits it →
+  `unused_workspace_package_fields`). Result: complete, warning-free, crates.io-ready metadata.

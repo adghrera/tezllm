@@ -16,15 +16,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 
 ## Medium priority
 
-### T-005 · Cargo.toml workspace metadata
-
-- **Priority:** Medium
-- **Added:** 2026-12-26
-- **Summary:** Fill in description/repository/keywords so crate metadata is complete.
-- **Description:** The workspace and crate manifests set only `version`, `edition`, and `license`.
-  Add `description`, `repository`, `homepage`, `readme`, `keywords`, and `categories`, and point
-  `license-file` at the new LICENSE. Improves `cargo metadata` output and crates.io readiness.
-
 ### T-006 · CI pipeline (build + test)
 
 - **Priority:** Medium

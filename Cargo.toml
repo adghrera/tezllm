@@ -6,6 +6,10 @@ members = ["crates/gguf", "crates/tokenizer", "crates/hip", "crates/core", "crat
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/adghrera/tezllm"
+readme = "README.md"
+keywords = ["llm", "inference", "amd", "rocm", "gpu"]
+categories = ["science", "hardware-support"]
 
 [workspace.dependencies]
 tezllm-gguf = { path = "crates/gguf" }
