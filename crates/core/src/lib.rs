@@ -18,6 +18,7 @@ pub mod config;
 pub mod cpu;
 pub mod engine;
 pub mod kv_cache;
+pub mod qwen4;
 pub mod qwen4_config;
 pub mod sampler;
 pub mod weights;

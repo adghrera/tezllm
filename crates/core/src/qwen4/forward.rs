@@ -1,0 +1,868 @@
+//! Qwen4-35B (`qwen4exp`) CPU reference forward pass.
+//!
+//! A direct, correct-by-construction port of llama.cpp's `qwen4exp.cpp` graph,
+//! validated stage-by-stage against the oracle dumps (`/tmp/opencode/q4_dumps`).
+//!
+//! Layout conventions (chosen to match ggml's column-major dumps byte-for-byte):
+//! - A per-token activation of logical shape `[dim, ...]` is a flat `Vec<f32>`
+//!   with the *last* logical dim contiguous (ggml `ne0` fastest). For a 2-D
+//!   `[dim, 1]` that is just `[dim]`. For a 3-D `[dim, heads]` it is
+//!   `[heads][dim]` (head-major). Multi-token tensors concatenate tokens in
+//!   order, which is exactly ggml's column-major layout for `[dim, n_tokens]`.
+//! - The hyper-connection residual `res_hc` is `[n_embd, hc]` per token, stored
+//!   stream-major: stream `c` occupies `[c*n_embd, (c+1)*n_embd)`.
+//!
+//! Processing is strictly sequential (one token at a time); causal attention,
+//! the SSM recurrence and the convolutions all reduce to this, so a single pass
+//! over a prompt is identical to llama.cpp's batched prefill.
+
+use std::collections::HashMap;
+
+use crate::qwen4::weights::{HostTensor, Qwen4Weights};
+use crate::qwen4_config::Qwen4Config;
+use crate::{CoreError, Result};
+
+// ---------------------------------------------------------------------------
+// math helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0f32 / (1.0f32 + (-x).exp())
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+#[inline]
+fn softplus(x: f32) -> f32 {
+    // ggml_softplus: log1p(exp(x)) with the x>20 passthrough
+    if x > 20.0 {
+        x
+    } else {
+        (1.0f32 + x.exp()).ln()
+    }
+}
+
+/// RMSNorm over the whole slice (one "stream" / head), ggml_rms_norm: the sum
+/// of squares accumulates in f64 (ggml_float), then `x * rsqrt(mean + eps)`.
+fn rms_norm(x: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len();
+    let mut sum = 0.0f64;
+    for &v in x {
+        sum += (v * v) as f64;
+    }
+    let mean = sum / n as f64;
+    let scale = 1.0f32 / (((mean + eps as f64) as f32).sqrt());
+    x.iter().map(|&v| v * scale).collect()
+}
+
+/// In-place RMSNorm over `n`-sized blocks (one per head / stream).
+fn rms_norm_blocks(x: &mut [f32], n: usize, eps: f32) {
+    for block in x.chunks_mut(n) {
+        let mut sum = 0.0f64;
+        for &v in block.iter() {
+            sum += (v * v) as f64;
+        }
+        let mean = sum / n as f64;
+        let scale = 1.0f32 / (((mean + eps as f64) as f32).sqrt());
+        for v in block.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
+
+fn softmax(x: &[f32]) -> Vec<f32> {
+    let max = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut out: Vec<f32> = x.iter().map(|&v| (v - max).exp()).collect();
+    let sum: f32 = out.iter().sum();
+    for v in out.iter_mut() {
+        *v /= sum;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// dump sink (oracle comparison)
+// ---------------------------------------------------------------------------
+
+/// Collects named per-token activation blocks for comparison against the
+/// oracle dumps. Each `dump` appends one token's flat block; the accumulated
+/// Vec is the full token-major tensor (matches ggml column-major bytes).
+#[derive(Default)]
+pub struct DumpSink {
+    pub data: HashMap<String, Vec<f32>>,
+}
+
+impl DumpSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[inline]
+    pub fn dump(&mut self, name: &str, block: &[f32]) {
+        self.data.entry(name.to_string()).or_default().extend_from_slice(block);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// decode state
+// ---------------------------------------------------------------------------
+
+/// Recurrent / cache state carried across tokens.
+pub struct Qwen4State {
+    pub max_seq: usize,
+    /// KV cache, one `[max_seq][kv_dim]` per full-attn layer (K then V stored
+    /// separately). Indexed by full-attn slot.
+    pub k_cache: Vec<Vec<f32>>,
+    pub v_cache: Vec<Vec<f32>>,
+    /// GDN state, one `[n_v_heads * head_dim * head_dim]` (transposed M) per
+    /// SSM layer.
+    pub ssm_state: Vec<Vec<f32>>,
+    /// Conv1d history, one `[(d_conv-1) * conv_channels]` per SSM layer.
+    pub conv_state: Vec<Vec<f32>>,
+    /// PLE dilated-conv history `[(K-1)*dil * hc_dim]` (single PLE layer).
+    pub ple_conv_state: Vec<f32>,
+    /// Every token processed so far (oldest first); the PLE n-gram hash reads
+    /// the last `n_gram-1` predecessors from it.
+    pub ple_tokens: Vec<i32>,
+    /// Number of tokens processed so far (== next position).
+    pub n_tok: usize,
+}
+
+impl Qwen4State {
+    pub fn new(cfg: &Qwen4Config, max_seq: usize, n_trunk: usize) -> Self {
+        let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        // The MTP block (last of `n_layer`) is skipped, so count the layer types
+        // over the trunk only.
+        let n_full = (0..n_trunk).filter(|&i| cfg.is_full_attn(i)).count();
+        let n_ssm = n_trunk - n_full;
+        let ssm_state_len = cfg.ssm_dt_rank * cfg.ssm_state * cfg.ssm_state;
+        let conv_channels = cfg.ssm_state * cfg.ssm_groups * 2 + cfg.ssm_state * cfg.ssm_dt_rank;
+        Self {
+            max_seq,
+            k_cache: vec![vec![0.0; max_seq * kv_dim]; n_full],
+            v_cache: vec![vec![0.0; max_seq * kv_dim]; n_full],
+            ssm_state: vec![vec![0.0; ssm_state_len]; n_ssm],
+            conv_state: vec![vec![0.0; (cfg.ssm_conv_kernel - 1) * conv_channels]; n_ssm],
+            ple_conv_state: vec![0.0; (cfg.ple_conv_kernel - 1) * cfg.ple_ngram * cfg.hc_count * cfg.n_embd],
+            ple_tokens: Vec::new(),
+            n_tok: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the forward runner
+// ---------------------------------------------------------------------------
+
+pub struct Qwen4Forward {
+    pub w: Qwen4Weights,
+    pub cfg: Qwen4Config,
+    /// Number of trunk layers (excludes the MTP block).
+    pub n_trunk: usize,
+    rope_cos: Vec<Vec<f32>>,
+    rope_sin: Vec<Vec<f32>>,
+    // layer → cache slot (usize::MAX == not used)
+    pub kv_slot: Vec<usize>,
+    ssm_slot: Vec<usize>,
+    is_ple: Vec<bool>,
+}
+
+impl Qwen4Forward {
+    pub fn new(w: Qwen4Weights, cfg: Qwen4Config, n_trunk: usize) -> Result<Self> {
+        // M-RoPE (text): all position components equal, so it reduces to a
+        // standard RoPE with theta_P = pos * freq_base^(-2P/n_dims), applied
+        // NEOX-style to pairs (P, P + n_dims/2) within the first n_dims dims.
+        let n_dims = cfg.rope_dim;
+        let n_pairs = n_dims / 2;
+        let theta_scale = (cfg.rope_theta.powf(-2.0 / n_dims as f32)) as f32;
+        let mut rope_cos = Vec::new();
+        let mut rope_sin = Vec::new();
+        for pos in 0..4096usize {
+            let mut cos = vec![0.0f32; n_pairs];
+            let mut sin = vec![0.0f32; n_pairs];
+            // freq for pair p is theta_scale^p, so the angle is pos * theta_scale^p
+            let mut theta = pos as f32;
+            for p in 0..n_pairs {
+                cos[p] = theta.cos();
+                sin[p] = theta.sin();
+                theta *= theta_scale;
+            }
+            rope_cos.push(cos);
+            rope_sin.push(sin);
+        }
+
+        let mut kv_slot = vec![usize::MAX; n_trunk];
+        let mut ssm_slot = vec![usize::MAX; n_trunk];
+        let mut is_ple = vec![false; n_trunk];
+        let mut nkv = 0;
+        let mut nssm = 0;
+        for il in 0..n_trunk {
+            // Validate that each layer carries the tensors its block type needs,
+            // so a malformed/partial GGUF fails here with a clear message rather
+            // than panicking on an `unwrap` deep inside the forward pass. The
+            // required set mirrors exactly what `ssm_layer` / `attn_layer` /
+            // `ple` dereference.
+            let l = &w.layers[il];
+            let block_kind = if cfg.is_full_attn(il) { "full-attn" } else { "SSM" };
+            let need = |present: bool, what: &str| -> Result<()> {
+                if !present {
+                    return Err(CoreError::Config(format!(
+                        "blk.{il} ({block_kind}) is missing {what}"
+                    )));
+                }
+                Ok(())
+            };
+            if cfg.is_full_attn(il) {
+                need(l.attn_q.is_some(), "attn_q.weight")?;
+                need(l.attn_k.is_some(), "attn_k.weight")?;
+                need(l.attn_v.is_some(), "attn_v.weight")?;
+                need(l.attn_output.is_some(), "attn_output.weight")?;
+                kv_slot[il] = nkv;
+                nkv += 1;
+            } else {
+                need(l.attn_qkv_gate.is_some(), "attn_qkv_gate.weight")?;
+                need(l.ssm_beta_alpha.is_some(), "ssm_beta_alpha.weight")?;
+                need(l.ssm_conv1d.is_some(), "ssm_conv1d.weight")?;
+                need(l.ssm_a.is_some(), "ssm_a")?;
+                need(l.ssm_dt_bias.is_some(), "ssm_dt.bias")?;
+                need(l.ssm_norm.is_some(), "ssm_norm.weight")?;
+                need(l.ssm_out.is_some(), "ssm_out.weight")?;
+                ssm_slot[il] = nssm;
+                nssm += 1;
+            }
+            if cfg.ple_layers.contains(&(il as i32)) {
+                need(l.ple_key.is_some(), "ple_key.weight")?;
+                need(l.ple_value.is_some(), "ple_value.weight")?;
+                need(l.ple_norm_key.is_some(), "ple_norm_key.weight")?;
+                need(l.ple_norm_query.is_some(), "ple_norm_query.weight")?;
+                need(l.ple_norm_conv.is_some(), "ple_norm_conv.weight")?;
+                need(l.ple_conv1d.is_some(), "ple_conv1d.weight")?;
+                is_ple[il] = true;
+            }
+        }
+
+        Ok(Self { w, cfg, n_trunk, rope_cos, rope_sin, kv_slot, ssm_slot, is_ple })
+    }
+
+    /// Apply RoPE to the first `rope_dim` dims of one head's `head_dim` vector.
+    fn rope(&self, x: &mut [f32], pos: usize) {
+        let n_pairs = self.cfg.rope_dim / 2;
+        let cos = &self.rope_cos[pos];
+        let sin = &self.rope_sin[pos];
+        let half = n_pairs; // NEOX offset
+        for p in 0..n_pairs {
+            let x0 = x[p];
+            let x1 = x[p + half];
+            x[p] = x0 * cos[p] - x1 * sin[p];
+            x[p + half] = x0 * sin[p] + x1 * cos[p];
+        }
+    }
+
+    // --- hyper-connections -------------------------------------------------
+
+    /// `hc_mix`: grouped-RMSNorm the `[n_embd, hc]` residual, project to the
+    /// low-rank gate, and collapse the streams by their gated mean.
+    /// Returns `(mixed [n_embd], inject [hc])`.
+    fn hc_mix(
+        &self,
+        res_hc: &[f32],
+        w_norm: &[f32],
+        w_up: &HostTensor,
+        w_down_inject: &HostTensor,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        // grouped RMSNorm: per stream (n_embd dims), then * w_norm [hc*e].
+        let mut xn = res_hc.to_vec();
+        rms_norm_blocks(&mut xn, e, self.cfg.rms_eps);
+        for i in 0..xn.len() {
+            xn[i] *= w_norm[i];
+        }
+        // xn is now [hc*e] stream-major (stream c at c*e).
+        // lo_inject = w_down_inject [hc_low_rank + hc, hc*e] @ xn, scaled 1/hc.
+        let lo_inject = w_down_inject.gemv(&xn);
+        let inv_hc = 1.0 / hc as f32;
+        let n_lo = self.cfg.hc_low_rank;
+        // lo = first n_lo rows (silu), inject = last hc rows.
+        let mut lo: Vec<f32> = lo_inject[..n_lo].iter().map(|&v| silu(v * inv_hc)).collect();
+        let inject: Vec<f32> = lo_inject[n_lo..].iter().map(|&v| v * inv_hc).collect();
+        // gate = w_up [hc*e, n_lo] @ lo
+        let _ = &mut lo;
+        let gate = w_up.gemv(&lo);
+        // mixed = mean_c(xn * sigmoid(gate)), both stream-major [hc, e].
+        let mut mixed = vec![0.0f32; e];
+        for c in 0..hc {
+            for d in 0..e {
+                let g = sigmoid(gate[c * e + d]);
+                mixed[d] += xn[c * e + d] * g;
+            }
+        }
+        for v in mixed.iter_mut() {
+            *v *= inv_hc;
+        }
+        (mixed, inject)
+    }
+
+    /// `hc_combine`: `res[c] += block_out * 2*sigmoid(inject[c])`.
+    fn hc_combine(&self, res_hc: &mut [f32], block_out: &[f32], inject: &[f32]) {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        for c in 0..hc {
+            let w = 2.0 * sigmoid(inject[c]);
+            for d in 0..e {
+                res_hc[c * e + d] += block_out[d] * w;
+            }
+        }
+    }
+
+    /// Head `hc_mix`: like [`Self::hc_mix`] but with a plain `w_down` (no
+    /// inject split) and no inject output. Used for the final mixer only.
+    fn hc_mix_head(&self, res_hc: &[f32], w_norm: &[f32], w_down: &HostTensor, w_up: &HostTensor) -> Vec<f32> {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        let mut xn = res_hc.to_vec();
+        rms_norm_blocks(&mut xn, e, self.cfg.rms_eps);
+        for i in 0..xn.len() {
+            xn[i] *= w_norm[i];
+        }
+        let inv_hc = 1.0 / hc as f32;
+        // lo = silu((w_down @ xn) / hc); w_down is [hc_low_rank, hc*e]
+        let lo_raw = w_down.gemv(&xn);
+        let lo: Vec<f32> = lo_raw.iter().map(|&v| silu(v * inv_hc)).collect();
+        let gate = w_up.gemv(&lo);
+        let mut mixed = vec![0.0f32; e];
+        for c in 0..hc {
+            for d in 0..e {
+                mixed[d] += xn[c * e + d] * sigmoid(gate[c * e + d]);
+            }
+        }
+        for v in mixed.iter_mut() {
+            *v *= inv_hc;
+        }
+        mixed
+    }
+
+    // --- SSM (gated-delta) layer --------------------------------------------
+
+    /// One gated-delta (linear-attention) block. `x` is the mixed [n_embd].
+    /// Updates the per-layer conv + recurrent state in `state`.
+    fn ssm_layer(&mut self, il: usize, x: &[f32], state: &mut Qwen4State, _dump: &mut DumpSink) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let slot = self.ssm_slot[il];
+
+        let d_state = cfg.ssm_state; // 128
+        let n_k_heads = cfg.ssm_groups; // 16
+        let n_v_heads = cfg.ssm_dt_rank; // 32
+        let d_inner = n_v_heads * d_state; // 4096
+        let conv_channels = d_state * n_k_heads * 2 + d_inner; // 8192
+
+        // qkvz = attn_qkv_gate @ x  →  qkv [8192] + z [4096]
+        let qkvz = layer.attn_qkv_gate.as_ref().unwrap().gemv(x);
+        let qkv_mixed = &qkvz[..conv_channels]; // 8192
+        let z = &qkvz[conv_channels..]; // 4096
+
+        // beta / alpha from ssm_beta_alpha [64, 2048]
+        let ba = layer.ssm_beta_alpha.as_ref().unwrap().gemv(x);
+        let mut beta = vec![0.0f32; n_v_heads];
+        let mut gate = vec![0.0f32; n_v_heads];
+        for j in 0..n_v_heads {
+            beta[j] = sigmoid(ba[j]);
+            let alpha_biased = ba[n_v_heads + j] + layer.ssm_dt_bias.as_ref().unwrap()[j];
+            let a_softplus = softplus(alpha_biased);
+            gate[j] = a_softplus * layer.ssm_a.as_ref().unwrap()[j];
+        }
+
+        // depthwise causal conv (kernel K) over the conv state + current qkv
+        let k = cfg.ssm_conv_kernel;
+        let conv_w = layer.ssm_conv1d.as_ref().unwrap(); // flat [conv_channels * k], GGUF order [ch*k + kk]
+        let conv_state = &mut state.conv_state[slot];
+        let mut conv_out = vec![0.0f32; conv_channels];
+        for ch in 0..conv_channels {
+            // window: conv_state[0..k-1] then current qkv_mixed[ch]
+            let mut sum = 0.0f32;
+            for i0 in 0..k {
+                let xv = if i0 < k - 1 {
+                    conv_state[i0 * conv_channels + ch]
+                } else {
+                    qkv_mixed[ch]
+                };
+                // w[i0, ch] = conv_w[ch * k + i0]
+                sum += xv * conv_w[ch * k + i0];
+            }
+            conv_out[ch] = silu(sum);
+        }
+        // shift the conv state left (drop oldest slot), append the current qkv
+        for i in 0..k - 2 {
+            conv_state.copy_within((i + 1) * conv_channels..(i + 2) * conv_channels, i * conv_channels);
+        }
+        for ch in 0..conv_channels {
+            conv_state[(k - 2) * conv_channels + ch] = qkv_mixed[ch];
+        }
+
+        // split conv output into q / k / v heads
+        // q: channels [0, d_state*n_k_heads), k: [...], v: [2*d_state*n_k_heads, ...)
+        let q_len = d_state * n_k_heads; // 2048
+        let mut q = vec![0.0f32; q_len];
+        let mut kk = vec![0.0f32; q_len];
+        let mut v = vec![0.0f32; d_inner];
+        q.copy_from_slice(&conv_out[..q_len]);
+        kk.copy_from_slice(&conv_out[q_len..2 * q_len]);
+        v.copy_from_slice(&conv_out[2 * q_len..]);
+
+        // L2-normalize q and k per head: x / sqrt(sum(x^2) + eps)
+        let l2 = |blk: &mut [f32]| {
+            for head in blk.chunks_mut(d_state) {
+                let mut ss = 0.0f32;
+                for &val in head.iter() {
+                    ss += val * val;
+                }
+                let inv = 1.0 / (ss + cfg.rms_eps).sqrt();
+                for val in head.iter_mut() {
+                    *val *= inv;
+                }
+            }
+        };
+        l2(&mut q);
+        l2(&mut kk);
+
+        // gated-delta recurrence, one [d_state x d_state] state per v-head
+        let ssm_state = &mut state.ssm_state[slot];
+        let scale = 1.0 / (d_state as f32).sqrt();
+        let mut gdn_out = vec![0.0f32; d_inner];
+        for hv in 0..n_v_heads {
+            let qk_head = hv % n_k_heads; // q/k head for this v-head
+            let q_h = &q[qk_head * d_state..(qk_head + 1) * d_state];
+            let k_h = &kk[qk_head * d_state..(qk_head + 1) * d_state];
+            let v_h = &v[hv * d_state..(hv + 1) * d_state];
+            let block = &mut ssm_state[hv * d_state * d_state..(hv + 1) * d_state * d_state];
+            let g = gate[hv].exp();
+            // state *= exp(gate)
+            for val in block.iter_mut() {
+                *val *= g;
+            }
+            // delta[j] = (v[j] - dot(block[j,:], k)) * beta
+            let mut delta = vec![0.0f32; d_state];
+            for j in 0..d_state {
+                let mut sum = 0.0f32;
+                for i in 0..d_state {
+                    sum += block[j * d_state + i] * k_h[i];
+                }
+                delta[j] = (v_h[j] - sum) * beta[hv];
+            }
+            // block[j,:] += delta[j] * k  and  out[j] = dot(block[j,:], q) * scale
+            for j in 0..d_state {
+                let mut dot = 0.0f32;
+                for i in 0..d_state {
+                    block[j * d_state + i] += delta[j] * k_h[i];
+                    dot += block[j * d_state + i] * q_h[i];
+                }
+                gdn_out[hv * d_state + j] = dot * scale;
+            }
+        }
+
+        // gated RMSNorm: per v-head, rms_norm(out) * ssm_norm * sigmoid(z)
+        let ssm_norm = layer.ssm_norm.as_ref().unwrap();
+        let mut normed = vec![0.0f32; d_inner];
+        for hv in 0..n_v_heads {
+            let out_h = &gdn_out[hv * d_state..(hv + 1) * d_state];
+            let norm_h = rms_norm(out_h, cfg.rms_eps);
+            for d in 0..d_state {
+                normed[hv * d_state + d] = norm_h[d] * ssm_norm[d] * sigmoid(z[hv * d_state + d]);
+            }
+        }
+
+        // ssm_out @ normed → block_out [n_embd]
+        Ok(layer.ssm_out.as_ref().unwrap().gemv(&normed))
+    }
+
+    // --- full-attention layer ------------------------------------------------
+
+    /// One full-attention block (GQA + causal + RoPE + per-head sigmoid gate).
+    pub fn attn_layer(&mut self, il: usize, x: &[f32], state: &mut Qwen4State, pos: usize, dump: &mut DumpSink) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let slot = self.kv_slot[il];
+
+        let n_head = cfg.n_head; // 16
+        let n_head_kv = cfg.n_head_kv; // 2
+        let head_dim = cfg.head_dim; // 256
+        let kv_dim = n_head_kv * head_dim;
+
+        // q (gated: 2*head_dim per head), k, v
+        let q_full = layer.attn_q.as_ref().unwrap().gemv(x); // [n_head * 2 * head_dim]
+        let k_cur = layer.attn_k.as_ref().unwrap().gemv(x); // [kv_dim]
+        let v_cur = layer.attn_v.as_ref().unwrap().gemv(x); // [kv_dim]
+
+        // per-head q norm (rms over head_dim) on the query half; gate is the
+        // second half. The norm weight is shared across heads ([head_dim]).
+        let q_norm_w = layer.attn_q_norm.as_ref();
+        let mut q = vec![0.0f32; n_head * head_dim];
+        let mut gate = vec![0.0f32; n_head * head_dim];
+        for h in 0..n_head {
+            let mut q_h = rms_norm(&q_full[h * 2 * head_dim..h * 2 * head_dim + head_dim], cfg.rms_eps);
+            if let Some(w) = q_norm_w {
+                for d in 0..head_dim {
+                    q_h[d] *= w[d];
+                }
+            }
+            q[h * head_dim..(h + 1) * head_dim].copy_from_slice(&q_h);
+            gate[h * head_dim..(h + 1) * head_dim]
+                .copy_from_slice(&q_full[h * 2 * head_dim + head_dim..h * 2 * head_dim + 2 * head_dim]);
+        }
+        // per-kv-head k norm (+ shared norm weight)
+        let k_norm_w = layer.attn_k_norm.as_ref();
+        let mut k_normed = vec![0.0f32; kv_dim];
+        for hk in 0..n_head_kv {
+            let mut k_h = rms_norm(&k_cur[hk * head_dim..(hk + 1) * head_dim], cfg.rms_eps);
+            if let Some(w) = k_norm_w {
+                for d in 0..head_dim {
+                    k_h[d] *= w[d];
+                }
+            }
+            k_normed[hk * head_dim..(hk + 1) * head_dim].copy_from_slice(&k_h);
+        }
+
+        dump.dump(&format!("{il}.q_normed"), &q);
+        dump.dump(&format!("{il}.k_normed"), &k_normed);
+
+        // RoPE on q and k (first rope_dim dims, NEOX-style)
+        for h in 0..n_head {
+            self.rope(&mut q[h * head_dim..(h + 1) * head_dim], pos);
+        }
+        for hk in 0..n_head_kv {
+            self.rope(&mut k_normed[hk * head_dim..(hk + 1) * head_dim], pos);
+        }
+
+        dump.dump(&format!("{il}.q_rope"), &q);
+        dump.dump(&format!("{il}.k_rope"), &k_normed);
+        dump.dump(&format!("{il}.v"), &v_cur);
+
+        // store k/v in the cache
+        state.k_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_normed);
+        state.v_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_cur);
+
+        // causal GQA attention: q head h uses kv head h / (n_head / n_head_kv)
+        let group = n_head / n_head_kv;
+        let kq_scale = 1.0 / (head_dim as f32).sqrt();
+        let mut attn_out = vec![0.0f32; n_head * head_dim];
+        for h in 0..n_head {
+            let hk = h / group;
+            // scores over positions 0..=pos
+            let mut scores = Vec::with_capacity(pos + 1);
+            let mut max_s = f32::NEG_INFINITY;
+            for p in 0..=pos {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q[h * head_dim + d] * state.k_cache[slot][p * kv_dim + hk * head_dim + d];
+                }
+                dot *= kq_scale;
+                scores.push(dot);
+                if dot > max_s {
+                    max_s = dot;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for &s in scores.iter() {
+                sum_exp += (s - max_s).exp();
+            }
+            // weighted sum of v
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for p in 0..=pos {
+                    let w = (scores[p] - max_s).exp() / sum_exp;
+                    acc += w * state.v_cache[slot][p * kv_dim + hk * head_dim + d];
+                }
+                attn_out[h * head_dim + d] = acc;
+            }
+        }
+
+        // per-head sigmoid gate, then wo projection
+        dump.dump(&format!("{il}.attn_pregate"), &attn_out);
+        for i in 0..attn_out.len() {
+            attn_out[i] *= sigmoid(gate[i]);
+        }
+        dump.dump(&format!("{il}.attn_gated"), &attn_out);
+        let wo = layer.attn_output.as_ref().unwrap().gemv(&attn_out);
+        dump.dump(&format!("{il}.wo_out"), &wo);
+        Ok(wo)
+    }
+
+    // --- MoE FFN -------------------------------------------------------------
+
+    /// The MoE + shared-expert FFN for one token. `x` is the mixed [n_embd].
+    pub fn moe_ffn(&self, il: usize, x: &[f32], dump: &mut DumpSink) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let n_expert = cfg.expert_count; // 256
+        let n_used = cfg.expert_used; // 8
+        let e = cfg.n_embd;
+
+        // router logits = ffn_gate_inp @ x, softmax, top-8
+        let logits = layer.ffn_gate_inp.gemv(x); // [256]
+        let probs = softmax(&logits);
+        dump.dump(&format!("{il}.moe_probs"), &probs);
+        // top-8 indices (descending prob, ties by lower index)
+        let mut order: Vec<usize> = (0..n_expert).collect();
+        order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+        let top: Vec<usize> = order[..n_used].to_vec();
+        let mut weights: Vec<f32> = top.iter().map(|&e_id| probs[e_id]).collect();
+        // norm_w: divide by the clamped sum
+        let wsum: f32 = weights.iter().sum();
+        let wsum_clamped = wsum.max(6.103515625e-5);
+        for wgt in weights.iter_mut() {
+            *wgt /= wsum_clamped;
+        }
+        dump.dump(&format!("{il}.moe_topk"), &top.iter().map(|&x| x as f32).collect::<Vec<f32>>());
+        dump.dump(&format!("{il}.moe_weights"), &weights);
+
+        // per-expert: down @ (silu(gate @ x) * (up @ x))
+        let mut moe_out = vec![0.0f32; e];
+        let gate_experts = &layer.ffn_gate_exps;
+        let up_experts = &layer.ffn_up_exps;
+        let down_experts = &layer.ffn_down_exps;
+        let ff = cfg.expert_ffn; // 512
+        for (slot, &e_id) in top.iter().enumerate() {
+            let wgt = weights[slot];
+            let g = gate_experts.gemv_rows(e_id * ff, (e_id + 1) * ff, x); // [512]
+            let u = up_experts.gemv_rows(e_id * ff, (e_id + 1) * ff, x); // [512]
+            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&gi, &ui)| silu(gi) * ui).collect();
+            let down = down_experts.gemv_rows(e_id * e, (e_id + 1) * e, &act); // [2048]
+            for i in 0..e {
+                moe_out[i] += wgt * down[i];
+            }
+        }
+
+        // shared expert: down_shexp @ (silu(gate_shexp @ x) * (up_shexp @ x))
+        let sg = layer.ffn_gate_shexp.gemv(x); // [512]
+        let su = layer.ffn_up_shexp.gemv(x); // [512]
+        let sact: Vec<f32> = sg.iter().zip(su.iter()).map(|(&gi, &ui)| silu(gi) * ui).collect();
+        let shared = layer.ffn_down_shexp.gemv(&sact); // [2048]
+        // shared gate: sigmoid(ffn_gate_inp_shexp @ x)
+        let shared_gate = sigmoid(dot(&layer.ffn_gate_inp_shexp, x));
+        dump.dump(&format!("{il}.shared_gate"), &[shared_gate]);
+
+        for i in 0..e {
+            moe_out[i] += shared[i] * shared_gate;
+        }
+        Ok(moe_out)
+    }
+
+    // --- PLE (layer 1) -------------------------------------------------------
+
+    /// The per-layer (PLE) embedding injection. Modifies `res_hc` in place and
+    /// updates the PLE conv + token-window state.
+    fn ple(&mut self, il: usize, res_hc: &mut [f32], token: usize, state: &mut Qwen4State, dump: &mut DumpSink) -> Result<()> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let e = cfg.n_embd; // 2048
+        let hc = cfg.hc_count; // 4
+        let hc_dim = e * hc; // 8192
+        let n_heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram; // 16
+        let per_gram = cfg.ple_heads_per_ngram; // 8
+        let n_gram = cfg.ple_ngram; // 3
+        let ple_dim = cfg.embedding_len_per_layer_input; // 128
+
+        // --- n-gram hash → gather rows ---
+        // Full history: the reference's KV cells are committed by apply_ubatch
+        // before set_input, so a token sees its predecessors within the batch
+        // (and all earlier batches). The window is cut at EOS / missing tokens.
+        let eos = cfg.ple_eos_token_id as i32;
+        let null_tok: i32 = -1;
+        let mut ctx = vec![eos; n_gram];
+        ctx[0] = token as i32;
+        let ci = state.ple_tokens.len() - 1;
+        let mut cut = false;
+        for s in 1..n_gram {
+            let idx = ci as isize - s as isize;
+            let t = if cut { null_tok } else { if idx >= 0 { state.ple_tokens[idx as usize] } else { null_tok } };
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = if cut { eos } else { t };
+        }
+        let mut rows = vec![0i64; n_heads];
+        for n in 2..=n_gram {
+            let mut mixed = (ctx[0] as u64).wrapping_mul(cfg.ple_layer_multipliers[0]);
+            for j in 1..n {
+                mixed ^= (ctx[j] as u64).wrapping_mul(cfg.ple_layer_multipliers[j]);
+            }
+            let base = (n - 2) * per_gram;
+            for g in 0..per_gram {
+                let h_i = base + g;
+                let row = mixed % cfg.ple_head_vocab_sizes[h_i] + cfg.ple_head_offsets[h_i];
+                rows[h_i] = row as i64;
+            }
+        }
+        // gather emb [n_heads * ple_dim], head-major
+        let mut emb = vec![0.0f32; n_heads * ple_dim];
+        for (h, &row) in rows.iter().enumerate() {
+            let r = self.w.per_layer_token_embd.row(row as usize)?;
+            emb[h * ple_dim..(h + 1) * ple_dim].copy_from_slice(&r);
+        }
+
+        // --- key / value projections ---
+        let key = layer.ple_key.as_ref().unwrap().gemv(&emb); // [hc_dim]
+        let value = layer.ple_value.as_ref().unwrap().gemv(&emb); // [e]
+        dump.dump(&format!("{il}.ple_key_proj"), &key);
+        dump.dump(&format!("{il}.ple_value_proj"), &value);
+
+        // grouped norms (per stream, * norm weight)
+        let grouped = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let mut t = x.to_vec();
+            rms_norm_blocks(&mut t, e, cfg.rms_eps);
+            for i in 0..t.len() {
+                t[i] *= w[i];
+            }
+            t
+        };
+        let key_n = grouped(&key, layer.ple_norm_key.as_ref().unwrap());
+        let query = grouped(res_hc, layer.ple_norm_query.as_ref().unwrap());
+        dump.dump(&format!("{il}.ple_key_norm"), &key_n);
+        dump.dump(&format!("{il}.ple_query_norm"), &query);
+
+        // per-stream score, signed-sqrt gate
+        let mut gate = vec![0.0f32; hc];
+        for c in 0..hc {
+            let mut s = 0.0f32;
+            for d in 0..e {
+                s += key_n[c * e + d] * query[c * e + d];
+            }
+            s /= (e as f32).sqrt();
+            let mag = s.abs().max(1e-6).sqrt();
+            let signed = if s > 0.0 { mag } else if s < 0.0 { -mag } else { 0.0 };
+            gate[c] = sigmoid(signed);
+        }
+
+        // gated value broadcast across streams
+        let mut gated = vec![0.0f32; hc_dim];
+        for c in 0..hc {
+            for d in 0..e {
+                gated[c * e + d] = value[d] * gate[c];
+            }
+        }
+        dump.dump(&format!("{il}.ple_gated_value"), &gated);
+
+        // dilated depthwise causal conv over the normalized gated value
+        let kern = cfg.ple_conv_kernel;
+        let dil = cfg.ple_ngram; // dilation == n-gram size
+        let hist = (kern - 1) * dil;
+        let conv_w = layer.ple_conv1d.as_ref().unwrap(); // flat [hc_dim * kern], GGUF [ch*kern + kk]
+        let ple_conv_state = &mut state.ple_conv_state;
+        let mut conv_in = vec![0.0f32; hc_dim];
+        // normalized = grouped_norm(gated, ple_norm_conv)
+        {
+            let mut t = gated.clone();
+            rms_norm_blocks(&mut t, e, cfg.rms_eps);
+            let w = layer.ple_norm_conv.as_ref().unwrap();
+            for i in 0..t.len() {
+                t[i] *= w[i];
+            }
+            conv_in = t;
+        }
+        let mut conv_out = vec![0.0f32; hc_dim];
+        for c in 0..hc_dim {
+            let mut sum = 0.0f32;
+            for kk in 0..kern {
+                // position: current (offset 0) then -dil, -2dil, ... within the state
+                let back = (kern - 1 - kk) * dil; // how many positions back
+                let xv = if back == 0 {
+                    conv_in[c]
+                } else {
+                    // state holds `hist` positions, oldest-first; position (t-back)
+                    // lives at index hist - back, always in range for back <= hist.
+                    ple_conv_state[(hist - back) * hc_dim + c]
+                };
+                // w[kk, c] = conv_w[c * kern + kk]
+                sum += xv * conv_w[c * kern + kk];
+            }
+            conv_out[c] = silu(sum);
+        }
+        dump.dump(&format!("{il}.ple_conv_out"), &conv_out);
+        // shift the PLE conv state (drop oldest position, append conv_in)
+        for p in 0..hist - 1 {
+            ple_conv_state.copy_within((p + 1) * hc_dim..(p + 2) * hc_dim, p * hc_dim);
+        }
+        ple_conv_state[(hist - 1) * hc_dim..hist * hc_dim].copy_from_slice(&conv_in);
+
+        // res_hc += gated + conv_out
+        for i in 0..hc_dim {
+            res_hc[i] += gated[i] + conv_out[i];
+        }
+        Ok(())
+    }
+
+    // --- orchestrator --------------------------------------------------------
+
+    /// Run one token through the whole model. Returns the logits.
+    pub fn forward_token(&mut self, token: usize, state: &mut Qwen4State, dump: &mut DumpSink) -> Result<Vec<f32>> {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+
+        // embedding → hc identical streams
+        let emb = self.w.token_embd.row(token)?;
+        let mut res_hc = vec![0.0f32; hc * e];
+        for c in 0..hc {
+            res_hc[c * e..(c + 1) * e].copy_from_slice(&emb);
+        }
+        // PLE token window: the current token lands at the last index
+        state.ple_tokens.push(token as i32);
+
+        dump.dump("tok_embd", &emb);
+        dump.dump("hc_init", &res_hc);
+
+        // Position within the sequence is constant across all layers of a token.
+        let pos = state.n_tok;
+        for il in 0..self.n_trunk {
+            if self.is_ple[il] {
+                self.ple(il, &mut res_hc, token, state, dump)?;
+                dump.dump(&format!("{il}.ple_out"), &res_hc);
+            }
+            // Scope each immutable borrow of the layer so it ends before the
+            // mutable block call below.
+            let (attn_in, inject_a) = {
+                let layer = &self.w.layers[il];
+                self.hc_mix(&res_hc, &layer.hc_attn_norm, &layer.hc_attn_up, &layer.hc_attn_down_inject)
+            };
+            dump.dump(&format!("{il}.attn_in"), &attn_in);
+
+            let block_out = if self.cfg.is_full_attn(il) {
+                self.attn_layer(il, &attn_in, state, pos, dump)?
+            } else {
+                self.ssm_layer(il, &attn_in, state, dump)?
+            };
+            dump.dump(&format!("{il}.block_out"), &block_out);
+
+            self.hc_combine(&mut res_hc, &block_out, &inject_a);
+            dump.dump(&format!("{il}.hc_mid"), &res_hc);
+
+            let (ffn_in, inject_f) = {
+                let layer = &self.w.layers[il];
+                self.hc_mix(&res_hc, &layer.hc_ffn_norm, &layer.hc_ffn_up, &layer.hc_ffn_down_inject)
+            };
+            dump.dump(&format!("{il}.ffn_in"), &ffn_in);
+
+            let ffn_out = self.moe_ffn(il, &ffn_in, dump)?;
+            dump.dump(&format!("{il}.ffn_out"), &ffn_out);
+
+            self.hc_combine(&mut res_hc, &ffn_out, &inject_f);
+            dump.dump(&format!("{il}.l_last"), &res_hc);
+        }
+        state.n_tok += 1;
+
+        // head mixer + output projection
+        let head_out = {
+            let head = &self.w.head;
+            self.hc_mix_head(&res_hc, &head.hc_norm, &head.hc_down, &head.hc_up)
+        };
+        dump.dump("head_mix_out", &head_out);
+        let logits = self.w.head.output.gemv(&head_out);
+        dump.dump("logits", &logits);
+        Ok(logits)
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}

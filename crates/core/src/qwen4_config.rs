@@ -66,6 +66,8 @@ pub struct Qwen4Config {
     pub ple_head_offsets: Vec<u64>,
     pub ple_head_vocab_sizes: Vec<u64>,
     pub embedding_len_per_layer_input: usize,
+    pub ple_eos_token_id: u64,
+    pub ple_image_token_id: u64,
 
     // --- MTP (nextn) ---
     pub nextn_predict_layers: usize,
@@ -160,6 +162,8 @@ impl Qwen4Config {
         let ple_head_vocab_sizes = u64_arr("qwen4exp.ple.head_vocab_sizes")?;
         let embedding_len_per_layer_input =
             u("qwen4exp.embedding_length_per_layer_input")? as usize;
+        let ple_eos_token_id = f.meta_u64("qwen4exp.ple.eos_token_id").unwrap_or(0);
+        let ple_image_token_id = f.meta_u64("qwen4exp.ple.image_token_id").unwrap_or(0);
 
         let nextn_predict_layers = u("qwen4exp.nextn_predict_layers")? as usize;
 
@@ -255,6 +259,8 @@ impl Qwen4Config {
             ple_head_offsets,
             ple_head_vocab_sizes,
             embedding_len_per_layer_input,
+            ple_eos_token_id,
+            ple_image_token_id,
             nextn_predict_layers,
             full_attn,
         })

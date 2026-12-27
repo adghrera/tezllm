@@ -1,0 +1,9 @@
+//! Qwen4-35B (`qwen4exp`) support: config ([`crate::qwen4_config`]), host-resident
+//! weights ([`weights`]) and a CPU reference forward pass ([`forward`]) validated
+//! against llama.cpp oracle dumps.
+
+pub mod forward;
+pub mod weights;
+
+pub use forward::{DumpSink, Qwen4Forward, Qwen4State};
+pub use weights::{HostTensor, Qwen4Weights};
