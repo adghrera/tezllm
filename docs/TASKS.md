@@ -171,6 +171,27 @@ Unless told otherwise, work the highest-priority incomplete task first.
    the full on-device port** (SSM scan, conv1d, indexer/attn, MoE dispatch, hyperconn, PLE, HIP
    graphs) — the multi-day core; engine integration (CLI/chat) also pending. 74 workspace tests +
    7/7 `tezllm-hip --ignored` + the new regression test + 2 e2e (Qwen3-4B) all pass.
+- **Note (2026-12-27, part 5):** *Decode hot-path campaign — 14.6–14.8 → **18.7–18.9 tok/s**,
+   every step bit-identical; feasibility revised (100 tok/s not reachable on this box).* After
+   batching, profiling (`TEZLLM_PROFILE` per-phase + `TEZLLM_PROFILE_CALLS` per-call-type,
+   `14cfb0f`, plus diagnostic ignored GPU tests) located the cost: serial SSM recurrence (~4–6
+   GFLOP/s) and MoE **Q5_K downs at 30–34 GB/s** (the only K-quant without a warp fast path).
+   Landed: **(a)** a persistent worker pool (`crates/core/src/pool.rs` — threads created once,
+   caller is worker 0, condvar + short-interval poll because pure spinning steals the APU's shared
+   power budget from the GPU: 15.6 → 6.4 tok/s) running the SSM per-head L2-norm → gated-delta
+   recurrence → gated RMSNorm in parallel (head-partitioned, bit-identical); ssm cpu-only 15.7 →
+   6.2 ms/token; + a 25 µs GPU keep-awake heartbeat (`crates/hip/src/heartbeat.rs`) → 16.4–16.5.
+   **(b)** a Q5_K warp fast path in `gemv_multi_warp_kernel` (`d2c375a`; ql at blk+48, 5th bit from
+   qh, unsigned 0..31, all products fp32-exact) → MoE gemv 46 → 77 GB/s → **18.7–18.9 tok/s**.
+   Also `cd82d58` (attention softmax weights once/position, 13.3 → 14.6–14.8). **Findings:** the 4
+   hyperconn GEMVs/layer are a **dependency chain** (up needs lo from down_inject; attn→block→ffn
+   serial) ⇒ **not batchable**; their 29 GB/s is occupancy ([260,8192] → 33 warp-blocks), fixable
+   only by split-K. Measured per-token GEMV traffic is **~3.07 GB** (not the analytical ~1.8) ⇒ 100
+   tok/s needs ~307 GB/s > the 240–246 GB/s roofline ⇒ **not physically reachable**; honest ceiling
+   ~55–72 tok/s. **Remaining:** split-K for the occupancy-bound singles (hc, ssm_out), on-device
+   non-GEMV ops (SSM conv1d/scan, attention, MoE dispatch, PLE), engine integration (CLI/chat).
+   Verified: full workspace suite, 13/13 `tezllm-hip --ignored` (Q5_K fast path vs refcpu), 2/2 core
+   e2e, 5×64-token decode bit-identical. See `docs/BENCHMARKS.md` "Decode hot-path campaign".
 
 ---
 

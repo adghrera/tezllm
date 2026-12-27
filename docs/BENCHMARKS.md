@@ -352,15 +352,82 @@ descriptors. Fixed to push the running cumulative total. Isolated with a new `ex
 (real layer-0 tensors: single vs manual-multi vs `gemv_batch`); locked in by
 `gemv_batch_uneven_groups_match_cpu` (verified: reintroducing the bug reproduces the fault).
 
-### Feasibility: is 100 tok/s physically possible on this box?
+### Decode hot-path campaign: profiling → parallel SSM → Q5_K fast path (2026-12-27)
 
-Qwen4-35B-A3B activates ~3 B params/token (8 of 256 experts + shared + attention/SSM). At this
-model's mixed quant mix (~0.56 B/param active) that is **~1.7–1.8 GB of weight traffic per
-token**. 100 tok/s therefore needs **~170–180 GB/s effective** — against a measured raw roofline
-of 240–246 GB/s. **Verdict: physically plausible, but only with the port plus the remaining
-kernel work** (fused launches, better L2 behavior, HIP graphs). At the *current* in-sequence
-efficiency (~115–130 GB/s) the same model projects to ~55–75 tok/s post-port. The kernels built
-here (vectorized/warp/fused GEMV, full quant coverage) are the direct prerequisite.
+After batching the bottleneck had shifted from launches to **CPU-side recurrence + a few slow
+dtype paths**. This campaign profiled, then attacked the measured hot spots. Every step is
+**bit-identical** end-to-end (decode text unchanged: "The capital of France is Paris. …").
+
+**Profiling instrumentation** (`14cfb0f`, env-gated, silent in normal runs). `TEZLLM_PROFILE`
+prints a per-phase report (wall / GEMV / CPU-only per SSM·attn·MoE·hyperconn·PLE·head);
+`TEZLLM_PROFILE_CALLS` adds a per-call-type table (component · kind · rows · dtype · groups ·
+avg µs · GB/s). Diagnostic (ignored) GPU tests measured: CPU load does *not* slow the GEMVs
+(367–372 GB/s at 0–16 spin threads); a **fixed ~45–55 µs GPU wake penalty** after any idle gap
+≥ 50 µs (not proportional to kernel duration); a tiny-kernel heartbeat removes most of it.
+
+**The first profile (32 tok, 15.2 tok/s, 65.4 ms/token)** put the time in: ssm 26.3 ms (gemv 10.6
++ **cpu-only 15.7**), moe 19.0 (gemv 18.2), hc 11.3 (gemv 9.8), attn 5.5, head 2.7, ple 0.7. The
+per-call table showed **MoE Q5_K down-projections at 30–34 GB/s** — the only K-quant without a
+warp fast path — and the SSM recurrence running serially at ~4–6 GFLOP/s.
+
+**(a) Persistent worker pool + parallel SSM** (`bb3efc6`). New `crates/core/src/pool.rs`: threads
+created once at model load (per-call `thread::scope` costs 25–50 µs × 30 dispatches/token), the
+calling thread is worker 0, condvar handshake with a **short-interval poll** (pure spinning steals
+shared-power budget from the GPU on this APU — measured 15.6 → 6.4 tok/s; pure condvar pays
+~100–300 µs wake latency). `ssm_layer`'s per-head L2-norm → gated-delta recurrence (32 v-heads ×
+128×128 state) → gated RMSNorm now run in parallel across v-heads; every buffer is partitioned by
+head with the same strided mapping, so each head's state block is private to one worker and the
+arithmetic is exactly the serial loop's (**bit-identical**). ssm cpu-only **15.7 → 6.2 ms/token**.
+Also landed: a 1×32 Q8_0 **heartbeat** kernel every 25 µs (`crates/hip/src/heartbeat.rs`,
+`TEZLLM_HEARTBEAT=0` disables) to cut the wake penalty for the GEMVs that follow CPU-only sections
+(~0.2 tok/s — small, but cheap). **14.6–14.8 → 16.4–16.5 tok/s.**
+
+**(b) Q5_K warp fast path** (`d2c375a`). `q5k_warp_row_acc` mirrors the Q4_K loop (identical
+12-byte scale unpack) with Q5_K's two differences: `ql` at `blk+48`, and a 5th bit from
+`qh[l]` bit `(2g + sub-block parity)` making the quant **unsigned 0..31**. Every product stays
+exact in fp32 (d·s: 17 bits, ·q: 22 bits), so the fmas round exactly once — same per-element values
+as `dequant_at`; only accumulation order differs (the relaxation the Q4_K/Q6_K fast paths already
+make). Host now sets `n_blocks` for dtype 13. **MoE gemv 46 → 77 GB/s** (0.62 → 0.37 s/32 tok).
+
+| Step | tok/s (64-tok greedy, mean of 3–5) |
+|---|---|
+| multi-GEMV batching (`f49a678`) | 13.3–13.4 |
+| + attention softmax fix (`cd82d58`) | 14.6–14.8 |
+| + profiling/diagnostics (`14cfb0f`) | (measurement only) |
+| + parallel SSM + heartbeat (`bb3efc6`) | 16.4–16.5 |
+| **+ Q5_K warp fast path (`d2c375a`)** | **18.7–18.9** |
+
+**Verification:** full workspace suite, 13/13 `tezllm-hip --ignored` (incl.
+`gemv_multi_matches_cpu_reference` now exercising the Q5_K fast path vs refcpu, and
+`gemv_batch_uneven_groups_match_cpu`), 2/2 core `--ignored` e2e (raw "Paris" + chat "Tokyo"),
+and 5×64-token decode all bit-identical.
+
+**Remaining hot spots (measured, per token at 18.8 tok/s ≈ 53 ms):** MoE gemv ~11 ms (batches at
+65–100 GB/s), ssm gemv ~10.5 ms (single `ssm_out` [2048,4096] Q8_0 at 60 GB/s — occupancy-bound),
+**hc gemv ~10 ms (160 single Q8_0 calls at 29–47 GB/s)**, ssm cpu-only ~6 ms (conv1d + state
+shift + pool dispatch). The hc GEMVs are a **dependency chain** (`up.gemv` needs `lo` from
+`down_inject.gemv`; attn → block → ffn is strictly serial), so they **cannot be batched** — the
+earlier "batch hc's 4 GEMVs" idea is ruled out. Their 29 GB/s is **occupancy** (w_down_inject is
+[260, 8192] → only 33 warp-blocks on 40 CUs); the fix is **split-K** (partition cols across blocks
++ reduce), a larger kernel change with reduction-order implications — future work, not landed here.
+Attention CPU parallelization (16 independent heads × 10 layers) is only ~2–3 ms/token and pool
+dispatch overhead (~50 µs × 10) eats most of it — marginal, deferred.
+
+### Feasibility: is 100 tok/s physically possible on this box? (revised — measured)
+
+The earlier analytical estimate (~1.7–1.8 GB/token, from ~3 B active params × ~0.56 B/param)
+**undercounted**. The per-call profiler measures the real per-token GEMV weight traffic at
+**~3.07 GB/token** — head full-vocab logits 0.42 + SSM 1.07 (30 × qkvz 26.9 MB + ssm_out 8.9 MB) +
+MoE 0.89 + hyperconn 0.36 + attn 0.29 + PLE 0.04. Against the measured **240–246 GB/s** streaming
+roofline, **100 tok/s would need ~307 GB/s — above the roofline, so it is not physically reachable
+on this box** at this quant mix. The realistic ceiling at ~90% roofline (~220 GB/s) is **~72
+tok/s**, and only with near-roofline GEMV efficiency on *every* shape (the occupancy-bound single
+GEMVs — split-K — plus the on-device non-GEMV ops). At the current ~58 GB/s effective (3.07 GB /
+53 ms) there is large headroom, but it is bounded by those small-GEMV occupancy limits and the
+CPU-side recurrence, not by one fix. **Verdict: the honest target for Qwen4-35B-A3B-UD-Q4_K_XL on
+gfx1151 is ~55–72 tok/s with the full on-device port; 100 tok/s needs less per-token traffic
+(top-k head, lower-quant experts), not just faster kernels.** The kernels built here (vectorized /
+warp / fused GEMV, full quant coverage, Q5_K fast path) are the direct prerequisite.
 
 ### Correctness oracle: llama.cpp
 
@@ -461,9 +528,10 @@ tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo tes
 - [ ] Roadmap items 2–3: fused/batched prefill, flash-attention tiling — **remaining**.
 - [ ] Roadmap item 7: HIP graphs — **remaining** (the path from ~130 GB/s in-sequence to the
   240 GB/s roofline).
-- [x] Qwen4-35B feasibility answer — **done**: ~1.8 GB active/token ⇒ 100 tok/s needs ~170–180
-  GB/s effective vs 240 GB/s roofline ⇒ physically plausible with the T-009 port + remaining
-  kernel work. CPU oracle (llama.cpp) established at 26.2 tok/s; ROCm build runs but does not
+- [x] Qwen4-35B feasibility answer — **revised (measured)**: ~3.07 GB/token (per-call profiler), so
+  100 tok/s needs ~307 GB/s vs the 240-246 GB/s roofline — **not reachable** at this quant mix;
+  honest ceiling ~55-72 tok/s (on-device port + split-K small-GEMV work, or less per-token
+  traffic). CPU oracle (llama.cpp) established at 26.2 tok/s; ROCm build runs but does not
   offload to this iGPU (0% GPU use — llama.cpp APU gap, not hardware). See "Qwen4-35B-A3B status".
 - [x] Qwen4 Q8_0 warp-per-row GEMV — **done** (`e336a1c`): 3–3.8× on every Q8_0 shape
   (attn_qkv_gate 102 → 388 GB/s), the model's largest per-token cost.
@@ -476,3 +544,10 @@ tests ("The capital of France is" → "Paris"; chat → "Tokyo") plus `cargo tes
   effective (~10% of roofline) while an isolated Q8_0 GEMV hits 388 GB/s ⇒ the GPU idles ~85–90% of
   each token; the bottleneck is the host↔device round trip + CPU-side logic, not the kernels.
   Remaining for 100 tok/s: full on-device port + engine integration.
+- [x] Qwen4 decode hot-path campaign — **done** (2026-12-27): profiling (`TEZLLM_PROFILE`/
+   `_CALLS`) → persistent worker pool + parallel SSM recurrence (`bb3efc6`) → Q5_K warp fast path
+   (`d2c375a`). 14.6–14.8 → **18.7–18.9 tok/s** (64-tok greedy), every step bit-identical, MoE
+   gemv 46 → 77 GB/s, ssm cpu-only 15.7 → 6.2 ms/token. See "Decode hot-path campaign" above.
+- [ ] Qwen4 remaining: split-K for the occupancy-bound single GEMVs (hc 29 GB/s, ssm_out 60 GB/s)
+   and the on-device non-GEMV ops (SSM conv1d/scan, attention, MoE dispatch, PLE) — the path from
+   ~58 GB/s effective toward the ~72 tok/s ceiling. hc GEMVs are a dependency chain (not batchable).
