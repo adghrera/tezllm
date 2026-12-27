@@ -127,3 +127,27 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   `license` if the license is a standard SPDX expression" — MIT is; the root `LICENSE` remains the
   normative file). A workspace-level `description` was also left out (no crate inherits it →
   `unused_workspace_package_fields`). Result: complete, warning-free, crates.io-ready metadata.
+
+
+### T-006 · CI pipeline (build + test)
+
+- **Priority:** Medium
+- **Added:** 2026-12-26
+- **Summary:** Add GitHub Actions to build and test on push/PR.
+- **Description:** Add a workflow that runs `cargo build` and `cargo test --workspace` on push and
+  pull requests. GPU kernel tests need ROCm (unavailable on hosted runners), so CI should run the
+  CPU-side tests (tokenizer, gguf, core unit tests) and optionally a `TEZLLM_KERNELS=0` doc build;
+  a GPU-equipped self-hosted runner can be added later for the `--ignored` kernel tests.
+- **Completed:** 2026-12-26
+- **Notes:** Added `.github/workflows/ci.yml` (push→main + all PRs, `ubuntu-latest`, cargo
+  registry/git/target cached, `TEZLLM_KERNELS=0` job-wide). A literal `cargo build/test
+  --workspace` is impossible on hosted runners (no hipcc, and the cli/server binaries + hip lib
+  tests link the kernel lib), so the workflow adapts to what is verifiable without ROCm:
+  (1) `cargo check --workspace --all-targets` type-checks **every** crate — check never links, so
+  the missing kernel symbols don't matter; (2) `cargo test -p tezllm-gguf -p tezllm-tokenizer
+  -p tezllm-core -p tezllm-server` runs the CPU-side tests — their unit tests never touch the GPU,
+  so the kernel-referencing code is dead-code-eliminated at link time and the binaries link
+  cleanly (verified: 47 tests pass with `TEZLLM_KERNELS=0`); (3) `cargo doc --workspace --no-deps`
+  (the optional doc build). The GPU `--ignored` kernel tests stay for a future self-hosted runner.
+  Workflow validated with `actionlint` (clean) and every command run locally under
+  `TEZLLM_KERNELS=0`.

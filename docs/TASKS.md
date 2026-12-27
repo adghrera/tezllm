@@ -16,16 +16,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 
 ## Medium priority
 
-### T-006 · CI pipeline (build + test)
-
-- **Priority:** Medium
-- **Added:** 2026-12-26
-- **Summary:** Add GitHub Actions to build and test on push/PR.
-- **Description:** Add a workflow that runs `cargo build` and `cargo test --workspace` on push and
-  pull requests. GPU kernel tests need ROCm (unavailable on hosted runners), so CI should run the
-  CPU-side tests (tokenizer, gguf, core unit tests) and optionally a `TEZLLM_KERNELS=0` doc build;
-  a GPU-equipped self-hosted runner can be added later for the `--ignored` kernel tests.
-
 ### T-007 · CPU inference fallback
 
 - **Priority:** Medium
