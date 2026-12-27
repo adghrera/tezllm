@@ -6,11 +6,38 @@
 //! are stored as the equivalent 2-D matrix (leading dims collapsed into rows),
 //! which is exactly their contiguous byte layout.
 
+use std::ffi::c_void;
+
 use tezllm_gguf::{GGUFType, GgufFile};
-use tezllm_hip::refcpu;
+use tezllm_hip::{refcpu, Buffer, Device};
 
 use crate::weights::hip_dtype;
 use crate::{CoreError, Result};
+
+/// Device-resident backing for a [`HostTensor`]: the quantized weight matrix
+/// plus per-launch scratch input/output buffers. Present only when the tensor
+/// is driven by the HIP GEMV kernels; `HostTensor::gpu == None` keeps the pure
+/// CPU (`refcpu`) path bit-identical to before.
+pub struct GpuTensor {
+    /// Quantized weights, `rows*cols` in on-disk layout (device memory).
+    pub w: Buffer,
+    /// Scratch input vector, `cols` floats.
+    pub x: Buffer,
+    /// Scratch output vector, `rows` floats.
+    pub y: Buffer,
+}
+
+fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn bytes_to_f32_slice(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+}
 
 /// A 2-D weight tensor resident in host memory, kept in its on-disk
 /// (quantized) layout. Row `o` occupies `bytes[o*rb .. (o+1)*rb]` with
@@ -20,6 +47,9 @@ pub struct HostTensor {
     pub dtype: i32,
     pub rows: usize,
     pub cols: usize,
+    /// Optional device backing; when `Some`, [`HostTensor::gemv`] /
+    /// [`HostTensor::gemv_rows`] run the HIP GEMV kernels instead of `refcpu`.
+    pub gpu: Option<GpuTensor>,
 }
 
 impl HostTensor {
@@ -36,7 +66,7 @@ impl HostTensor {
         let bytes = f.tensor_data(t)?.to_vec();
         let (rows, cols) = t.rows_cols()?;
         let dtype = Self::dtype_of(f, name, t.dtype)?;
-        Ok(Self { bytes, dtype, rows: rows as usize, cols: cols as usize })
+        Ok(Self { bytes, dtype, rows: rows as usize, cols: cols as usize, gpu: None })
     }
 
     /// Load a 3-D tensor `[e, a, b]` as the 2-D matrix `[e*a, b]` (its
@@ -55,19 +85,60 @@ impl HostTensor {
         let e = t.shape[0] as usize;
         let a = t.shape[1] as usize;
         let b = t.shape[2] as usize;
-        Ok(Self { bytes, dtype, rows: e * a, cols: b })
+        Ok(Self { bytes, dtype, rows: e * a, cols: b, gpu: None })
     }
 
-    /// `y = W·x` (one token). Parallel across output rows.
+    /// `y = W·x` (one token). Parallel across output rows. Uses the HIP GEMV
+    /// kernels when this tensor has device backing, else the CPU `refcpu` path.
     pub fn gemv(&self, x: &[f32]) -> Vec<f32> {
-        gemv_parallel(&self.bytes, self.dtype, self.rows, self.cols, x)
+        match &self.gpu {
+            Some(g) => self.gpu_gemv(g, 0, self.rows, x),
+            None => gemv_parallel(&self.bytes, self.dtype, self.rows, self.cols, x),
+        }
     }
 
     /// The `rows` slice `[r0, r1)` of this matrix as one GEMV (for one expert's
     /// block of rows). `x` must have `cols` elements.
     pub fn gemv_rows(&self, r0: usize, r1: usize, x: &[f32]) -> Vec<f32> {
+        match &self.gpu {
+            Some(g) => self.gpu_gemv(g, r0, r1, x),
+            None => {
+                let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
+                gemv_parallel(&self.bytes[r0 * rb..r1 * rb], self.dtype, r1 - r0, self.cols, x)
+            }
+        }
+    }
+
+    /// GPU GEMV over rows `[r0, r1)` of this tensor's device matrix: copy `x`
+    /// into the scratch input, launch the kernel over the row slice, then copy
+    /// the `r1-r0` outputs back. The weight base is offset by `r0*rb` so the
+    /// kernel's per-row addressing matches a standalone `[r1-r0, cols]` matrix.
+    fn gpu_gemv(&self, g: &GpuTensor, r0: usize, r1: usize, x: &[f32]) -> Vec<f32> {
+        let rows = r1 - r0;
         let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
-        gemv_parallel(&self.bytes[r0 * rb..r1 * rb], self.dtype, r1 - r0, self.cols, x)
+        g.x.copy_from_host(&f32_slice_to_bytes(x)).expect("gpu gemv: upload x");
+        let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * rb) } as *const c_void;
+        unsafe {
+            tezllm_hip::gemv(
+                w_base, self.dtype, rows, self.cols,
+                g.x.ptr().cast::<f32>(), g.y.ptr().cast::<f32>(),
+            )
+        }
+        .expect("gpu gemv: launch");
+        Device::synchronize().expect("gpu gemv: sync");
+        let yb = g.y.download_partial(rows * 4).expect("gpu gemv: download y");
+        bytes_to_f32_slice(&yb)
+    }
+
+    /// Upload this tensor's weights to the device and allocate the scratch
+    /// input/output buffers. After this, [`Self::gemv`] / [`Self::gemv_rows`]
+    /// run the HIP GEMV kernels instead of the CPU path.
+    pub fn upload_gpu(&mut self) -> Result<()> {
+        let w = Buffer::upload(&self.bytes)?;
+        let x = Buffer::alloc(self.cols * 4)?;
+        let y = Buffer::alloc(self.rows * 4)?;
+        self.gpu = Some(GpuTensor { w, x, y });
+        Ok(())
     }
 
     /// Dequantize a single row to fp32 (embedding gather).
@@ -228,6 +299,39 @@ impl Q4Layer {
             ple_conv1d: opt_v("ple_conv1d.weight"),
         })
     }
+
+    /// Upload every matrix tensor of this layer to the device so its GEMVs run
+    /// on the GPU. Norm / bias vectors (`Vec<f32>`) stay host-resident: they are
+    /// consumed by host elementwise math, not GEMVs.
+    pub fn upload_gpu(&mut self) -> Result<()> {
+        self.hc_attn_up.upload_gpu()?;
+        self.hc_attn_down_inject.upload_gpu()?;
+        self.hc_ffn_up.upload_gpu()?;
+        self.hc_ffn_down_inject.upload_gpu()?;
+        self.ffn_gate_inp.upload_gpu()?;
+        self.ffn_gate_exps.upload_gpu()?;
+        self.ffn_up_exps.upload_gpu()?;
+        self.ffn_down_exps.upload_gpu()?;
+        self.ffn_gate_shexp.upload_gpu()?;
+        self.ffn_up_shexp.upload_gpu()?;
+        self.ffn_down_shexp.upload_gpu()?;
+        let up = |o: &mut Option<HostTensor>| -> Result<()> {
+            if let Some(t) = o {
+                t.upload_gpu()?;
+            }
+            Ok(())
+        };
+        up(&mut self.attn_qkv_gate)?;
+        up(&mut self.ssm_beta_alpha)?;
+        up(&mut self.ssm_out)?;
+        up(&mut self.attn_q)?;
+        up(&mut self.attn_k)?;
+        up(&mut self.attn_v)?;
+        up(&mut self.attn_output)?;
+        up(&mut self.ple_key)?;
+        up(&mut self.ple_value)?;
+        Ok(())
+    }
 }
 
 /// The final head: an `hc_mix` (output norm) + the output projection.
@@ -236,6 +340,16 @@ pub struct Q4Head {
     pub hc_up: HostTensor,
     pub hc_down: HostTensor,
     pub output: HostTensor,
+}
+
+impl Q4Head {
+    /// Upload the head's matrix tensors to the device (`hc_norm` stays on host).
+    pub fn upload_gpu(&mut self) -> Result<()> {
+        self.hc_up.upload_gpu()?;
+        self.hc_down.upload_gpu()?;
+        self.output.upload_gpu()?;
+        Ok(())
+    }
 }
 
 /// All Qwen4 weights in host memory.
@@ -265,5 +379,19 @@ impl Qwen4Weights {
             head,
             layers,
         })
+    }
+
+    /// Load all weights, then upload every **matrix** tensor to the device so
+    /// the forward pass's GEMVs run on the GPU. The two embedding tables stay
+    /// host-resident (they are gathered row-by-row via [`HostTensor::row`], not
+    /// consumed by GEMVs). The returned weights' `gemv` / `gemv_rows` dispatch
+    /// to the HIP kernels; norms / biases / conv weights stay on the host.
+    pub fn load_gpu(f: &GgufFile, n_trunk: usize) -> Result<Self> {
+        let mut w = Self::load(f, n_trunk)?;
+        for layer in w.layers.iter_mut() {
+            layer.upload_gpu()?;
+        }
+        w.head.upload_gpu()?;
+        Ok(w)
     }
 }

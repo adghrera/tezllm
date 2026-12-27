@@ -216,12 +216,50 @@ impl Buffer {
         Ok(buf)
     }
 
+    /// Copy host bytes into this existing buffer (no reallocation). `host` must
+    /// be at most `self.size()` bytes. Used for small per-launch scratch writes
+    /// (e.g. a GEMV input vector) where allocating a fresh buffer each call
+    /// would pay `hipMalloc` every time.
+    pub fn copy_from_host(&self, host: &[u8]) -> Result<()> {
+        if host.len() > self.size {
+            return Err(Error {
+                code: -1,
+                message: format!(
+                    "copy_from_host: {} bytes exceed buffer size {}",
+                    host.len(),
+                    self.size
+                ),
+            });
+        }
+        if !host.is_empty() {
+            check(unsafe {
+                hipMemcpy(self.ptr, host.as_ptr().cast(), host.len(), HIP_MEMCPY_HOST_TO_DEVICE)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Copy device bytes back to the host.
     pub fn download(&self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.size];
         check(unsafe {
             hipMemcpy(out.as_mut_ptr().cast(), self.ptr, self.size, HIP_MEMCPY_DEVICE_TO_HOST)
         })?;
+        Ok(out)
+    }
+
+    /// Copy the first `len` device bytes back to the host (a prefix of the
+    /// buffer). Used when a kernel wrote fewer outputs than the buffer holds
+    /// (e.g. one expert's GEMV rows out of a large per-expert matrix), so we
+    /// do not pay a full-buffer copy every launch.
+    pub fn download_partial(&self, len: usize) -> Result<Vec<u8>> {
+        let len = len.min(self.size);
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            check(unsafe {
+                hipMemcpy(out.as_mut_ptr().cast(), self.ptr, len, HIP_MEMCPY_DEVICE_TO_HOST)
+            })?;
+        }
         Ok(out)
     }
 
