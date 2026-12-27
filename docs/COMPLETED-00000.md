@@ -358,3 +358,21 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   derive (HashMap). Verified: 30 core + 29 server tests; live self-referential check —
   bias +1000 on token 1108 forces "reak" (logprob 0.0), bias -1000 restores the natural
   " Paris" (-0.409, identical to the unbiased baseline).
+
+### T-023 · echo for /v1/completions
+
+- **Priority:** Medium
+- **Phase:** P2 (API)
+- **Added:** 2026-12-26
+- **Summary:** OpenAI-compatible `echo`: return the prompt as part of the completion.
+- **Description:** Add `echo` to `/v1/completions`; when true, the prompt text leads the
+  completion text (non-streaming: prepended per choice; streaming: sent as the first
+  content chunk), and — as OpenAI does — the echoed prompt counts toward
+  `usage.completion_tokens`.
+- **Completed:** 2026-12-26
+- **Notes:** **Decisions:** `logprobs` still cover only the *generated* tokens when echo
+  is on (prompt-token logprobs would need the engine to keep every prefill position's
+  logits — prompt_len × vocab memory; documented on the request field). Chat has no echo
+  (OpenAI doesn't either). Verified: 29 server tests; live — echo=true gives
+  "The capital of France is Paris. The" with completion_tokens 8 (= 5 prompt + 3
+  generated), echo=false unchanged (3), echo+stream leads with the prompt chunk.

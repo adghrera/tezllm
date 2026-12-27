@@ -342,6 +342,12 @@ pub struct CompletionRequest {
     /// Additive per-token logit biases: token id (as a string) → bias.
     #[serde(default)]
     pub logit_bias: Option<HashMap<String, f32>>,
+    /// Also return the prompt as the first part of the completion text
+    /// (OpenAI `echo`). The echoed prompt counts toward `completion_tokens`
+    /// in `usage`, as OpenAI does. Note: `logprobs` still cover only the
+    /// generated tokens.
+    #[serde(default)]
+    pub echo: Option<bool>,
 }
 
 /// Legacy-completions prompt: a string or a list of strings. (Token-id prompts

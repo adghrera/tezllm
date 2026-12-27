@@ -515,12 +515,20 @@ fn completions_stream(
     params: GenParams,
     stops: Vec<String>,
     max_tokens: usize,
+    echo: bool,
 ) -> Response {
     let id = gen_id("cmpl");
     let model = state.model_alias.clone();
     let created = now();
 
     let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+    if echo {
+        // OpenAI sends the echoed prompt as the first content chunk. The
+        // channel is empty, so this cannot fail.
+        let _ = tx.try_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(
+            &id, &model, created, &prompt,
+        )));
+    }
     let st = state.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let mut guard = match st.engine.lock() {
@@ -639,6 +647,7 @@ pub async fn completions(
     );
     let stops: Vec<String> = req.stop.map(|s| s.as_vec()).unwrap_or_default();
     let max_tokens = params.max_tokens;
+    let echo = req.echo.unwrap_or(false);
 
     if req.stream.unwrap_or(false) {
         if n > 1 {
@@ -656,7 +665,7 @@ pub async fn completions(
             );
         }
         let prompt = prompts.into_iter().next().expect("length checked above");
-        return completions_stream(state, prompt, params, stops, max_tokens);
+        return completions_stream(state, prompt, params, stops, max_tokens, echo);
     }
 
     let st = state.clone();
@@ -673,7 +682,11 @@ pub async fn completions(
                 let mut p = params.clone();
                 p.seed = params.seed.wrapping_add(s as u64);
                 let gen = guard.generate(&toks, &p, &stop_ids).map_err(|e| e.to_string())?;
-                let text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
+                let mut text = apply_stops(&guard.tokenizer.decode(&gen.tokens), &stops);
+                if echo {
+                    // OpenAI `echo`: the prompt leads the completion text.
+                    text = format!("{prompt}{text}");
+                }
                 results.push(GenResult {
                     index: pi * n + s,
                     stats: gen.stats,
@@ -695,7 +708,9 @@ pub async fn completions(
                 .map(|r| {
                     log_stats(&format!("completion[{}]", r.index), &r.stats);
                     total_p += r.stats.prompt_tokens;
-                    total_c += r.stats.completion_tokens;
+                    // With `echo`, the echoed prompt counts toward
+                    // completion_tokens (OpenAI semantics).
+                    total_c += r.stats.completion_tokens + if echo { r.stats.prompt_tokens } else { 0 };
                     CompletionChoice {
                         index: r.index,
                         text: r.text,
