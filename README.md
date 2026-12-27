@@ -6,18 +6,24 @@ tezllm loads GGUF-quantized models and runs the full transformer forward pass di
 ROCm/HIP, with **no dependency on llama.cpp or ggml**. The aim is a lightweight, high-performance
 inference engine that ultimately serves an OpenAI-compatible API on modern AMD hardware.
 
-> **Status — P0 complete; P1 serving underway.** The core forward pass and a CLI are implemented
-> and validated end-to-end against llama.cpp on Qwen3-4B (greedy output matches, coherent across
-> prompts). An OpenAI-compatible serving API (`tezllm-server`) now works (non-streaming); Jinja
-> chat templates and SSE streaming are the next P1 steps. Kernel performance tuning is a later
-> phase.
+> **Status.** Qwen3-4B runs through the `tezllm-cli` / `tezllm-server` front ends (GPU, with a
+> CPU fallback) and matches llama.cpp end-to-end. Qwen4-35B-A3B runs through the
+> `q4_gpu_generate` / `q4_generate` examples (~18.7–18.9 tok/s decode on a Radeon 8060S); the
+> CLI and server do not yet support the `qwen4exp` architecture. See
+> [`docs/TASKS.md`](docs/TASKS.md) for current work and
+> [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured numbers.
 
 ## Features
 
 - **From-scratch engine** — hand-written HIP kernels (GEMV, RMSNorm, RoPE, SwiGLU, causal
   attention with online softmax) compiled at build time with `hipcc` and linked via FFI.
-- **GGUF quantized weights** — `Q4_K` / `Q6_K` / `Q8_0` / `F16` / `BF16`, including multi-part
-  (split) models; weights stay quantized on-device and dequantize inside the GEMV kernel.
+- **GGUF quantized weights** — `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_NL` / `F16` / `BF16`,
+  including multi-part (split) models; weights stay quantized on-device and dequantize inside
+  the GEMV kernel.
+- **Qwen3-4B** — dense transformer through the CLI and the OpenAI-compatible server.
+- **Qwen4-35B-A3B** — hybrid 256-expert MoE (8 active) with SSM layers, hyper-connections and
+  PLE, run via the `q4_*` examples: matrix multiplies (GEMVs) on the GPU, the remaining
+  oracle-validated logic on the host.
 - **Oracle-validated tokenizer** — hand-rolled BPE that reproduces Hugging Face `tokenizers`
   semantics exactly (verified by differential fuzzing).
 - **Per-layer KV cache** — correct causal attention across all layers, with incremental
@@ -33,7 +39,7 @@ inference engine that ultimately serves an OpenAI-compatible API on modern AMD h
 | **GPU** | AMD via ROCm — currently `gfx1151` (Strix Halo / Ryzen AI Max+); `gfx1201` (Radeon AI PRO R9700) is targeted |
 | **ROCm** | 7.x (tested with ROCm 7.1; `hipcc` on `PATH`) |
 | **Rust** | stable — see [`rust-toolchain.toml`](rust-toolchain.toml) (tested with 1.101) |
-| **Disk** | ~3 GB for the Qwen3-4B `Q4_K_M` model |
+| **Disk** | ~3 GB for the Qwen3-4B `Q4_K_M` model; ~36 GB for the Qwen4-35B `UD-Q4_K_XL` pair |
 
 ## Build
 
@@ -66,15 +72,26 @@ runtime without `LD_LIBRARY_PATH`). The CLI binary lands at `target/release/tezl
 ## Get a model
 
 Model weights are **not** in the repo (`models/` and `*.gguf` are gitignored). Download a GGUF
-quant into `models/`. The project currently targets **Qwen3-4B-Instruct-2507**; unsloth publishes
-GGUF mirrors on Hugging Face. Example (adapt the repo / quant file name to what the repo lists):
+quant into `models/`. The two supported models are **Qwen3-4B-Instruct-2507** and
+**Qwen4-35B-A3B**; unsloth publishes GGUF mirrors on Hugging Face. Qwen3 example:
 
 ```bash
 hf download unsloth/Qwen3-4B-Instruct-2507-GGUF Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
   --local-dir models/
 ```
 
-Multi-part (split) models are supported — pass every part in order (see below).
+### Qwen4-35B-A3B (Qwen4)
+
+The Qwen4 target is the two-part `UD-Q4_K_XL` quant (24.7 GB + 11.5 GB) from
+`unsloth/Qwen4-35B-A3B-GGUF`. Download both parts into `models/` (flattening the
+`UD-Q4_K_XL/` subfolder if your downloader nests it):
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" --local-dir models/
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" --local-dir models/
+```
 
 ## Run
 
@@ -93,13 +110,37 @@ Multi-part (split) models are supported — pass every part in order (see below)
 
 Type one message per line; `/reset` clears the conversation, `/exit` (or `/q`) quits.
 
-### Multi-part model
+### Qwen4-35B-A3B
+
+The CLI and server currently load Qwen3 models only, so Qwen4 is run through the
+`tezllm-core` examples. They take the two GGUF parts in order, a raw prompt, and a
+token count (greedy decoding, no chat template):
 
 ```bash
-./target/release/tezllm-cli run \
+# Hybrid GPU path: GEMVs on the device, SSM / attention / MoE / PLE on the host.
+cargo run --release -p tezllm-core --example q4_gpu_generate -- \
   models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
-  --chat
+  "The capital of France is" 64
+
+# CPU reference path (same arguments; ~0.8 tok/s, useful as a correctness check).
+cargo run --release -p tezllm-core --example q4_generate -- \
+  models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf \
+  "The capital of France is" 64
+```
+
+The prompt and token count are optional (defaults: `"The capital of France is"`, 8 tokens).
+Weight upload takes ~9 s; decode runs at ~18.7–18.9 tok/s on a Radeon 8060S
+(`gfx1151`), bit-identical to the CPU path. Set `TEZLLM_PROFILE=1` (plus
+`TEZLLM_PROFILE_CALLS=1` for per-call-type detail) to print phase / GEMV timing.
+
+To verify that all 912 tensors of both parts resolve and fit on the device:
+
+```bash
+cargo run --release -p tezllm-core --example qwen4_load -- \
+  models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
 ```
 
 ### Options
@@ -115,6 +156,7 @@ Type one message per line; `/reset` clears the conversation, `/exit` (or `/q`) q
 | `--top-p <P>` | `0.95` | Nucleus (top-p) threshold. |
 | `--seed <S>` | `24301` | RNG seed (same seed + prompt ⇒ same output). |
 | `--ctx <N>` | `8192` | KV cache context length (sequence positions). |
+| `--device <D>` | `auto` | Compute backend: `auto` (prefer GPU, fall back to CPU), `gpu`, or `cpu`. |
 
 Generation stats (tokens/sec, load time) go to **stderr**, so stdout stays pipeable.
 
@@ -127,7 +169,8 @@ cargo run --release -p tezllm-cli -- run models/Qwen3-4B-Instruct-2507-Q4_K_M.gg
 ## Serve (OpenAI-compatible API)
 
 `tezllm-server` exposes the loaded model over an OpenAI-compatible REST API, so existing OpenAI
-SDKs and tooling work against it unchanged.
+SDKs and tooling work against it unchanged. It currently serves Qwen3 models only (Qwen4 has
+no server integration yet).
 
 ```bash
 ./target/release/tezllm-server models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
@@ -179,14 +222,10 @@ embed → per layer { attn pre-norm → QKV → per-head QK-norm → RoPE
 This matches llama.cpp's `qwen3.cpp` `build_backbone()` operation-for-operation, which is how the
 implementation was validated.
 
-## Roadmap
-
-- [x] **P0** — core forward pass + CLI (Qwen3-4B), validated end-to-end against llama.cpp
-- [ ] **P1** — OpenAI-compatible serving API — *non-streaming server done; SSE streaming + Jinja
-  chat templates remain*
-- [ ] **P2** — Glimmer 1.5 vision
-- [ ] **P3** — Qwen4-35B (multi-part model validation)
-- [ ] **P4** — kernel tuning + Radeon AI PRO R9700 (`gfx1201`)
+The Qwen4 forward pass (`crates/core/src/qwen4/`) is a hybrid: every matrix multiply runs as a
+HIP GEMV on the device, while the SSM recurrence, attention, hyper-connections, MoE routing and
+PLE stay on the host over the fp32 activations the kernels return. It is driven by the
+`q4_gpu_generate` / `q4_generate` examples above, not by the `Engine` yet.
 
 ## License
 
