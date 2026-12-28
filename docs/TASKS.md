@@ -628,3 +628,68 @@ Unless told otherwise, work the highest-priority incomplete task first.
   cap 4 = 19.1, cap 8 = 20.1 vs fixed k=2 19.7; repetitive prompt: adaptive cap 4
   = 22.7 vs fixed k=4 18.0, k=2 20.6. Helps when the text is hot, neutral
   otherwise. Still slower than plain decode (~30 tok/s).
+
+### T-025 · Fuse Qwen3 attention front-end (norm + RoPE + cache write)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** One kernel replaces q/k RMSNorm, RoPE, and KV-cache writes in Qwen3 decode.
+- **Description:** `step()` currently launches 6 small kernels per layer (2 rmsnorm, 2 rope,
+  2 cache_write) before attention. Fuse them into one `qk_norm_rope_cache` kernel: one
+  block per head handles one q head, its k head, and its v head (v needs only a cache
+  copy), computing the RMS mean-square reduction in shared memory, rotating pairs in
+  place, and writing k/v to the per-layer cache at `pos_ptr`. Saves ~180 launches/token.
+  Keep the separate kernels as fallback; the fused path must be bit-identical in the
+  norm/rope math (same eps, same rotation pairing) and greedy output must be identical.
+- **Feature flag:** `TEZLLM_FUSE_QK=1` env var (plus `--fuse-qk` CLI flag); **default
+  off**. Qwen3-only; disabling restores the exact current launch sequence.
+- **Landed 2026-12-28:** `qk_norm_rope_cache`/`_fp16` kernels + FFI + engine
+  dispatch + `--fuse-qk`. Hip test `qk_norm_rope_cache_matches_separate`
+  passes. Decode 64 tokens: 57.7 vs 55.2 tok/s with `--gemv-mmvq` (flag on
+  vs off); fp16 KV also correct.
+
+### T-026 · Single multi-dtype MMVQ launch per QKV / gate-up group
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** One descriptor-based MMVQ launch per QKV and gate/up group instead of one per tensor.
+- **Description:** `gemv_mmvq_group` shares one activation quantization but launches one
+  GEMV per tensor (3 for QKV, 2 for gate/up) because mixed-quant files give different
+  dtypes. Generalize to a descriptor-based group kernel (pattern of `gemv_multi_fast`):
+  one launch per group, `x` staged once per block in shared memory, warps branch on
+  per-group dtype (Q4_K/Q6_K share the `sudot4` path; Q8_0 included where it fits).
+  Descriptor uploads are cached by hash (they repeat every token). Saves ~108
+  launches/token. Per-error fallback to the current per-tensor launches.
+- **Feature flag:** `TEZLLM_GEMV_GROUP=1` env var (plus `--gemv-group` CLI flag);
+  **default off**. Qwen3-only; disabling restores the exact current behaviour.
+
+### T-027 · Q4_K gate/up MMVQ with 2 warps per row
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Split K across a warp pair to lift Q4_K gate/up past ~190 GB/s.
+- **Description:** Q4_K gate/up is instruction-bound at ~190 GB/s async-cold; block
+  sizes, unrolls, and the 1-row/block K-split (86–131 GB/s) were all neutral or worse.
+  Try the middle ground: 2 warps cooperate on one row (K split in half), 8 rows/block
+  (256 threads), pair reduction via shared memory, x staged once per block. Measure
+  gate async-cold first; keep only if >210 GB/s and end-to-end decode improves.
+  Register pressure must stay under the spill threshold that killed the unroll-4 variant.
+- **Feature flag:** `TEZLLM_MMVQ_2WARP=1` env var; **default off**. Qwen3-only;
+  disabling restores the warp-per-row kernel.
+
+### T-028 · Persistent Qwen3 decode layer kernel
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** One cooperative kernel per layer with grid sync between stages, if T-025..T-027 land ~60 but not 71.6 tok/s.
+- **Description:** HIP graphs measured neutral (host enqueues ahead), so only a
+  persistent kernel removes the remaining kernel boundaries. Probe cooperative-launch
+  support (`hipLaunchCooperativeKernel`) on gfx1151 first; if unavailable, fall back
+  to a persistent GEMV kernel (block loops over rows, x staged once per block). The
+  full per-layer kernel loops norm → QKV → attention → output → gate/up → down with
+  grid.sync() between stages. High risk; do only after T-025..T-027 are measured.
+- **Feature flag:** `TEZLLM_PERSISTENT=1` env var; **default off**. Qwen3-only.

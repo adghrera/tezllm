@@ -2259,6 +2259,90 @@ __global__ void cache_write_fp16_kernel(uint16_t* __restrict__ cache,
     if (i < n) cache[(long long)pos * row_stride + i] = fp32_to_fp16(src[i]);
 }
 
+// Fused QK front-end (T-025): per q head, RMSNorm + RoPE in place; for the
+// first q head of each GQA group, also RMSNorm + RoPE the k head and write
+// k/v into the per-layer cache at pos. One block per q head replaces 6
+// launches (2 rmsnorm + 2 rope + 2 cache_write). FP16 selects fp16 caches.
+template <bool FP16>
+__global__ void qk_norm_rope_cache_kernel(float* __restrict__ q,
+                                          const float* __restrict__ wq,
+                                          float* __restrict__ k,
+                                          const float* __restrict__ wk,
+                                          const float* __restrict__ v,
+                                          float* __restrict__ k_cache_f32,
+                                          uint16_t* __restrict__ k_cache_f16,
+                                          float* __restrict__ v_cache_f32,
+                                          uint16_t* __restrict__ v_cache_f16,
+                                          const int* __restrict__ pos_ptr,
+                                          int n_head, int n_kv, int head_dim,
+                                          long long kv_stride, float eps, float theta) {
+    int h = blockIdx.x;
+    if (h >= n_head) return;
+    int gqa = n_head / n_kv;
+    int hkv = h / gqa;
+    int pos = *pos_ptr;
+    int half = head_dim >> 1;
+    __shared__ float red[256];
+    {
+        float* row = q + (long long)h * head_dim;
+        float acc = 0.f;
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            float val = row[i];
+            acc += val * val;
+        }
+        float scale = rsqrtf(wave_block_sum2<256>(acc, red) / (float)head_dim + eps);
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+            row[i] = row[i] * scale * wq[i];
+        for (int i = threadIdx.x; i < half; i += blockDim.x) {
+            float freq = pos * __powf(theta, -2.0f * (float)i / (float)head_dim);
+            float s, c;
+            __sincosf(freq, &s, &c);
+            float x0 = row[i], x1 = row[i + half];
+            row[i] = x0 * c - x1 * s;
+            row[i + half] = x0 * s + x1 * c;
+        }
+    }
+    if (h % gqa != 0) return;
+    {
+        float* row = k + (long long)hkv * head_dim;
+        float acc = 0.f;
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            float val = row[i];
+            acc += val * val;
+        }
+        float scale = rsqrtf(wave_block_sum2<256>(acc, red) / (float)head_dim + eps);
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+            row[i] = row[i] * scale * wk[i];
+        for (int i = threadIdx.x; i < half; i += blockDim.x) {
+            float freq = pos * __powf(theta, -2.0f * (float)i / (float)head_dim);
+            float s, c;
+            __sincosf(freq, &s, &c);
+            float x0 = row[i], x1 = row[i + half];
+            row[i] = x0 * c - x1 * s;
+            row[i + half] = x0 * s + x1 * c;
+        }
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            if (FP16) {
+                k_cache_f16[(long long)pos * kv_stride + (long long)hkv * head_dim + i] =
+                    fp32_to_fp16(row[i]);
+            } else {
+                k_cache_f32[(long long)pos * kv_stride + (long long)hkv * head_dim + i] = row[i];
+            }
+        }
+    }
+    {
+        const float* vrow = v + (long long)hkv * head_dim;
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+            if (FP16) {
+                v_cache_f16[(long long)pos * kv_stride + (long long)hkv * head_dim + i] =
+                    fp32_to_fp16(vrow[i]);
+            } else {
+                v_cache_f32[(long long)pos * kv_stride + (long long)hkv * head_dim + i] = vrow[i];
+            }
+        }
+    }
+}
+
 TEZLLM_DEV __forceinline__ float4 load4_fp16(const uint16_t* p) {
     // One 8-byte load for 4 fp16 values (alignment: 2-byte rows, but the
     // 4-dim groups start at even offsets — uint64 load requires 8B
@@ -3319,6 +3403,30 @@ int32_t tezllm_cache_write_fp16(uint16_t* cache, const float* src, const int* po
                                 int32_t n, int64_t row_stride, hipStream_t stream) {
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
     cache_write_fp16_kernel<<<grid, block, 0, stream>>>(cache, src, pos_ptr, n, row_stride);
+    return launch_ok();
+}
+
+int32_t tezllm_qk_norm_rope_cache(float* q, const float* wq, float* k, const float* wk,
+                                   const float* v, float* k_cache, float* v_cache,
+                                   const int* pos_ptr, int32_t n_head, int32_t n_kv,
+                                   int32_t head_dim, int64_t kv_stride, float eps, float theta,
+                                   hipStream_t stream) {
+    dim3 grid((unsigned)n_head), block(256);
+    qk_norm_rope_cache_kernel<false><<<grid, block, 0, stream>>>(
+        q, wq, k, wk, v, k_cache, nullptr, v_cache, nullptr,
+        pos_ptr, n_head, n_kv, head_dim, kv_stride, eps, theta);
+    return launch_ok();
+}
+
+int32_t tezllm_qk_norm_rope_cache_fp16(float* q, const float* wq, float* k, const float* wk,
+                                        const float* v, uint16_t* k_cache, uint16_t* v_cache,
+                                        const int* pos_ptr, int32_t n_head, int32_t n_kv,
+                                        int32_t head_dim, int64_t kv_stride, float eps, float theta,
+                                        hipStream_t stream) {
+    dim3 grid((unsigned)n_head), block(256);
+    qk_norm_rope_cache_kernel<true><<<grid, block, 0, stream>>>(
+        q, wq, k, wk, v, nullptr, k_cache, nullptr, v_cache,
+        pos_ptr, n_head, n_kv, head_dim, kv_stride, eps, theta);
     return launch_ok();
 }
 

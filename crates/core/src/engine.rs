@@ -55,6 +55,13 @@ fn mmvq_enabled() -> bool {
     *ONCE.get_or_init(|| std::env::var("TEZLLM_GEMV_MMVQ").is_ok())
 }
 
+/// Fused QK front-end (T-025): one launch for q/k norm + RoPE + cache
+/// writes instead of six. Default off.
+fn fuse_qk_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("TEZLLM_FUSE_QK").is_ok())
+}
+
 fn gemv(
     w: *const std::ffi::c_void,
     dtype: i32,
@@ -376,40 +383,73 @@ impl GpuBackend {
                 ],
             )?;
             unsafe {
-                // Per-head QK RMSNorm (in place), then RoPE (in place).
-                hip::rmsnorm(
-                    q, lw.attn_q_norm.f32_ptr(), q,
-                    n_head, head_dim, head_dim, head_dim, c.rms_eps,
-                )?;
-                hip::rmsnorm(
-                    k, lw.attn_k_norm.f32_ptr(), k,
-                    n_kv, head_dim, head_dim, head_dim, c.rms_eps,
-                )?;
-                hip::rope(q, n_head, head_dim, pos_ptr, c.rope_theta)?;
-                hip::rope(k, n_kv, head_dim, pos_ptr, c.rope_theta)?;
-                // KV cache write — into *this layer's* slice of the cache.
-                if self.kv.fp16 {
-                    let (k_base, v_base) = (
-                        self.kv.k_ptr_layer_fp16(l),
-                        self.kv.v_ptr_layer_fp16(l),
-                    );
-                    hip::cache_write_fp16(k_base, k, pos_ptr, kvdim, kv_stride)?;
-                    hip::cache_write_fp16(v_base, v, pos_ptr, kvdim, kv_stride)?;
-                    hip::attn_fp16(
-                        q, k_base, v_base, fp(&self.attn_out),
-                        fp(&self.attn_partial), fp(&self.attn_ml),
-                        n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
-                    )?;
+                if fuse_qk_enabled() {
+                    // Fused front-end (T-025): norm + RoPE + cache writes
+                    // in one launch; attention reads the cache as usual.
+                    if self.kv.fp16 {
+                        let (k_base, v_base) = (
+                            self.kv.k_ptr_layer_fp16(l),
+                            self.kv.v_ptr_layer_fp16(l),
+                        );
+                        hip::qk_norm_rope_cache_fp16(
+                            q, lw.attn_q_norm.f32_ptr(), k, lw.attn_k_norm.f32_ptr(), v,
+                            k_base, v_base, pos_ptr, n_head, n_kv, head_dim, kv_stride,
+                            c.rms_eps, c.rope_theta,
+                        )?;
+                        hip::attn_fp16(
+                            q, k_base, v_base, fp(&self.attn_out),
+                            fp(&self.attn_partial), fp(&self.attn_ml),
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                        )?;
+                    } else {
+                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        hip::qk_norm_rope_cache(
+                            q, lw.attn_q_norm.f32_ptr(), k, lw.attn_k_norm.f32_ptr(), v,
+                            k_base, v_base, pos_ptr, n_head, n_kv, head_dim, kv_stride,
+                            c.rms_eps, c.rope_theta,
+                        )?;
+                        hip::attn(
+                            q, k_base, v_base, fp(&self.attn_out),
+                            fp(&self.attn_partial), fp(&self.attn_ml),
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                        )?;
+                    }
                 } else {
-                    let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
-                    hip::cache_write(k_base, k, pos_ptr, kvdim, kv_stride)?;
-                    hip::cache_write(v_base, v, pos_ptr, kvdim, kv_stride)?;
-                    // Causal attention over this layer's cache.
-                    hip::attn(
-                        q, k_base, v_base, fp(&self.attn_out),
-                        fp(&self.attn_partial), fp(&self.attn_ml),
-                        n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                    // Per-head QK RMSNorm (in place), then RoPE (in place).
+                    hip::rmsnorm(
+                        q, lw.attn_q_norm.f32_ptr(), q,
+                        n_head, head_dim, head_dim, head_dim, c.rms_eps,
                     )?;
+                    hip::rmsnorm(
+                        k, lw.attn_k_norm.f32_ptr(), k,
+                        n_kv, head_dim, head_dim, head_dim, c.rms_eps,
+                    )?;
+                    hip::rope(q, n_head, head_dim, pos_ptr, c.rope_theta)?;
+                    hip::rope(k, n_kv, head_dim, pos_ptr, c.rope_theta)?;
+                    // KV cache write — into *this layer's* slice of the cache.
+                    if self.kv.fp16 {
+                        let (k_base, v_base) = (
+                            self.kv.k_ptr_layer_fp16(l),
+                            self.kv.v_ptr_layer_fp16(l),
+                        );
+                        hip::cache_write_fp16(k_base, k, pos_ptr, kvdim, kv_stride)?;
+                        hip::cache_write_fp16(v_base, v, pos_ptr, kvdim, kv_stride)?;
+                        hip::attn_fp16(
+                            q, k_base, v_base, fp(&self.attn_out),
+                            fp(&self.attn_partial), fp(&self.attn_ml),
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                        )?;
+                    } else {
+                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        hip::cache_write(k_base, k, pos_ptr, kvdim, kv_stride)?;
+                        hip::cache_write(v_base, v, pos_ptr, kvdim, kv_stride)?;
+                        // Causal attention over this layer's cache.
+                        hip::attn(
+                            q, k_base, v_base, fp(&self.attn_out),
+                            fp(&self.attn_partial), fp(&self.attn_ml),
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                        )?;
+                    }
                 }
             }
             // Output projection + residual.

@@ -309,6 +309,20 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn tezllm_qk_norm_rope_cache(
+        q: *mut f32, wq: *const f32, k: *mut f32, wk: *const f32, v: *const f32,
+        k_cache: *mut f32, v_cache: *mut f32, pos_ptr: *const i32,
+        n_head: i32, n_kv: i32, head_dim: i32, kv_stride: i64, eps: f32, theta: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn tezllm_qk_norm_rope_cache_fp16(
+        q: *mut f32, wq: *const f32, k: *mut f32, wk: *const f32, v: *const f32,
+        k_cache: *mut u16, v_cache: *mut u16, pos_ptr: *const i32,
+        n_head: i32, n_kv: i32, head_dim: i32, kv_stride: i64, eps: f32, theta: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn tezllm_attn(
         q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
         partial: *mut f32, ml: *mut f32,
@@ -903,6 +917,36 @@ pub unsafe fn cache_write(
     finish(tezllm_cache_write(cache, src, pos_ptr, n as i32, row_stride as i64, current_stream()))
 }
 
+/// Fused QK front-end (T-025): q/k RMSNorm + RoPE + KV cache write in one
+/// launch. `q`/`k` are normalized and rotated in place; k/v land in the
+/// per-layer cache at `pos_ptr`. `kv_stride` is in elements (fp32 cache).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qk_norm_rope_cache(
+    q: *mut f32, wq: *const f32, k: *mut f32, wk: *const f32, v: *const f32,
+    k_cache: *mut f32, v_cache: *mut f32, pos_ptr: *const i32,
+    n_head: usize, n_kv: usize, head_dim: usize, kv_stride: usize, eps: f32, theta: f32,
+) -> Result<()> {
+    finish(tezllm_qk_norm_rope_cache(
+        q, wq, k, wk, v, k_cache, v_cache, pos_ptr,
+        n_head as i32, n_kv as i32, head_dim as i32, kv_stride as i64, eps, theta,
+        current_stream(),
+    ))
+}
+
+/// Like [`qk_norm_rope_cache`], but the caches store fp16.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qk_norm_rope_cache_fp16(
+    q: *mut f32, wq: *const f32, k: *mut f32, wk: *const f32, v: *const f32,
+    k_cache: *mut u16, v_cache: *mut u16, pos_ptr: *const i32,
+    n_head: usize, n_kv: usize, head_dim: usize, kv_stride: usize, eps: f32, theta: f32,
+) -> Result<()> {
+    finish(tezllm_qk_norm_rope_cache_fp16(
+        q, wq, k, wk, v, k_cache, v_cache, pos_ptr,
+        n_head as i32, n_kv as i32, head_dim as i32, kv_stride as i64, eps, theta,
+        current_stream(),
+    ))
+}
+
 /// Like [`cache_write`], but the cache stores fp16 (converting on write).
 pub unsafe fn cache_write_fp16(
     cache: *mut u16, src: *const f32, pos_ptr: *const i32, n: usize, row_stride: usize,
@@ -1302,6 +1346,65 @@ mod tests {
         row[16] = 0x00;
         assert_eq!(refcpu::dequant_at(refcpu::Q5_K, &row, 0), 10.0);
         assert_eq!(refcpu::row_bytes(refcpu::Q5_K, 512).unwrap(), 512 / 256 * 176);
+    }
+
+    #[test]
+    #[ignore]
+    fn qk_norm_rope_cache_matches_separate() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (n_head, n_kv, head_dim) = (4usize, 2usize, 128usize);
+        let pos = 7i32;
+        let kv_stride = n_kv * head_dim;
+        let mut seed = 0x5EED_0001_0002_0003_u64;
+        let q = random_f32s(n_head * head_dim, &mut seed);
+        let k = random_f32s(n_kv * head_dim, &mut seed);
+        let v = random_f32s(n_kv * head_dim, &mut seed);
+        let wq = random_f32s(head_dim, &mut seed);
+        let wk = random_f32s(head_dim, &mut seed);
+        let theta = 5_000_000.0f32;
+        let eps = 1e-6f32;
+        let up = |data: &[f32]| Buffer::upload(&f32s_to_bytes(data)).unwrap();
+        let pos_buf = Buffer::upload(&pos.to_le_bytes()).unwrap();
+        // Separate path.
+        let q_a = up(&q);
+        let k_a = up(&k);
+        let v_a = up(&v);
+        let kc_a = Buffer::alloc(kv_stride * 4).unwrap();
+        let vc_a = Buffer::alloc(kv_stride * 4).unwrap();
+        unsafe {
+            rmsnorm(q_a.ptr().cast(), up(&wq).ptr().cast(), q_a.ptr().cast(), n_head, head_dim, head_dim, head_dim, eps).unwrap();
+            rmsnorm(k_a.ptr().cast(), up(&wk).ptr().cast(), k_a.ptr().cast(), n_kv, head_dim, head_dim, head_dim, eps).unwrap();
+            rope(q_a.ptr().cast(), n_head, head_dim, pos_buf.ptr().cast(), theta).unwrap();
+            rope(k_a.ptr().cast(), n_kv, head_dim, pos_buf.ptr().cast(), theta).unwrap();
+            cache_write(kc_a.ptr().cast(), k_a.ptr().cast(), pos_buf.ptr().cast(), n_kv * head_dim, kv_stride).unwrap();
+            cache_write(vc_a.ptr().cast(), v_a.ptr().cast(), pos_buf.ptr().cast(), n_kv * head_dim, kv_stride).unwrap();
+        }
+        // Fused path.
+        let q_b = up(&q);
+        let k_b = up(&k);
+        let v_b = up(&v);
+        let kc_b = Buffer::alloc(kv_stride * 4).unwrap();
+        let vc_b = Buffer::alloc(kv_stride * 4).unwrap();
+        unsafe {
+            qk_norm_rope_cache(
+                q_b.ptr().cast(), up(&wq).ptr().cast(), k_b.ptr().cast(), up(&wk).ptr().cast(),
+                v_b.ptr().cast(), kc_b.ptr().cast(), vc_b.ptr().cast(), pos_buf.ptr().cast(),
+                n_head, n_kv, head_dim, kv_stride, eps, theta,
+            )
+            .unwrap();
+        }
+        Device::synchronize().unwrap();
+        for (name, a, b) in [
+            ("q", q_a, q_b),
+            ("k_cache", kc_a, kc_b),
+            ("v_cache", vc_a, vc_b),
+        ] {
+            let ga = bytes_to_f32s(&a.download().unwrap());
+            let gb = bytes_to_f32s(&b.download().unwrap());
+            for (i, (x, y)) in ga.iter().zip(gb.iter()).enumerate() {
+                assert!((x - y).abs() < 2e-4 * x.abs().max(1.0), "{name}[{i}]: separate {x} vs fused {y}");
+            }
+        }
     }
 
     #[test]

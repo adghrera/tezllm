@@ -851,3 +851,12 @@ fast 181 GB/s; down 9x2048 Q5_K cols 512 plain 169; Q6_K down plain
 profile: MoE wall ~12 ms/token vs ~4.4 ms of kernel time at these
 rates — decode is serialization-bound by per-layer D2H round trips,
 not kernel bandwidth.
+
+
+## 2026-12-28 — T-025 fused QK front-end
+
+`qk_norm_rope_cache` (fp32 + fp16 variants) replaces 6 launches/layer
+(2 rmsnorm + 2 rope + 2 cache_write) with 1, behind `--fuse-qk` /
+`TEZLLM_FUSE_QK=1`, default off. Hip test vs separate launches passes.
+Qwen3-4B, `--gemv-mmvq`: 64-token decode 57.7 vs 55.2 tok/s (flag on vs
+off). First measurable win from launch reduction; Phase 2 (T-026) next.

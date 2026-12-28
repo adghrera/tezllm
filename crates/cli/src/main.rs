@@ -118,6 +118,12 @@ enum Cmd {
         #[arg(long)]
         gemv_mmvq: bool,
 
+        /// Fused QK front-end (T-025, Qwen3 only): one launch for q/k
+        /// norm + RoPE + KV-cache writes. Same as TEZLLM_FUSE_QK=1.
+        /// Off by default.
+        #[arg(long)]
+        fuse_qk: bool,
+
         /// HIP graphs (T-016): capture one decode step and replay it per
         /// token. Same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
@@ -209,6 +215,12 @@ enum Cmd {
         #[arg(long)]
         gemv_mmvq: bool,
 
+        /// Fused QK front-end (T-025, Qwen3 only): one launch for q/k
+        /// norm + RoPE + KV-cache writes. Same as TEZLLM_FUSE_QK=1.
+        /// Off by default.
+        #[arg(long)]
+        fuse_qk: bool,
+
         /// HIP graphs (T-016): same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
         hip_graphs: bool,
@@ -268,6 +280,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             draft_tokens,
             kv_fp16,
             gemv_mmvq,
+            fuse_qk,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -282,6 +295,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if gemv_mmvq {
                 std::env::set_var("TEZLLM_GEMV_MMVQ", "1");
+            }
+            if fuse_qk {
+                std::env::set_var("TEZLLM_FUSE_QK", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
@@ -345,6 +361,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             draft_tokens,
             kv_fp16,
             gemv_mmvq,
+            fuse_qk,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -359,6 +376,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if gemv_mmvq {
                 std::env::set_var("TEZLLM_GEMV_MMVQ", "1");
+            }
+            if fuse_qk {
+                std::env::set_var("TEZLLM_FUSE_QK", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
