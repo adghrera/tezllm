@@ -154,12 +154,12 @@ impl Qwen4Engine {
             && self.fwd.w.nextn.is_some()
     }
 
-    /// Draft chain length (`--draft-tokens`, default 4).
+    /// Draft chain length (`--draft-tokens`, default 2).
     fn draft_tokens(&self) -> usize {
         std::env::var("TEZLLM_DRAFT_TOKENS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4)
+            .unwrap_or(2)
             .clamp(1, 8)
     }
 

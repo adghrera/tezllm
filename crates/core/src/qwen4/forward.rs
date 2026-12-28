@@ -559,6 +559,11 @@ impl DevSsm {
 struct DevHc {
     /// Per trunk layer: (attn norm, ffn norm) device buffers.
     norms: Vec<(Buffer, Buffer)>,
+    /// MTP draft layer (`blk.<n_trunk>`, present only with MTP on):
+    /// (attn norm, ffn norm) device buffers.
+    nextn_norms: Option<(Buffer, Buffer)>,
+    /// MTP draft head norm device buffer (present only with MTP on).
+    nextn_head_norm: Option<Buffer>,
     head_norm: Buffer,
     res: Buffer,
     xn: Buffer,
@@ -993,8 +998,27 @@ impl Qwen4Forward {
                     Buffer::upload(&f32_slice_to_bytes(&l.hc_ffn_norm))?,
                 ));
             }
+            // MTP draft norms, uploaded only when the draft block is
+            // loaded (TEZLLM_QWEN4_MTP=1); without them the draft falls
+            // back to the host hc_mix path exactly as before.
+            let (nextn_norms, nextn_head_norm) = match (&w.nextn_layer, &w.nextn) {
+                (Some(layer), Some(nextn))
+                    if layer.hc_attn_down_inject.gpu.is_some() =>
+                {
+                    (
+                        Some((
+                            Buffer::upload(&f32_slice_to_bytes(&layer.hc_attn_norm))?,
+                            Buffer::upload(&f32_slice_to_bytes(&layer.hc_ffn_norm))?,
+                        )),
+                        Some(Buffer::upload(&f32_slice_to_bytes(&nextn.hc_head_norm))?),
+                    )
+                }
+                _ => (None, None),
+            };
             Some(DevHc {
                 norms,
+                nextn_norms,
+                nextn_head_norm,
                 head_norm: Buffer::upload(&f32_slice_to_bytes(&w.head.hc_norm))?,
                 res: Buffer::alloc(hc * e * 4)?,
                 xn: Buffer::alloc(hc * e * 4)?,
@@ -1169,6 +1193,60 @@ impl Qwen4Forward {
                 .unwrap()
                 .run(res_hc, norm_ptr, w_down, w_up, false)
                 .expect("hc_mix_head device");
+            return mixed;
+        }
+        self.hc_mix_head_host(res_hc, w_norm, w_down, w_up)
+    }
+
+    /// MTP draft `hc_mix`: device path when the draft layer's norms were
+    /// uploaded into `DevHc` (MTP on + `TEZLLM_DEV_HC` not disabled),
+    /// host path otherwise. One round trip instead of two GEMV round
+    /// trips per mixer.
+    fn hc_mix_nextn(
+        &self,
+        is_attn: bool,
+        res_hc: &[f32],
+        w_norm: &[f32],
+        w_up: &HostTensor,
+        w_down_inject: &HostTensor,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if self.dev_hc.borrow().as_ref().and_then(|dh| dh.nextn_norms.as_ref()).is_some() {
+            let norm_ptr = {
+                let dh = self.dev_hc.borrow();
+                let dh = dh.as_ref().unwrap();
+                let norms = dh.nextn_norms.as_ref().unwrap();
+                if is_attn { norms.0.ptr().cast::<f32>() } else { norms.1.ptr().cast::<f32>() }
+            };
+            let mut dh = self.dev_hc.borrow_mut();
+            return dh
+                .as_mut()
+                .unwrap()
+                .run(res_hc, norm_ptr, w_down_inject, w_up, true)
+                .expect("hc_mix_nextn device");
+        }
+        self.hc_mix_host(res_hc, w_norm, w_up, w_down_inject)
+    }
+
+    /// MTP draft head mixer: device path when the draft head norm was
+    /// uploaded into `DevHc`, host path otherwise.
+    fn hc_mix_nextn_head(
+        &self,
+        res_hc: &[f32],
+        w_norm: &[f32],
+        w_down: &HostTensor,
+        w_up: &HostTensor,
+    ) -> Vec<f32> {
+        if self.dev_hc.borrow().as_ref().and_then(|dh| dh.nextn_head_norm.as_ref()).is_some() {
+            let norm_ptr = {
+                let dh = self.dev_hc.borrow();
+                dh.as_ref().unwrap().nextn_head_norm.as_ref().unwrap().ptr().cast::<f32>()
+            };
+            let mut dh = self.dev_hc.borrow_mut();
+            let (mixed, _) = dh
+                .as_mut()
+                .unwrap()
+                .run(res_hc, norm_ptr, w_down, w_up, false)
+                .expect("hc_mix_nextn_head device");
             return mixed;
         }
         self.hc_mix_head_host(res_hc, w_norm, w_down, w_up)
@@ -2376,8 +2454,10 @@ impl Qwen4Forward {
         }
         let t_stage = std::time::Instant::now();
 
-        // One full layer: attn then MoE, with hc mixing.
-        let (attn_in, inject_a) = self.hc_mix_host(
+        // One full layer: attn then MoE, with hc mixing (device path
+        // when the draft norms are resident, host path otherwise).
+        let (attn_in, inject_a) = self.hc_mix_nextn(
+            true,
             &res_hc,
             &layer.hc_attn_norm,
             &layer.hc_attn_up,
@@ -2398,7 +2478,8 @@ impl Qwen4Forward {
         }
         let t_stage = std::time::Instant::now();
 
-        let (ffn_in, inject_f) = self.hc_mix_host(
+        let (ffn_in, inject_f) = self.hc_mix_nextn(
+            false,
             &res_hc,
             &layer.hc_ffn_norm,
             &layer.hc_ffn_up,
@@ -2413,7 +2494,7 @@ impl Qwen4Forward {
         let t_stage = std::time::Instant::now();
 
         // Head mixer + output projection, on the nextn head weights.
-        let head_out = self.hc_mix_head_host(
+        let head_out = self.hc_mix_nextn_head(
             &res_hc,
             &nextn.hc_head_norm,
             &nextn.hc_head_down,

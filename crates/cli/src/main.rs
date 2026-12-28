@@ -104,16 +104,16 @@ enum Cmd {
         spec_decode: bool,
 
         /// Max draft tokens per speculative round (default 2).
-        #[arg(long, default_value_t = 2)]
-        draft_tokens: usize,
+        #[arg(long)]
+        draft_tokens: Option<usize>,
 
         /// fp16 KV cache (T-017): halve K/V memory traffic. Same as
         /// TEZLLM_KV_FP16=1. Off by default.
         #[arg(long)]
         kv_fp16: bool,
 
-        /// MMVQ-style Q4_K GEMV (T-019): int8 activation quantization +
-        /// 8-warp K-split sudot4 dots. Same as TEZLLM_GEMV_MMVQ=1.
+        /// MMVQ-style int8 GEMV (T-019): Q4_K/Q6_K/Q8_0 with shared-memory
+        /// x staging + sudot4 dots. Same as TEZLLM_GEMV_MMVQ=1.
         /// Off by default.
         #[arg(long)]
         gemv_mmvq: bool,
@@ -128,6 +128,12 @@ enum Cmd {
         /// Same as TEZLLM_QWEN4_MTP=1. Off by default.
         #[arg(long)]
         mtp: bool,
+
+        /// Fast Qwen4 GEMV/GEMM kernels (T-021, Qwen4 only): shared-memory
+        /// staged sudot4 kernels. Same as TEZLLM_QWEN4_GEMM_FAST=1.
+        /// Off by default.
+        #[arg(long)]
+        qwen4_gemm_fast: bool,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -179,14 +185,14 @@ enum Cmd {
         spec_decode: bool,
 
         /// Max draft tokens per speculative round (default 2).
-        #[arg(long, default_value_t = 2)]
-        draft_tokens: usize,
+        #[arg(long)]
+        draft_tokens: Option<usize>,
 
         /// fp16 KV cache (T-017): same as TEZLLM_KV_FP16=1. Off by default.
         #[arg(long)]
         kv_fp16: bool,
 
-        /// MMVQ-style Q4_K GEMV (T-019): same as TEZLLM_GEMV_MMVQ=1.
+        /// MMVQ-style int8 GEMV (T-019): same as TEZLLM_GEMV_MMVQ=1.
         /// Off by default.
         #[arg(long)]
         gemv_mmvq: bool,
@@ -199,6 +205,11 @@ enum Cmd {
         /// TEZLLM_QWEN4_MTP=1. Off by default.
         #[arg(long)]
         mtp: bool,
+
+        /// Fast Qwen4 GEMV/GEMM kernels (T-021, Qwen4 only): same as
+        /// TEZLLM_QWEN4_GEMM_FAST=1. Off by default.
+        #[arg(long)]
+        qwen4_gemm_fast: bool,
     },
 }
 
@@ -235,6 +246,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             gemv_mmvq,
             hip_graphs,
             mtp,
+            qwen4_gemm_fast,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -248,18 +260,24 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
             }
+            if qwen4_gemm_fast {
+                std::env::set_var("TEZLLM_QWEN4_GEMM_FAST", "1");
+            }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
-                std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+                std::env::set_var(
+                    "TEZLLM_DRAFT_TOKENS",
+                    draft_tokens.unwrap_or(2).to_string(),
+                );
             }
             if mtp {
                 std::env::set_var("TEZLLM_QWEN4_MTP", "1");
-                // --draft-tokens defaults to 2 (Qwen3 spec); MTP wants 4
-                // unless the user explicitly picked another value.
-                if draft_tokens != 2 {
-                    std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+                // MTP wants 4 draft tokens by default; an explicit
+                // --draft-tokens wins (including 2).
+                if let Some(n) = draft_tokens {
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", n.to_string());
                 } else if std::env::var("TEZLLM_DRAFT_TOKENS").is_err() {
-                    std::env::set_var("TEZLLM_DRAFT_TOKENS", "4");
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", "2");
                 }
             }
             run_model(
@@ -297,6 +315,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             gemv_mmvq,
             hip_graphs,
             mtp,
+            qwen4_gemm_fast,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -310,16 +329,22 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
             }
+            if qwen4_gemm_fast {
+                std::env::set_var("TEZLLM_QWEN4_GEMM_FAST", "1");
+            }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
-                std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+                std::env::set_var(
+                    "TEZLLM_DRAFT_TOKENS",
+                    draft_tokens.unwrap_or(2).to_string(),
+                );
             }
             if mtp {
                 std::env::set_var("TEZLLM_QWEN4_MTP", "1");
-                if draft_tokens != 2 {
-                    std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+                if let Some(n) = draft_tokens {
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", n.to_string());
                 } else if std::env::var("TEZLLM_DRAFT_TOKENS").is_err() {
-                    std::env::set_var("TEZLLM_DRAFT_TOKENS", "4");
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", "2");
                 }
             }
             run_bench(

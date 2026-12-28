@@ -772,9 +772,12 @@ pub const MAX_GEMM_TOKENS: usize = 8;
 
 /// `gemv_batch` limits, sized for one layer's batched verification
 /// (all positions' expert groups in a single launch).
-const MAX_BATCH_GROUPS: usize = 128;
+// MoE at batch 8 needs 8 positions * (2*8 experts + 2 shared) = 144
+// gate/up groups and 72 * 2048 = 147456 down rows, so the caps must
+// cover B=8, not just B=4.
+const MAX_BATCH_GROUPS: usize = 256;
 const MAX_BATCH_X: usize = 65536; // 256 KiB
-const MAX_BATCH_Y: usize = 131072; // 512 KiB
+const MAX_BATCH_Y: usize = 262144; // 1 MiB
 
 /// One GEMV in a batch: rows `[r0, r1)` of a tensor, driven by one input.
 pub struct GemvReq<'a> {

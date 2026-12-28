@@ -7,7 +7,8 @@ ROCm/HIP, with **no dependency on llama.cpp or ggml**. The aim is a lightweight,
 inference engine that ultimately serves an OpenAI-compatible API on modern AMD hardware.
 
 > **Status.** Qwen3-4B and Qwen4-35B-A3B both run through the `tezllm-cli` (GPU, with a CPU
-> fallback) and match llama.cpp end-to-end; Qwen4 decode runs at ~19 tok/s on a Radeon 8060S.
+> fallback) and match llama.cpp end-to-end. On a Radeon 8060S (`gfx1151`), Qwen3-4B decode
+> runs at ~53 tok/s with `--gemv-mmvq` (llama.cpp: ~72 tok/s) and Qwen4 decode at ~30 tok/s.
 > The OpenAI-compatible server currently serves Qwen3 only. See
 > [`docs/TASKS.md`](docs/TASKS.md) for current work and
 > [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured numbers.
@@ -64,9 +65,36 @@ runtime without `LD_LIBRARY_PATH`). The CLI binary lands at `target/release/tezl
 
 ### Runtime environment variables
 
-| Variable | Purpose |
-|---|---|
-| `TEZLLM_SYNC=1` | Synchronize after every kernel launch (debug aid; kernels are async by default). |
+Most feature flags can be set either as a CLI flag (see
+[Options](#options)) or by setting the corresponding environment variable
+before starting the process; the CLI flags are equivalent to setting the
+variable. All feature flags are **off by default** — disabling them restores
+the plain per-token path exactly.
+
+| Variable | CLI flag | Default | Purpose |
+|---|---|---|---|
+| `TEZLLM_PREFILL_GEMM=1` | `--prefill-gemm` | off | Batched prefill (T-015): forward prompt chunks of 8 tokens with GEMM kernels instead of per-token GEMVs. Qwen3 GPU only; ~3× prefill. |
+| `TEZLLM_SPEC_DECODE=1` | `--spec-decode` | off | Speculative decoding (T-013, Qwen3, greedy only): n-gram drafts verified in one batched pass. Roughly neutral on Qwen3; kept for experimentation. |
+| `TEZLLM_DRAFT_TOKENS=<N>` | `--draft-tokens <N>` | `2` | Max draft tokens per speculative round (1–8; also used by `--mtp`). |
+| `TEZLLM_KV_FP16=1` | `--kv-fp16` | off | fp16 KV cache (T-017, Qwen3 only): halves K/V memory (scores stay fp32). Roughly neutral on speed until long contexts. |
+| `TEZLLM_GEMV_MMVQ=1` | `--gemv-mmvq` | off | MMVQ-style int8 GEMV (T-019, Qwen3): Q4_K/Q6_K/Q8_0 decode GEMVs with shared-memory x staging + `sudot4` dots. ~53 tok/s on Qwen3-4B vs ~46 without. |
+| `TEZLLM_HIP_GRAPHS=1` | `--hip-graphs` | off | HIP graphs (T-016, Qwen3): capture one decode step and replay it per token. Measured neutral (host already enqueues ahead of the GPU). |
+| `TEZLLM_QWEN4_MTP=1` | `--mtp` | off | MTP speculative decoding (T-020, Qwen4 only, greedy only): draft with the built-in `blk.40.nextn` block, verify with the trunk in one batched pass. Still slower than plain Qwen4 decode (~20 vs ~30 tok/s); the draft block loads only when set. |
+| `TEZLLM_QWEN4_GEMM_FAST=1` | `--qwen4-gemm-fast` | off | Fast Qwen4 GEMV/GEMM kernels (T-021, Qwen4 only): shared-memory staged `sudot4` kernels. ~30 tok/s Qwen4 decode vs ~29 without. |
+| `TEZLLM_SYNC=1` | — | off | Synchronize after every kernel launch (debug aid; kernels are async by default). |
+| `TEZLLM_PROFILE=1` | — | off | Per-phase / per-kernel timing (`TEZLLM_PROFILE_CALLS=1` adds a per-call table). |
+| `TEZLLM_DEVICE=<auto\|gpu\|cpu>` | `--device <D>` | `auto` | Backend selection when `--device` is not given. |
+| `TEZLLM_DEV_SSM=0` / `TEZLLM_DEV_HC=0` / `TEZLLM_DEV_MOE=0` | — | on | Qwen4 kill switches: fall back to the host SSM / hyper-connection / MoE paths. |
+| `TEZLLM_HEARTBEAT=<µs\|0>` | — | 25 µs | Qwen4 keep-awake heartbeat between GEMVs; `0` disables. |
+| `TEZLLM_MMVQ_BLOCK=<128\|256\|512\|1024>` | — | `512` | MMVQ block size (threads per block) tuning knob; measured neutral. |
+| `TEZLLM_MTP_DEBUG=1` | — | off | Print MTP round / drafted / accepted statistics. |
+| `TEZLLM_NEXTN_TIMING=1` | — | off | Print per-stage timing for each MTP draft forward. |
+| `TEZLLM_HIP_GRAPHS_DEBUG=1` | — | off | Verbose HIP graph capture diagnostics. |
+| `TEZLLM_DEBUG_BATCH=1` | — | off | Verbose Qwen4 `gemv_batch` diagnostics. |
+| `TEZLLM_CHAT_DEBUG=1` | — | off | Verbose chat-session diagnostics. |
+
+The Qwen4 sparse-attention flag `TEZLLM_QWEN4_SPARSE_ATTN` (T-018) is
+reserved for future work and currently has no effect.
 
 ## Get a model
 
@@ -126,10 +154,16 @@ applied, `--device auto` by default):
   models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf --chat
 ```
 
-Weight upload takes ~9 s; decode runs at ~19 tok/s on a Radeon 8060S
-(`gfx1151`). Qwen4 chat re-prefills the whole conversation on each turn (its
-state is recurrent), so later turns are slower than Qwen3's incremental cache
-reuse. `--device cpu` runs the same forward pass on the host (~1 tok/s).
+Weight upload takes ~10 s; decode runs at ~30 tok/s on a Radeon 8060S
+(`gfx1151`, with `--qwen4-gemm-fast`). Qwen4 chat is incremental: it forwards
+only the new suffix each turn and carries the recurrent state (SSM, conv,
+PLE, KV) across turns. `--device cpu` runs the same forward pass on the
+host (~1 tok/s).
+
+Qwen4 MTP speculative decoding (`--mtp`, greedy only) drafts with the
+built-in `blk.40.nextn` block and verifies with the trunk in one batched
+pass. It is still slower than plain decode (~20 vs ~30 tok/s at the default
+`--draft-tokens 2`), so it stays off by default; see `docs/TASKS.md` (T-020).
 
 Raw-prompt, no-chat-template generation is still available via the examples
 (`q4_gpu_generate` for the hybrid GPU path, `q4_generate` for the CPU
@@ -139,18 +173,39 @@ Set `TEZLLM_PROFILE=1` (plus `TEZLLM_PROFILE_CALLS=1`) for phase / GEMV timing.
 
 ### Options
 
+`run` and `bench` share the performance flags below; `run` also takes the
+sampling flags. Every performance flag is off by default and is equivalent
+to its `TEZLLM_*` environment variable (see
+[Runtime environment variables](#runtime-environment-variables)).
+
 | Flag | Default | Description |
 |---|---|---|
 | `--prompt <PROMPT>` | — | One-shot prompt (chat template applied). Mutually exclusive with `--chat`. |
 | `--chat` | off | Interactive chat REPL. |
 | `--system <SYSTEM>` | — | System prompt (chat modes). |
-| `--max-tokens <N>` | `256` | Maximum tokens to generate per turn. |
+| `--max-tokens <N>` | `256` (`run`); `64` (`bench`) | Maximum tokens to generate per turn / per decode-benchmark run. |
 | `--temp <T>` | `0.6` | Sampling temperature (`0` = greedy). |
 | `--top-k <K>` | `20` | Top-k truncation. |
 | `--top-p <P>` | `0.95` | Nucleus (top-p) threshold. |
+| `--min-p <P>` | `0.0` | Min-p threshold (`0` = disabled). |
+| `--repeat-penalty <P>` | `1.0` | llama.cpp-style repetition penalty (`1.0` = disabled). |
+| `--freq-penalty <P>` | `0.0` | OpenAI frequency penalty, scaled by token count. |
+| `--presence-penalty <P>` | `0.0` | OpenAI presence penalty, flat per token. |
 | `--seed <S>` | `24301` | RNG seed (same seed + prompt ⇒ same output). |
-| `--ctx <N>` | `8192` | KV cache context length (sequence positions). |
+| `--ctx <N>` | `8192` (`run`); `2048` (`bench`) | KV cache context length (sequence positions). |
 | `--device <D>` | `auto` | Compute backend: `auto` (prefer GPU, fall back to CPU), `gpu`, or `cpu`. |
+| `--prefill-gemm` | off | Batched prefill (T-015, Qwen3 GPU only). `TEZLLM_PREFILL_GEMM=1`. |
+| `--spec-decode` | off | Speculative decoding (T-013, Qwen3, greedy only). `TEZLLM_SPEC_DECODE=1`. |
+| `--draft-tokens <N>` | `2` | Max draft tokens per speculative round (1–8). `TEZLLM_DRAFT_TOKENS=<N>`. |
+| `--kv-fp16` | off | fp16 KV cache (T-017, Qwen3 only). `TEZLLM_KV_FP16=1`. |
+| `--gemv-mmvq` | off | MMVQ-style int8 GEMV (T-019, Qwen3). `TEZLLM_GEMV_MMVQ=1`. |
+| `--hip-graphs` | off | HIP graphs (T-016, Qwen3). `TEZLLM_HIP_GRAPHS=1`. |
+| `--mtp` | off | MTP speculative decoding (T-020, Qwen4 only, greedy only). `TEZLLM_QWEN4_MTP=1`. |
+| `--qwen4-gemm-fast` | off | Fast Qwen4 GEMV/GEMM kernels (T-021, Qwen4 only). `TEZLLM_QWEN4_GEMM_FAST=1`. |
+
+`bench` additionally takes `--prompt <TEXT>` (default `The capital of France is`),
+`--prefill-lens <CSV>` (default `32,128`), `--iters <N>` (default `3`),
+`--no-warmup`, and `--json` (machine-readable report).
 
 Generation stats (tokens/sec, load time) go to **stderr**, so stdout stays pipeable.
 

@@ -1690,12 +1690,14 @@ __global__ void gemv_multi_warp_kernel(const GemvMultiDesc* __restrict__ descs,
     int lane = threadIdx.x & 31;
     // Stage descriptors + prefix-sum in shared memory once per block: every
     // warp then scans smem instead of re-reading global descriptors.
-    // Sized for MAX_BATCH_GROUPS (128) in the Rust host code: batched
-    // verification launches up to 72 groups (all positions' experts).
-    __shared__ GemvMultiDesc sdescs[128];
-    __shared__ int scum[129];
-    if (threadIdx.x < n_groups) sdescs[threadIdx.x] = descs[threadIdx.x];
-    if (threadIdx.x <= n_groups) scum[threadIdx.x] = row_cum[threadIdx.x];
+    // Sized for MAX_BATCH_GROUPS (256) in the Rust host code: batched
+    // verification at B=8 launches up to 144 groups (all positions'
+    // gate/up experts). Stage with a strided loop: blockDim (256) may
+    // be smaller than n_groups + 1.
+    __shared__ GemvMultiDesc sdescs[256];
+    __shared__ int scum[257];
+    for (int i = threadIdx.x; i < n_groups; i += blockDim.x) sdescs[i] = descs[i];
+    for (int i = threadIdx.x; i <= n_groups; i += blockDim.x) scum[i] = row_cum[i];
     __syncthreads();
     if (warp >= total_rows) return;
     // Locate this warp's group: row_cum is the prefix sum of per-group rows
@@ -3116,10 +3118,10 @@ __global__ void gemv_multi_fast_kernel(const GemvMultiDescQ* __restrict__ descs,
     int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
-    __shared__ GemvMultiDescQ sdescs[128];
-    __shared__ int scum[129];
-    if (threadIdx.x < n_groups) sdescs[threadIdx.x] = descs[threadIdx.x];
-    if (threadIdx.x <= n_groups) scum[threadIdx.x] = row_cum[threadIdx.x];
+    __shared__ GemvMultiDescQ sdescs[256];
+    __shared__ int scum[257];
+    for (int i = threadIdx.x; i < n_groups; i += blockDim.x) sdescs[i] = descs[i];
+    for (int i = threadIdx.x; i <= n_groups; i += blockDim.x) scum[i] = row_cum[i];
     __syncthreads();
     bool active = warp < total_rows;
     int g = 0;

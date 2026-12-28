@@ -806,3 +806,19 @@ warp-per-row design stands; per-shape async-cold bandwidth already
 matches llama.cpp's effective ~178 GB/s, so the remaining decode
 gap (53.5 vs 71.6 tok/s) is not a GEMV-layout problem on this
 hardware.
+
+## 2026-12-28 — T-020 draft sweep, B=8 batch caps, draft hc on device
+
+Fixed `--draft-tokens` (was `usize` default 2, so `--draft-tokens 2`
+was indistinguishable from unset and forced to 4; now `Option<usize>`).
+k sweep, 32 tokens, `TEZLLM_QWEN4_GEMM_FAST=1`: k=1 16.1, k=2 20.3,
+k=3 17.5, k=4 19.0, k=6 12.1, k=8 10.7 tok/s vs 30.1 plain. k=2 wins
+(74% acceptance vs 57% at k=4); MTP default draft length is now 2.
+k=8 previously panicked (`MAX_BATCH_GROUPS` 128 / `MAX_BATCH_Y`
+131072 exceeded by MoE at B=8: 144 gate/up groups, 147456 down rows);
+caps raised to 256 / 262144 with strided descriptor staging in both
+`gemv_multi` kernels. Draft `hc_mix` now uses the device `DevHc` path
+(host fallback otherwise); neutral (head GEMV ~2.3 ms of ~3.5 ms per
+draft dominates). New CLI flag `--qwen4-gemm-fast` for
+`TEZLLM_QWEN4_GEMM_FAST=1` (was env-only); README documents all CLI
+and runtime flags.

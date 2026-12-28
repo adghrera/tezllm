@@ -523,6 +523,21 @@ Unless told otherwise, work the highest-priority incomplete task first.
   cannot beat the baseline**: it forwards every token through the trunk
   exactly once (same count as plain decode) plus ~4.7 ms draft forwards —
   decode is 18.7–25.1 tok/s vs 29.8 plain.
+- **Update 2026-12-28 (draft default k=2, B=8 batch caps fixed, draft
+  hc on device):** `--draft-tokens` was `Option`-less, so `--draft-tokens 2`
+  was silently treated as "unset" and forced to 4. The flag is now
+  `Option<usize>`; explicit values (including 2) win. Measured k sweep
+  (32 tokens, fast flag on): k=1 16.1, k=2 20.3, k=3 17.5, k=4 19.0,
+  k=6 12.1, k=8 10.7 tok/s vs 30.1 plain — k=2 is best (acceptance
+  74% vs 57% at k=4), so the MTP default is now 2. k=8 previously
+  panicked: `MAX_BATCH_GROUPS` 128 / `MAX_BATCH_Y` 131072 are exceeded
+  by MoE at B=8 (144 gate/up groups, 147456 down rows); caps raised to
+  256 / 262144 with strided descriptor staging in both `gemv_multi`
+  kernels. Draft `hc_mix` now uses the device `DevHc` path when the
+  draft norms are resident (host fallback otherwise); measured neutral
+  (draft attn/ffn ~0.46/0.40 ms, head 2.3 ms dominates). MTP still
+  loses to plain; the draft head GEMV (~2.3 ms of ~3.5 ms) is the
+  remaining draft cost.
 - **Batched verification (2026-12-28):** `forward_batch` forwards k tokens
   in one pass (GEMM projections + one `gemv_batch` per MoE stage across
   positions; recurrent state stepped position-by-position), and
