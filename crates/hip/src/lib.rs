@@ -58,15 +58,39 @@ fn check(code: i32) -> Result<()> {
 }
 
 /// Check a kernel return code; optionally synchronize (TEZLLM_SYNC=1).
+/// With TEZLLM_PROFILE=1, synchronize after every call and record the
+/// per-call durations (µs); after 200 calls, print them (in call order)
+/// and stop profiling. The call order is deterministic within a forward
+/// step, so the pattern repeats every layer.
 fn finish(code: i32) -> Result<()> {
     check(code)?;
-    if SYNC_EVERY_CALL.load(Ordering::Relaxed) {
+    if PROFILE_EVERY_CALL.load(Ordering::Relaxed) {
+        Device::synchronize()?;
+        let now = std::time::Instant::now();
+        let mut last = PROFILE_LAST.lock().unwrap();
+        if let Some(prev) = *last {
+            let mut hist = PROFILE_HIST.lock().unwrap();
+            hist.push(now.duration_since(prev).as_secs_f64() * 1e6);
+            if hist.len() >= 200 {
+                eprintln!("profile: per-call durations (µs), first 200 calls:");
+                for (i, d) in hist.iter().enumerate() {
+                    eprintln!("  call {i:3}: {d:9.1}");
+                }
+                PROFILE_EVERY_CALL.store(false, Ordering::Relaxed);
+                hist.clear();
+            }
+        }
+        *last = Some(now);
+    } else if SYNC_EVERY_CALL.load(Ordering::Relaxed) {
         Device::synchronize()?;
     }
     Ok(())
 }
 
 static SYNC_EVERY_CALL: AtomicBool = AtomicBool::new(false);
+static PROFILE_EVERY_CALL: AtomicBool = AtomicBool::new(false);
+static PROFILE_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static PROFILE_HIST: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
 
 fn init_sync_flag() {
     // Called lazily via a wrapper so we read the env exactly once.
@@ -74,6 +98,8 @@ fn init_sync_flag() {
     if !ONCE.swap(true, Ordering::SeqCst) {
         let sync = std::env::var("TEZLLM_SYNC").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
         SYNC_EVERY_CALL.store(sync, Ordering::Relaxed);
+        let profile = std::env::var("TEZLLM_PROFILE").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+        PROFILE_EVERY_CALL.store(profile, Ordering::Relaxed);
     }
 }
 

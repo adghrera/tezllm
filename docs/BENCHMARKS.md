@@ -579,6 +579,17 @@ batched path reproduces per-token generation exactly (ignored test
 `batched_prefill_matches_single_token`, plus `gemm_matches_cpu_reference`
 in tezllm-hip for all 9 dtypes).
 
+## GEMV warp kernels + speculative decoding (T-013)
+
+The warp-per-row GEMV kernels now share the dual-accumulator range helpers
+(2 independent accumulators, unrolled by 2 superblocks) instead of a single
+serial FMA chain, and split-K also covers lm_head-scale rows (vocab, 2
+splits). Decode improves ~44.5 → 47 tok/s on Qwen3-4B Q4_K_M (96-token
+capital list, greedy). `TEZLLM_PROFILE=1` prints per-kernel-call durations
+for tuning. Speculative decoding (T-013) is implemented as described in
+`docs/TASKS.md`: flag-gated, output-identical, but a wash on Qwen3's varied
+output — the draft model (Qwen4 MTP) is the real lever.
+
 ## Status
 
 - [x] Baseline benchmark harness (`tezllm bench`) — **done**.

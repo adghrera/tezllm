@@ -73,6 +73,27 @@ pub trait Backend: Send {
     fn supports_batch_prefill(&self) -> bool {
         false
     }
+
+    /// Forward a batch of tokens and return the logits after **each** of
+    /// them (one `Vec` per token, in order). Used by speculative decoding
+    /// (T-013) to verify a whole draft in one batched pass. The default
+    /// implementation runs [`Self::forward`] per token; batched backends
+    /// override it with a GEMM pass over all rows at once.
+    fn forward_batch_logits(
+        &mut self,
+        cfg: &Qwen3Config,
+        tokens: &[i32],
+        start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for (i, &tok) in tokens.iter().enumerate() {
+            out.push(
+                self.forward(cfg, tok, start_pos + i, true)?
+                    .ok_or_else(|| crate::CoreError::Config("missing logits".into()))?,
+            );
+        }
+        Ok(out)
+    }
 }
 
 /// Which backend the engine runs on.

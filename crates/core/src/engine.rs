@@ -78,6 +78,7 @@ pub struct GpuBackend {
     ob: Buffer,       // [MAX_BATCH][n_embd]
     actb: Buffer,     // [MAX_BATCH][n_ffn]
     downb: Buffer,    // [MAX_BATCH][n_embd]
+    logits_b: Buffer, // [MAX_BATCH][vocab] (batched lm_head for spec decode)
 }
 
 /// Prefill chunk size for the batched (GEMM) path. Chunks are padded to
@@ -124,6 +125,7 @@ impl GpuBackend {
             ob: Buffer::alloc(MAX_BATCH * e * 4)?,
             actb: Buffer::alloc(MAX_BATCH * ffn * 4)?,
             downb: Buffer::alloc(MAX_BATCH * e * 4)?,
+            logits_b: Buffer::alloc(MAX_BATCH * vocab * 4)?,
         })
     }
 }
@@ -450,11 +452,82 @@ impl Backend for GpuBackend {
     fn supports_batch_prefill(&self) -> bool {
         true
     }
+
+    fn forward_batch_logits(
+        &mut self,
+        cfg: &Qwen3Config,
+        tokens: &[i32],
+        start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if tokens.is_empty() || tokens.len() > MAX_BATCH {
+            let mut out = Vec::with_capacity(tokens.len());
+            for (i, &tok) in tokens.iter().enumerate() {
+                out.push(
+                    self.forward(cfg, tok, start_pos + i, true)?
+                        .ok_or_else(|| CoreError::Config("missing logits".into()))?,
+                );
+            }
+            return Ok(out);
+        }
+        self.step_batch(cfg, tokens, start_pos)?;
+        // Batched lm_head over all rows at once (weight read once).
+        unsafe {
+            hip::gemm(
+                self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
+                cfg.vocab_size, cfg.n_embd, fp(&self.xb), fp(&self.logits_b), MAX_BATCH,
+            )?;
+        }
+        Device::synchronize()?;
+        let bytes = self.logits_b.download()?;
+        let all = bytes_to_f32s(&bytes);
+        Ok(all
+            .chunks(cfg.vocab_size)
+            .take(tokens.len())
+            .map(|c| c.to_vec())
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // the engine — backend-agnostic generation loop
 // ---------------------------------------------------------------------------
+
+/// Outcome of one speculative round (T-013).
+enum SpecAction {
+    /// Stop generation (a sampled token hit a stop id, or `on_token`
+    /// returned `false`).
+    Done,
+    /// Continue with these logits at `pos` (the next position to forward).
+    Continue(Option<Vec<f32>>, usize),
+}
+
+/// N-gram prompt-lookup draft (T-013): find the longest suffix of
+/// `context` (window 6 down to 2 tokens) that occurred earlier in the
+/// context, and return the tokens that followed that earlier occurrence
+/// (up to `max_len`). Empty when no earlier occurrence exists — the caller
+/// then falls back to a normal single-token step. The draft is only a
+/// proposal; the model verifies it, so a bad draft costs at most one
+/// batched pass and never changes the output.
+fn draft_ngram(context: &[i32], max_len: usize) -> Vec<i32> {
+    if max_len == 0 || context.len() < 3 {
+        return Vec::new();
+    }
+    for w in (2..=6usize).rev() {
+        if context.len() < w + 1 {
+            continue;
+        }
+        let suffix = &context[context.len() - w..];
+        // Most recent earlier occurrence first; `i + w < len` guarantees
+        // at least one continuation token follows it.
+        for i in (0..context.len() - w).rev() {
+            if i + w < context.len() && &context[i..i + w] == suffix {
+                let end = (i + w + max_len).min(context.len());
+                return context[i + w..end].to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
 
 /// The inference engine: model config + tokenizer + a compute [`Backend`].
 ///
@@ -663,6 +736,105 @@ impl Engine {
     ///
     /// The sampler is re-seeded from `params.seed` on every call, so each
     /// generation is reproducible for a fixed seed.
+    /// One speculative round (T-013): draft up to 4 tokens from n-grams of
+    /// the context, verify them against the model, and append the accepted
+    /// prefix plus one correction/bonus token. Returns `None` when no draft
+    /// is proposed (caller falls back to a normal step), `Some(Done)` when
+    /// generation should stop, or `Some(Continue)` with the next logits and
+    /// position. Greedy only: the first draft token is checked against the
+    /// incoming logits before any batched work, so a miss costs one normal
+    /// forward, not a wasted batch.
+    #[allow(clippy::too_many_arguments)]
+    fn spec_round(
+        &mut self,
+        lg: &[f32],
+        pos: usize,
+        params: &GenParams,
+        prompt: &[i32],
+        stop: &[i32],
+        out: &mut Vec<i32>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+        sampler: &mut Sampler,
+    ) -> Result<Option<SpecAction>> {
+        let mut context: Vec<i32> = Vec::with_capacity(prompt.len() + out.len());
+        context.extend_from_slice(prompt);
+        context.extend_from_slice(out);
+        let remaining = params.max_tokens - out.len();
+        let draft_max = std::env::var("TEZLLM_DRAFT_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, MAX_BATCH);
+        let draft = draft_ngram(&context, remaining.min(draft_max));
+        if draft.is_empty() {
+            return Ok(None);
+        }
+        let first = sampler.sample(&lg, params);
+        if stop.contains(&first) {
+            return Ok(Some(SpecAction::Done));
+        }
+        if first != draft[0] {
+            out.push(first);
+            if !on_token(first) {
+                return Ok(Some(SpecAction::Done));
+            }
+            let need = out.len() < params.max_tokens;
+            let next = self.forward(first, pos, need)?;
+            return Ok(Some(SpecAction::Continue(next, pos + 1)));
+        }
+        // First draft token confirmed: verify the whole draft in one
+        // batched pass. batch[i] = logits after forwarding draft[i].
+        let batch = self.backend.forward_batch_logits(&self.config, &draft, pos)?;
+        let k = draft.len();
+        for j in 1..k {
+            out.push(draft[j - 1]);
+            if !on_token(draft[j - 1]) {
+                return Ok(Some(SpecAction::Done));
+            }
+            if out.len() >= params.max_tokens {
+                return Ok(Some(SpecAction::Continue(None, pos + j)));
+            }
+            let mut lj = batch[j - 1].clone();
+            apply_penalties(&mut lj, params, prompt, out);
+            apply_logit_bias(&mut lj, &params.logit_bias);
+            let s = sampler.sample(&lj, params);
+            if stop.contains(&s) {
+                return Ok(Some(SpecAction::Done));
+            }
+            if s != draft[j] {
+                out.push(s);
+                if !on_token(s) {
+                    return Ok(Some(SpecAction::Done));
+                }
+                let need = out.len() < params.max_tokens;
+                let next = self.forward(s, pos + j, need)?;
+                return Ok(Some(SpecAction::Continue(next, pos + j + 1)));
+            }
+        }
+        // All draft tokens accepted: append the last one, then a bonus.
+        out.push(draft[k - 1]);
+        if !on_token(draft[k - 1]) {
+            return Ok(Some(SpecAction::Done));
+        }
+        if out.len() >= params.max_tokens {
+            return Ok(Some(SpecAction::Continue(None, pos + k)));
+        }
+        let mut lb = batch[k - 1].clone();
+        apply_penalties(&mut lb, params, prompt, out);
+        apply_logit_bias(&mut lb, &params.logit_bias);
+        let bonus = sampler.sample(&lb, params);
+        if stop.contains(&bonus) {
+            return Ok(Some(SpecAction::Done));
+        }
+        out.push(bonus);
+        if !on_token(bonus) {
+            return Ok(Some(SpecAction::Done));
+        }
+        let need = out.len() < params.max_tokens;
+        let next = self.forward(bonus, pos + k, need)?;
+        Ok(Some(SpecAction::Continue(next, pos + k + 1)))
+    }
+
     fn decode_until_stop(
         &mut self,
         mut logits: Option<Vec<f32>>,
@@ -687,6 +859,27 @@ impl Engine {
             // logit_bias last: the bias lands on the final distribution the
             // sampler (and any logprob recording) sees.
             apply_logit_bias(&mut lg, &params.logit_bias);
+            // Speculative decoding (T-013): greedy-only, n-gram draft
+            // verified in one batched pass. Default off; when no draft is
+            // proposed, fall through to the normal single-token step.
+            let spec_enabled = std::env::var("TEZLLM_SPEC_DECODE").is_ok()
+                && params.temperature < 1e-6
+                && !want_lp
+                && self.backend.supports_batch_prefill();
+            if spec_enabled {
+                if let Some(action) =
+                    self.spec_round(&lg, pos, params, prompt, stop, out, on_token, &mut sampler)?
+                {
+                    match action {
+                        SpecAction::Done => break,
+                        SpecAction::Continue(next_logits, next_pos) => {
+                            logits = next_logits;
+                            pos = next_pos;
+                            continue;
+                        }
+                    }
+                }
+            }
             let next = sampler.sample(&lg, params);
             t_smp += t_s0.elapsed().as_secs_f64();
             if stop.contains(&next) {
@@ -964,5 +1157,55 @@ mod tests {
         );
         let text = engine.tokenizer.decode(&batched.tokens);
         assert!(text.contains("Rome"), "expected 'Rome', got {text:?}");
+    }
+
+    #[test]
+    fn draft_ngram_finds_repeated_suffix() {
+        // "The capital of France is" pattern: suffix "is Paris" seen before.
+        let ctx = [1, 2, 3, 4, 5, 6, 1, 2, 3, 4];
+        assert_eq!(draft_ngram(&ctx, 4), vec![5, 6, 1, 2]);
+        assert_eq!(draft_ngram(&ctx, 1), vec![5]);
+        // No repeat -> empty.
+        assert!(draft_ngram(&[1, 2, 3, 4, 5], 4).is_empty());
+        assert!(draft_ngram(&[1, 2], 4).is_empty());
+        // Longest window wins over a shorter one.
+        let ctx = [7, 8, 9, 10, 11, 7, 8, 9, 10];
+        assert_eq!(draft_ngram(&ctx, 4), vec![11, 7, 8, 9]);
+    }
+
+    #[test]
+    #[ignore = "needs the Qwen3 GGUF in models/ and a GPU; run with --ignored"]
+    fn spec_decode_matches_greedy() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let root = std::path::Path::new(root)
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .to_path_buf();
+        let p = root.join("models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf");
+        if !p.exists() {
+            eprintln!("skipping: Qwen3 model not present");
+            return;
+        }
+        // Repetitive prompt: n-gram drafts should hit often.
+        let prompt = "The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of";
+        let params = GenParams {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 0x5EED,
+            max_tokens: 16,
+            ..Default::default()
+        };
+        let mut engine = Engine::load(&[p.clone()], 512).expect("load gpu");
+        let ids = engine.tokenizer.encode(prompt).expect("encode");
+        let plain = engine.generate(&ids, &params, &[]).expect("generate plain");
+        std::env::set_var("TEZLLM_SPEC_DECODE", "1");
+        let spec = engine.generate(&ids, &params, &[]).expect("generate spec");
+        std::env::remove_var("TEZLLM_SPEC_DECODE");
+        assert_eq!(
+            plain.tokens, spec.tokens,
+            "spec decode must reproduce greedy output: {plain:?} vs {spec:?}"
+        );
     }
 }

@@ -311,6 +311,14 @@ Unless told otherwise, work the highest-priority incomplete task first.
   batched prefill (T-015).
 - **Feature flag:** `TEZLLM_SPEC_DECODE=1` env var (plus `--draft-tokens N`); **default off**.
   Greedy verification must reproduce the non-speculative output exactly.
+- **Note (2026-12-27):** *Landed (Qwen3, n-gram draft).* `draft_ngram` proposes up to 2
+  tokens from repeated context suffixes; the first is checked against the incoming logits
+  before any batched work, then the draft is verified with one `forward_batch_logits` GEMM
+  pass (batched lm_head). Output is bit-identical to greedy (`spec_decode_matches_greedy`).
+  Honest result: on Qwen3's varied greedy output, drafts rarely accept beyond the first
+  token, so decode is ~47.0 vs 45.6 tok/s (96-token capital list) — a wash. The win needs a
+  real draft model (Qwen4 MTP, `blk.40.nextn`) or higher-acceptance drafts; keep the flag
+  off by default.
 
 ### T-015 · Batched prefill (GEMM) for Qwen3
 

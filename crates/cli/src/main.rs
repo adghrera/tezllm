@@ -97,6 +97,15 @@ enum Cmd {
         /// same as TEZLLM_PREFILL_GEMM=1. Off by default.
         #[arg(long)]
         prefill_gemm: bool,
+
+        /// Speculative decoding (T-013, greedy only): n-gram drafts verified
+        /// in one batched pass. Same as TEZLLM_SPEC_DECODE=1. Off by default.
+        #[arg(long)]
+        spec_decode: bool,
+
+        /// Max draft tokens per speculative round (default 2).
+        #[arg(long, default_value_t = 2)]
+        draft_tokens: usize,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -141,6 +150,15 @@ enum Cmd {
         /// Batched prefill (GEMM, T-015): same as TEZLLM_PREFILL_GEMM=1.
         #[arg(long)]
         prefill_gemm: bool,
+
+        /// Speculative decoding (T-013, greedy only): same as
+        /// TEZLLM_SPEC_DECODE=1. Off by default.
+        #[arg(long)]
+        spec_decode: bool,
+
+        /// Max draft tokens per speculative round (default 2).
+        #[arg(long, default_value_t = 2)]
+        draft_tokens: usize,
     },
 }
 
@@ -171,9 +189,15 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             ctx,
             device,
             prefill_gemm,
+            spec_decode,
+            draft_tokens,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+            }
+            if spec_decode {
+                std::env::set_var("TEZLLM_SPEC_DECODE", "1");
+                std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
             }
             run_model(
             model,
@@ -204,9 +228,15 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             no_warmup,
             json,
             prefill_gemm,
+            spec_decode,
+            draft_tokens,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+            }
+            if spec_decode {
+                std::env::set_var("TEZLLM_SPEC_DECODE", "1");
+                std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
             }
             run_bench(
                 model, device, ctx, prompt, prefill_lens, max_tokens, iters, no_warmup, json,
