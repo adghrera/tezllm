@@ -140,6 +140,12 @@ enum Cmd {
         /// Same as TEZLLM_QWEN4_PREFILL_BATCH=1. Off by default.
         #[arg(long)]
         qwen4_prefill_batch: bool,
+
+        /// Prompt-lookup speculative decode (T-023, Qwen4 only, greedy
+        /// only): draft from copies of earlier text, verified in one
+        /// batched pass. Same as TEZLLM_QWEN4_LOOKUP=1. Off by default.
+        #[arg(long)]
+        lookup: bool,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -222,6 +228,12 @@ enum Cmd {
         /// Same as TEZLLM_QWEN4_PREFILL_BATCH=1. Off by default.
         #[arg(long)]
         qwen4_prefill_batch: bool,
+
+        /// Prompt-lookup speculative decode (T-023, Qwen4 only, greedy
+        /// only): draft from copies of earlier text, verified in one
+        /// batched pass. Same as TEZLLM_QWEN4_LOOKUP=1. Off by default.
+        #[arg(long)]
+        lookup: bool,
     },
 }
 
@@ -260,6 +272,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             mtp,
             qwen4_gemm_fast,
             qwen4_prefill_batch,
+            lookup,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -278,6 +291,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if qwen4_prefill_batch {
                 std::env::set_var("TEZLLM_QWEN4_PREFILL_BATCH", "1");
+            }
+            if lookup {
+                std::env::set_var("TEZLLM_QWEN4_LOOKUP", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
@@ -333,6 +349,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             mtp,
             qwen4_gemm_fast,
             qwen4_prefill_batch,
+            lookup,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -351,6 +368,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if qwen4_prefill_batch {
                 std::env::set_var("TEZLLM_QWEN4_PREFILL_BATCH", "1");
+            }
+            if lookup {
+                std::env::set_var("TEZLLM_QWEN4_LOOKUP", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");

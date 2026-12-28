@@ -831,3 +831,13 @@ and runtime flags.
 tok/s (draft seeding still per token). Decode unchanged (~30 tok/s).
 Gufo reference: ~3,500 tok/s prefill on the same hardware — the gap is
 GEMM width (chunk 8 vs WMMA), not prefill structure.
+
+## 2026-12-28 — T-023 prompt-lookup + T-024 adaptive MTP (flags off)
+
+Prompt-lookup (`TEZLLM_QWEN4_LOOKUP=1`, >=4-token match, default draft
+8): capital prompt 94% acceptance, 29.8 vs 28.5 plain; cities prompt
+31-44% acceptance, 22.6-25.9 vs 28.4 plain. Adaptive MTP
+(`TEZLLM_MTP_ADAPTIVE=1`): repetitive prompt cap 4 = 22.7 vs fixed
+k=4 18.0 / k=2 20.6; capital prompt cap 4 = 19.1, cap 8 = 20.1 vs
+fixed k=2 19.7. Both stay off by default; neither beats plain Qwen4
+decode (~30 tok/s).

@@ -225,7 +225,12 @@ impl Qwen4Engine {
         let mut last_token = last_token;
         let mut last_logits = last_logits;
         let mut last_h = last_h;
-        let k = self.draft_tokens();
+        let k_max = self.draft_tokens();
+        // Adaptive draft length (T-024, TEZLLM_MTP_ADAPTIVE=1, default
+        // off): start at min(k_max, 2), grow on fully-accepted rounds,
+        // shrink on rounds with no acceptance. Off: fixed k_max.
+        let adaptive = std::env::var("TEZLLM_MTP_ADAPTIVE").is_ok();
+        let mut k_cur = if adaptive { k_max.min(2).max(1) } else { k_max };
         let mut dbg_rounds = 0usize;
         let mut dbg_drafted = 0usize;
         let mut dbg_accepted = 0usize;
@@ -238,6 +243,8 @@ impl Qwen4Engine {
             let mut h_cur = last_h.clone();
             let mut tok_cur = last_token;
             let mut pos = self.state.n_tok - 1;
+            let k = k_cur;
+            let mut accepted_round = 0usize;
             for _ in 0..k {
                 if out.len() + drafts.len() >= params.max_tokens {
                     break;
@@ -320,6 +327,7 @@ impl Qwen4Engine {
                 last_h = results[j].1.clone();
                 last_token = d;
                 dbg_accepted += 1;
+                accepted_round += 1;
             }
             if !all_accepted && !broke {
                 // Rejection already handled above (state rolled back).
@@ -347,6 +355,16 @@ impl Qwen4Engine {
                 last_h = h;
                 last_token = *drafts.last().unwrap();
             }
+            if adaptive && !broke && !drafts.is_empty() {
+                if accepted_round == 0 && k_cur > 1 {
+                    k_cur -= 1;
+                } else if accepted_round == drafts.len()
+                    && drafts.len() >= k
+                    && k_cur < k_max
+                {
+                    k_cur += 1;
+                }
+            }
             // Drop draft entries beyond the accepted prefix (the next
             // round reseeds from the last accepted token).
             draft.truncate(self.state.n_tok);
@@ -360,6 +378,187 @@ impl Qwen4Engine {
             );
         }
         Ok((last_logits, last_h))
+    }
+
+
+    /// Prompt-lookup draft (T-023): find the longest suffix of `context`
+    /// (window 6 down to 2) that occurred earlier, and return the tokens
+    /// that followed that earlier occurrence (up to `max_len`). Empty
+    /// when no earlier occurrence exists — the caller then takes one
+    /// plain token. A proposal only: the trunk verifies it, so a bad
+    /// draft costs one batched pass and never changes the output.
+    fn draft_lookup(context: &[i32], max_len: usize) -> Vec<i32> {
+        if max_len == 0 || context.len() < 5 {
+            return Vec::new();
+        }
+        // Require a >=4-token match: 2-3 token matches are too common
+        // in prose and mostly rejected (each costs a batched verify).
+        for w in (4..=6usize).rev() {
+            if context.len() < w + 1 {
+                continue;
+            }
+            let suffix = &context[context.len() - w..];
+            for i in (0..context.len() - w).rev() {
+                if i + w < context.len() && &context[i..i + w] == suffix {
+                    let end = (i + w + max_len).min(context.len());
+                    return context[i + w..end].to_vec();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn lookup_enabled(&self, params: &GenParams) -> bool {
+        std::env::var("TEZLLM_QWEN4_LOOKUP").is_ok()
+            && params.temperature < 1e-6
+            && !params.logprobs
+            && params.top_logprobs == 0
+    }
+
+    fn lookup_max(&self) -> usize {
+        std::env::var("TEZLLM_LOOKUP_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+            .clamp(1, 64)
+    }
+
+    /// Prompt-lookup speculative decode (T-023, greedy only): draft from
+    /// copies of earlier text (`draft_lookup` over prompt + generated
+    /// tokens), verify each chain in ONE batched `forward_batch` pass
+    /// with snapshot/rollback on rejection, exactly like `mtp_decode`
+    /// but with no draft forwards at all. Returns the last forwarded
+    /// token's raw logits. State ends holding exactly `prompt` + `out`.
+    fn lookup_decode(
+        &mut self,
+        params: &GenParams,
+        prompt: &[i32],
+        stop: &[i32],
+        mut logits: Vec<f32>,
+        out: &mut Vec<i32>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<Vec<f32>> {
+        let max = self.lookup_max();
+        let mut dbg_rounds = 0usize;
+        let mut dbg_drafted = 0usize;
+        let mut dbg_accepted = 0usize;
+        // Early-exit logits from the no-draft fallback (stop / on_token /
+        // max_tokens): returned after the debug print below.
+        let mut done_logits: Option<Vec<f32>> = None;
+        while out.len() < params.max_tokens {
+            dbg_rounds += 1;
+            let mut context: Vec<i32> = Vec::with_capacity(prompt.len() + out.len());
+            context.extend_from_slice(prompt);
+            context.extend_from_slice(out);
+            let remaining = params.max_tokens - out.len();
+            let drafts = Self::draft_lookup(&context, remaining.min(max));
+            if drafts.is_empty() {
+                // No repeat to copy: one plain greedy token. Return the
+                // raw (pre-penalty) logits on early exits, matching
+                // decode_until_stop.
+                let raw_logits = logits.clone();
+                let mut lg = std::mem::take(&mut logits);
+                apply_penalties(&mut lg, params, prompt, out);
+                apply_logit_bias(&mut lg, &params.logit_bias);
+                let next = argmax(&lg);
+                if stop.contains(&next) {
+                    done_logits = Some(raw_logits);
+                    break;
+                }
+                out.push(next);
+                if !on_token(next) {
+                    done_logits = Some(raw_logits);
+                    break;
+                }
+                if out.len() < params.max_tokens {
+                    logits = self.forward_token(next)?;
+                } else {
+                    done_logits = Some(raw_logits);
+                    break;
+                }
+                continue;
+            }
+            dbg_drafted += drafts.len();
+            let snap = self.fwd.snapshot_recurrent(&self.state)?;
+            let mut dump = DumpSink::new();
+            let results = self.fwd.forward_batch(&drafts, &mut self.state, &mut dump)?;
+            let mut emitted: Vec<i32> = Vec::new();
+            let mut cur_logits = logits.clone();
+            let mut broke = false;
+            let mut all_accepted = true;
+            for (j, &d) in drafts.iter().enumerate() {
+                let mut lg = cur_logits.clone();
+                apply_penalties(&mut lg, params, prompt, out);
+                apply_logit_bias(&mut lg, &params.logit_bias);
+                let want = argmax(&lg);
+                if stop.contains(&want) {
+                    broke = true;
+                    all_accepted = false;
+                    break;
+                }
+                if want != d {
+                    out.push(want);
+                    emitted.push(want);
+                    if !on_token(want) {
+                        broke = true;
+                        all_accepted = false;
+                        break;
+                    }
+                    if out.len() >= params.max_tokens {
+                        broke = true;
+                        all_accepted = false;
+                        break;
+                    }
+                    all_accepted = false;
+                    let mut toks: Vec<i32> = drafts[..j].to_vec();
+                    toks.push(want);
+                    self.fwd.restore_recurrent(&mut self.state, &snap)?;
+                    let mut dump2 = DumpSink::new();
+                    let r = self.fwd.forward_batch(&toks, &mut self.state, &mut dump2)?;
+                    logits = r.into_iter().last().unwrap().0;
+                    break;
+                }
+                out.push(d);
+                emitted.push(d);
+                if !on_token(d) {
+                    broke = true;
+                    all_accepted = false;
+                    break;
+                }
+                if out.len() >= params.max_tokens {
+                    broke = true;
+                    all_accepted = false;
+                    break;
+                }
+                cur_logits = results[j].0.clone();
+                dbg_accepted += 1;
+            }
+            if all_accepted {
+                logits = results.into_iter().last().unwrap().0;
+            } else if broke {
+                // Early exit before a rejection was handled: roll back
+                // and re-forward only what was emitted.
+                if !emitted.is_empty() {
+                    self.fwd.restore_recurrent(&mut self.state, &snap)?;
+                    let mut dump2 = DumpSink::new();
+                    let r = self.fwd.forward_batch(&emitted, &mut self.state, &mut dump2)?;
+                    logits = r.into_iter().last().unwrap().0;
+                } else {
+                    self.fwd.restore_recurrent(&mut self.state, &snap)?;
+                }
+                break;
+            }
+            // Rejection already handled above (state rolled back).
+        }
+        if std::env::var("TEZLLM_MTP_DEBUG").is_ok() {
+            eprintln!(
+                "[lookup] rounds={dbg_rounds} drafted={dbg_drafted} accepted={dbg_accepted} \
+                 accept_rate={:.2} tokens={}",
+                dbg_accepted as f64 / dbg_drafted.max(1) as f64,
+                out.len()
+            );
+        }
+        Ok(done_logits.unwrap_or(logits))
     }
 
     fn generate_streamed_mtp(
@@ -446,6 +645,22 @@ impl Qwen4Engine {
         let mut lp: Vec<TokenLogprob> = Vec::new();
         let want_lp = params.logprobs || params.top_logprobs > 0;
         let t_decode = Instant::now();
+        if self.lookup_enabled(params) {
+            // Prompt-lookup speculative decode (T-023, greedy only):
+            // batched verification, no draft forwards.
+            let _ = self.lookup_decode(params, prompt, stop, logits, &mut out, on_token)?;
+            let completion_tokens = out.len();
+            return Ok(GenOutput {
+                tokens: out,
+                stats: GenStats {
+                    prompt_tokens: prompt.len(),
+                    prefill_secs,
+                    completion_tokens,
+                    decode_secs: t_decode.elapsed().as_secs_f64(),
+                },
+                token_logprobs: None,
+            });
+        }
         let mut sampler = Sampler::new(params.seed);
         while out.len() < params.max_tokens {
             apply_penalties(&mut logits, params, prompt, &out);
@@ -769,6 +984,12 @@ impl Qwen4ChatSession {
             )?;
             self.last_logits = Some(l);
             self.last_h = Some(h);
+        } else if self.engine.lookup_enabled(params) {
+            self.last_logits = Some(
+                self.engine
+                    .lookup_decode(params, &all, &stop, logits, &mut out, &mut |_| true)?,
+            );
+            self.last_h = None;
         } else {
             self.last_logits = Some(
                 self.engine

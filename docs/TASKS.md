@@ -596,6 +596,11 @@ Unless told otherwise, work the highest-priority incomplete task first.
   one plain token.
 - **Feature flag:** `TEZLLM_QWEN4_LOOKUP=1` env var or `--lookup` CLI flag; **default off**.
   `TEZLLM_LOOKUP_TOKENS` caps the draft length (default 8). Greedy only; Qwen4 only.
+- **Note (2026-12-28):** *Landed (flag off).* `lookup_decode` reuses `forward_batch`
+  + snapshot/rollback; draft requires a >=4-token match. Measured: capital prompt
+  94% acceptance, 29.8 vs 28.5 plain; cities prompt 31-44% acceptance, 22.6-25.9
+  vs 28.4 plain (drafts wasted when the model writes meta-commentary instead of
+  repeating). Neutral-to-negative on prose; keep off unless the text repeats.
 
 ### T-024 · Adaptive MTP draft length
 
@@ -609,3 +614,8 @@ Unless told otherwise, work the highest-priority incomplete task first.
   accepted, shrink when nothing is accepted, cap at `TEZLLM_DRAFT_TOKENS`.
 - **Feature flag:** `TEZLLM_MTP_ADAPTIVE=1` env var; **default off**. With it off, `mtp_decode`
   uses the fixed `TEZLLM_DRAFT_TOKENS` exactly as before.
+- **Note (2026-12-28):** *Landed (flag off).* Starts at min(cap, 2), grows on fully
+  accepted rounds, shrinks on zero-acceptance rounds. Capital prompt: adaptive
+  cap 4 = 19.1, cap 8 = 20.1 vs fixed k=2 19.7; repetitive prompt: adaptive cap 4
+  = 22.7 vs fixed k=4 18.0, k=2 20.6. Helps when the text is hot, neutral
+  otherwise. Still slower than plain decode (~30 tok/s).
