@@ -399,12 +399,23 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Async-cold (4-matrix rotation) bandwidth: fast wins at B=1 on several
   shapes (Q4_K 4096×2048: 198 vs 187 GB/s; Q6_K 2048×2048: 196 vs 133;
   Q8_0 512×2048: 152 vs 91) and loses at B≥2 (Q4_K 4096×2048 B=8: 61 vs
-  101) and on Q6_K 2048×512 (95 vs 106). End-to-end Qwen4 decode is
-  27.8–28.0 tok/s with the flag vs 29.5 without — the per-warp staging
-  and extra quantize launches eat the per-shape wins on cold DRAM.
-  What remains: block-cooperative staging for `gemv_multi_fast` (all
-  warps share one input in the common case) and a B≥2 tiling that does
-  not re-stage per token; split-K for the small-row shapes.
+  101) and on Q6_K 2048×512 (95 vs 106). End-to-end Qwen4 decode was
+  initially 27.8–28.0 tok/s with the flag vs 29.5 without.
+- **Update 2026-12-28 (block-cooperative staging, flag now wins):**
+  `gemv_multi_fast_kernel` now stages the quantized input once per
+  block when all warps share it (the common MoE/qkv case), with a
+  block-uniform staging decision so inactive warps in a partial block
+  stage too (a per-warp decision left part of the shared tile
+  uninitialized — caught by a rows=37 debug test). Per-warp staging
+  remains the fallback for mixed-input blocks, and `gemv_batch` fast
+  dispatch is row-capped at 1024 rows/group. Async-cold
+  `gemv_multi`: Q4_K 512×2048 87 vs 49 GB/s, Q6_K 2048×512 96 vs 48,
+  Q8_0 512×2048 181 vs 75 (plain numbers vary run-to-run; large shapes
+  Q4_K 4096×2048 still lose, 192 vs 221). End-to-end Qwen4 decode is
+  now 30.1–30.2 tok/s with the flag vs 28.6–29.1 without (repeated
+  runs). What remains: a B≥2 GEMM tiling that does not re-stage per
+  token (fast still loses at B≥2), split-K for small-row shapes, and
+  re-measuring T-020 MTP with the flag on.
 
 ### T-018 · Qwen4 sparse lightning-indexer attention
 

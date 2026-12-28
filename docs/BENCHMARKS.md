@@ -753,7 +753,17 @@ at B≥2 (Q4_K 4096×2048 B=8: 61 vs 101) and on Q6_K 2048×512 (95 vs
 106). End-to-end Qwen4 decode is 27.8–28.0 tok/s with the flag vs 29.5
 without: the per-warp staging and extra quantize launches eat the
 per-shape wins on cold DRAM. The plain warp kernels are already near
-the roofline on large shapes (Q8_0 2048×512: 212 GB/s). Next attempt
-needs block-cooperative staging for `gemv_multi_fast` and a B≥2 tiling
-that does not re-stage per token; split-K for small-row shapes. T-021
-stays open; T-020 MTP remains slower than plain.
+the roofline on large shapes (Q8_0 2048×512: 212 GB/s).
+
+Follow-up (same day): `gemv_multi_fast_kernel` now stages the
+quantized input once per block when all warps share it, with a
+block-uniform staging decision (inactive warps in a partial block
+stage too — a per-warp decision left part of the shared tile
+uninitialized, caught by a rows=37 debug test). `gemv_batch` fast
+dispatch is row-capped at 1024 rows/group. Async-cold `gemv_multi`:
+Q4_K 512×2048 87 vs 49 GB/s, Q6_K 2048×512 96 vs 48, Q8_0 512×2048
+181 vs 75 (plain numbers vary run-to-run; large shapes Q4_K
+4096×2048 still lose, 192 vs 221). End-to-end Qwen4 decode is now
+30.1–30.2 tok/s with the flag vs 28.6–29.1 without (repeated runs).
+Still open: a B≥2 GEMM tiling that does not re-stage per token, and
+re-measuring T-020 MTP with the flag on.

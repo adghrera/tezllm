@@ -1121,9 +1121,13 @@ impl Qwen4Weights {
         // kernel. Host inputs upload via pinned memory; device inputs
         // stage into xbuf first. On any error, fall through to the
         // plain path.
+        // The staged batched kernel wins on small-row groups (MoE
+        // expert slices) but loses on large-row ones (qkvz/attn
+        // projections), so cap the fast path at 1024 rows per group.
         let fast_ok = std::env::var("TEZLLM_QWEN4_GEMM_FAST").is_ok()
             && !reqs.is_empty()
             && reqs.iter().all(|r| matches!(r.t.dtype, 12 | 14 | 8) && r.t.cols % 256 == 0)
+            && reqs.iter().all(|r| r.r1 - r.r0 <= 1024)
             && reqs.iter().all(|r| r.t.cols == reqs[0].t.cols);
         if fast_ok {
             let cols = reqs[0].t.cols;

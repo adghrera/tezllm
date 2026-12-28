@@ -2993,6 +2993,84 @@ struct GemvMultiDescQ {
     int n_blocks;
 };
 
+// Per-tile dot for the fast batched GEMV: one warp over one staged tile
+// of the (pre-quantized) input. Bias terms fold in with a constant-
+// vector sudot4 (0x01010101) instead of precomputed byte sums.
+TEZLLM_DEV __forceinline__ float gemv_multi_fast_tile(
+        const uint8_t* wrow, const int8_t* sqx, const float* sxs,
+        int mode, int c0, int tcols, int lane, int m, int gg, int b4,
+        int j0, float acc) {
+    float acc0 = acc, acc1 = 0.f;
+    if (mode == MODE_Q4_K) {
+        int nsb = tcols >> 8;
+        for (int tsb = 0; tsb < nsb; ++tsb) {
+            float& accr = (tsb & 1) ? acc1 : acc0;
+            const uint8_t* blk = wrow + (long long)((c0 >> 8) + tsb) * 144;
+            uint32_t u = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
+            uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+            uint32_t s[3] = { *reinterpret_cast<const uint32_t*>(blk + 4),
+                              *reinterpret_cast<const uint32_t*>(blk + 8),
+                              *reinterpret_cast<const uint32_t*>(blk + 12) };
+            float A0, B0, A1, B1;
+            mmvq_q4k_scales_from(s, j0, fp16_to_fp32((uint16_t)(hd & 0xFFFF)),
+                                 fp16_to_fp32((uint16_t)(hd >> 16)), A0, B0, A1, B1);
+            int r = tsb * 256 + (gg << 6) + b4;
+            uint32_t xq0 = *(const uint32_t*)(sqx + r);
+            uint32_t xq1 = *(const uint32_t*)(sqx + r + 32);
+            float sc0 = sxs[r >> 5];
+            float sc1 = sxs[(r + 32) >> 5];
+            accr = fmaf((float)mmvq_sudot4((int)(u & 0x0F0F0F0Fu), (int)xq0), A0 * sc0, accr);
+            accr = fmaf((float)mmvq_sudot4((int)((u >> 4) & 0x0F0F0F0Fu), (int)xq1), A1 * sc1, accr);
+            accr = fmaf((float)mmvq_sudot4(0x01010101, (int)xq0), -B0 * sc0, accr);
+            accr = fmaf((float)mmvq_sudot4(0x01010101, (int)xq1), -B1 * sc1, accr);
+        }
+    } else if (mode == MODE_Q6_K) {
+        int nsb = tcols >> 8;
+        for (int tsb = 0; tsb < nsb; ++tsb) {
+            float& accr = (tsb & 1) ? acc1 : acc0;
+            const uint8_t* blk = wrow + (long long)((c0 >> 8) + tsb) * 210;
+            float d6 = fp16_to_fp32(*(const uint16_t*)(blk + 208));
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                int s = p * 8 + (lane >> 2);
+                int v = s * 16 + (lane & 3) * 4;
+                uint32_t qlb = *(const uint32_t*)(blk + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
+                uint32_t qhb = *(const uint32_t*)(blk + 128 + (v >> 7) * 32 + (v & 31));
+                uint8_t sc = *(const uint8_t*)(blk + 192 + s);
+                int r = tsb * 256 + v;
+                uint32_t packed = 0;
+                int sh = 2 * ((v >> 5) & 3);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t qlbj = (qlb >> (8 * j)) & 0xFFu;
+                    uint32_t low = ((v >> 5) & 3) < 2 ? (qlbj & 0xFu) : (qlbj >> 4);
+                    uint32_t high = ((qhb >> (8 * j)) >> sh) & 3u;
+                    packed |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
+                }
+                uint32_t xq = *(const uint32_t*)(sqx + r);
+                float P = d6 * (float)(int8_t)sc * sxs[r >> 5];
+                accr = fmaf((float)mmvq_sudot4((int)packed, (int)xq), P, accr);
+                accr = fmaf((float)mmvq_sudot4(0x01010101, (int)xq), -32.f * P, accr);
+            }
+        }
+    } else { // MODE_Q8_0
+        int nch = tcols >> 7;
+        for (int tc = 0; tc < nch; ++tc) {
+            float& accr = (tc & 1) ? acc1 : acc0;
+            int v0 = c0 + tc * 128 + (lane << 2);
+            int r0 = v0 & 31;
+            const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+            float d8 = fp16_to_fp32(*(const uint16_t*)blk);
+            uint32_t q = (uint32_t)(*(const uint16_t*)(blk + 2 + r0)) |
+                         ((uint32_t)(*(const uint16_t*)(blk + 4 + r0)) << 16);
+            int r = tc * 128 + (lane << 2);
+            uint32_t xq = *(const uint32_t*)(sqx + r);
+            accr = fmaf((float)mmvq_sudot4((int)q, (int)xq), d8 * sxs[r >> 5], accr);
+        }
+    }
+    return acc0 + acc1;
+}
+
 __global__ void gemv_multi_fast_kernel(const GemvMultiDescQ* __restrict__ descs,
                                        const int* __restrict__ row_cum,
                                        int n_groups, int total_rows) {
@@ -3005,97 +3083,82 @@ __global__ void gemv_multi_fast_kernel(const GemvMultiDescQ* __restrict__ descs,
     if (threadIdx.x < n_groups) sdescs[threadIdx.x] = descs[threadIdx.x];
     if (threadIdx.x <= n_groups) scum[threadIdx.x] = row_cum[threadIdx.x];
     __syncthreads();
-    if (warp >= total_rows) return;
+    bool active = warp < total_rows;
     int g = 0;
-    while (scum[g + 1] <= warp) ++g;
-    GemvMultiDescQ d = sdescs[g];
-    int local = warp - scum[g];
+    if (active) {
+        while (scum[g + 1] <= warp) ++g;
+    }
+    GemvMultiDescQ d = active ? sdescs[g] : sdescs[0];
+    int local = active ? (warp - scum[g]) : 0;
+    // When every warp in the block reads the same quantized input, stage
+    // the tile once per block (all 256 threads) instead of once per
+    // warp; the common MoE/qkv batches all share one input.
+    __shared__ const int8_t* sqx_ptrs[8];
+    __shared__ const float* xs_ptrs[8];
+    __shared__ int scols[8];
+    __shared__ int smode[8];
+    if (lane == 0) {
+        sqx_ptrs[wid] = active ? d.qx : nullptr;
+        xs_ptrs[wid] = active ? d.xs : nullptr;
+        scols[wid] = d.cols;
+        smode[wid] = d.mode;
+    }
+    __syncthreads();
+    // Block-uniform decision: every warp (active or not) compares all
+    // warps' inputs against warp 0's (always active), so the whole
+    // block takes the same staging branch. Inactive warps must stage
+    // too, or part of the shared tile stays uninitialized.
+    bool shared_input = true;
+    for (int w2 = 0; w2 < 8; ++w2) {
+        if (sqx_ptrs[w2] == nullptr) continue;
+        if (sqx_ptrs[w2] != sqx_ptrs[0] || xs_ptrs[w2] != xs_ptrs[0] ||
+            scols[w2] != scols[0] || smode[w2] != smode[0]) {
+            shared_input = false;
+            break;
+        }
+    }
+    // Inactive warps still stage (the block-shared staging loop is
+    // indexed by threadIdx.x over the whole block) but skip the dot.
     const uint8_t* wrow = d.w + (long long)local * d.row_bytes;
     int m = lane, gg = m >> 3, b4 = (m & 7) << 2, j0 = gg << 1;
     float acc = 0.f;
-    // Warp-local staging slices: sqx[wid][tcols], sxs[wid][tcols/32].
-    // Bias terms fold in with a constant-vector sudot4 (0x01010101)
-    // instead of precomputed byte sums: staging sqsum per warp cost
-    // more than the extra dot it saved. Tile <= 1024 cols.
-    int tile_max = min(d.cols, 1024);
+    // One tile when the input is staged once per block (the staging cost
+    // is amortized over 8 warps); 1024-col tiles for per-warp staging,
+    // which keeps each warp's slice inside the shared-memory budget.
+    int tile_max = shared_input ? d.cols : min(d.cols, 1024);
     if (d.mode == MODE_Q4_K || d.mode == MODE_Q6_K) tile_max &= ~255;
     else tile_max &= ~127;
     if (tile_max <= 0) tile_max = d.cols;
     for (int c0 = 0; c0 < d.cols; c0 += tile_max) {
         int tcols = min(tile_max, d.cols - c0);
-        int8_t* sqx = (int8_t*)(fast_gemv_smem + wid * tcols);
-        float* sxs = (float*)(fast_gemv_smem + 8 * tcols + wid * (tcols >> 5) * sizeof(float));
-        for (int i = lane; i < (tcols >> 4); i += 32)
-            reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(d.qx + c0)[i];
-        for (int i = lane; i < (tcols >> 5); i += 32)
-            sxs[i] = d.xs[(c0 >> 5) + i];
+        int8_t* sqx;
+        float* sxs;
+        if (shared_input) {
+            // Stage from warp 0's input: when shared_input is true every
+            // active warp reads the same input, and inactive warps may
+            // belong to no group at all.
+            sqx = (int8_t*)fast_gemv_smem;
+            sxs = (float*)(fast_gemv_smem + tcols);
+            for (int i = threadIdx.x; i < (tcols >> 4); i += blockDim.x)
+                reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(sqx_ptrs[0] + c0)[i];
+            for (int i = threadIdx.x; i < (tcols >> 5); i += blockDim.x)
+                sxs[i] = xs_ptrs[0][(c0 >> 5) + i];
+        } else {
+            sqx = (int8_t*)(fast_gemv_smem + wid * tcols);
+            sxs = (float*)(fast_gemv_smem + 8 * tcols + wid * (tcols >> 5) * sizeof(float));
+            for (int i = lane; i < (tcols >> 4); i += 32)
+                reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(d.qx + c0)[i];
+            for (int i = lane; i < (tcols >> 5); i += 32)
+                sxs[i] = d.xs[(c0 >> 5) + i];
+        }
         __syncthreads();
-        if (d.mode == MODE_Q4_K) {
-            int nsb = tcols >> 8;
-            for (int tsb = 0; tsb < nsb; ++tsb) {
-                const uint8_t* blk = wrow + (long long)((c0 >> 8) + tsb) * 144;
-                uint32_t u = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
-                uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
-                uint32_t s[3] = { *reinterpret_cast<const uint32_t*>(blk + 4),
-                                  *reinterpret_cast<const uint32_t*>(blk + 8),
-                                  *reinterpret_cast<const uint32_t*>(blk + 12) };
-                float A0, B0, A1, B1;
-                mmvq_q4k_scales_from(s, j0, fp16_to_fp32((uint16_t)(hd & 0xFFFF)),
-                                     fp16_to_fp32((uint16_t)(hd >> 16)), A0, B0, A1, B1);
-                int r = tsb * 256 + (gg << 6) + b4;
-                uint32_t xq0 = *(const uint32_t*)(sqx + r);
-                uint32_t xq1 = *(const uint32_t*)(sqx + r + 32);
-                float sc0 = sxs[r >> 5];
-                float sc1 = sxs[(r + 32) >> 5];
-                acc = fmaf((float)mmvq_sudot4((int)(u & 0x0F0F0F0Fu), (int)xq0), A0 * sc0, acc);
-                acc = fmaf((float)mmvq_sudot4((int)((u >> 4) & 0x0F0F0F0Fu), (int)xq1), A1 * sc1, acc);
-                acc = fmaf((float)mmvq_sudot4(0x01010101, (int)xq0), -B0 * sc0, acc);
-                acc = fmaf((float)mmvq_sudot4(0x01010101, (int)xq1), -B1 * sc1, acc);
-            }
-        } else if (d.mode == MODE_Q6_K) {
-            int nsb = tcols >> 8;
-            for (int tsb = 0; tsb < nsb; ++tsb) {
-                const uint8_t* blk = wrow + (long long)((c0 >> 8) + tsb) * 210;
-                float d6 = fp16_to_fp32(*(const uint16_t*)(blk + 208));
-#pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    int s = p * 8 + (lane >> 2);
-                    int v = s * 16 + (lane & 3) * 4;
-                    uint32_t qlb = *(const uint32_t*)(blk + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
-                    uint32_t qhb = *(const uint32_t*)(blk + 128 + (v >> 7) * 32 + (v & 31));
-                    uint8_t sc = *(const uint8_t*)(blk + 192 + s);
-                    int r = tsb * 256 + v;
-                    uint32_t packed = 0;
-                    int sh = 2 * ((v >> 5) & 3);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        uint32_t qlbj = (qlb >> (8 * j)) & 0xFFu;
-                        uint32_t low = ((v >> 5) & 3) < 2 ? (qlbj & 0xFu) : (qlbj >> 4);
-                        uint32_t high = ((qhb >> (8 * j)) >> sh) & 3u;
-                        packed |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
-                    }
-                    uint32_t xq = *(const uint32_t*)(sqx + r);
-                    float P = d6 * (float)(int8_t)sc * sxs[r >> 5];
-                    acc = fmaf((float)mmvq_sudot4((int)packed, (int)xq), P, acc);
-                    acc = fmaf((float)mmvq_sudot4(0x01010101, (int)xq), -32.f * P, acc);
-                }
-            }
-        } else { // MODE_Q8_0
-            int nch = tcols >> 7;
-            for (int tc = 0; tc < nch; ++tc) {
-                int v0 = c0 + tc * 128 + (lane << 2);
-                int r0 = v0 & 31;
-                const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
-                float d8 = fp16_to_fp32(*(const uint16_t*)blk);
-                uint32_t q = (uint32_t)(*(const uint16_t*)(blk + 2 + r0)) |
-                             ((uint32_t)(*(const uint16_t*)(blk + 4 + r0)) << 16);
-                int r = tc * 128 + (lane << 2);
-                uint32_t xq = *(const uint32_t*)(sqx + r);
-                acc = fmaf((float)mmvq_sudot4((int)q, (int)xq), d8 * sxs[r >> 5], acc);
-            }
+        if (active) {
+            acc = gemv_multi_fast_tile(wrow, sqx, sxs, d.mode, c0, tcols, lane,
+                                       m, gg, b4, j0, acc);
         }
         __syncthreads();
     }
+    if (!active) return;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
