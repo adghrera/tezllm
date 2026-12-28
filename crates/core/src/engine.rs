@@ -94,7 +94,12 @@ impl GpuBackend {
         // and primary context are retained by the driver.
         Device::init(0)?;
         let weights = Weights::upload(f, config.n_layer)?;
-        let kv = KvCache::new(ctx_len, config.n_layer, config.n_head_kv, config.head_dim)?;
+        // TEZLLM_KV_FP16=1: store K/V as fp16 (halves attention traffic);
+        // default off — the fp32 cache path is untouched when unset.
+        let kv_fp16 = std::env::var("TEZLLM_KV_FP16").is_ok();
+        let kv = KvCache::new_with_dtype(
+            ctx_len, config.n_layer, config.n_head_kv, config.head_dim, kv_fp16,
+        )?;
 
         let e = config.n_embd;
         let qdim = config.n_head * config.head_dim;
@@ -188,15 +193,29 @@ impl GpuBackend {
                 hip::rope(q, n_head, head_dim, pos, c.rope_theta)?;
                 hip::rope(k, n_kv, head_dim, pos, c.rope_theta)?;
                 // KV cache write — into *this layer's* slice of the cache.
-                let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
-                hip::cache_write(k_base, k, pos, kvdim, kv_stride)?;
-                hip::cache_write(v_base, v, pos, kvdim, kv_stride)?;
-                // Causal attention over this layer's cache.
-                hip::attn(
-                    q, k_base, v_base, fp(&self.attn_out),
-                    fp(&self.attn_partial), fp(&self.attn_ml),
-                    n_head, n_kv, head_dim, pos, scale, kv_stride,
-                )?;
+                if self.kv.fp16 {
+                    let (k_base, v_base) = (
+                        self.kv.k_ptr_layer_fp16(l),
+                        self.kv.v_ptr_layer_fp16(l),
+                    );
+                    hip::cache_write_fp16(k_base, k, pos, kvdim, kv_stride)?;
+                    hip::cache_write_fp16(v_base, v, pos, kvdim, kv_stride)?;
+                    hip::attn_fp16(
+                        q, k_base, v_base, fp(&self.attn_out),
+                        fp(&self.attn_partial), fp(&self.attn_ml),
+                        n_head, n_kv, head_dim, pos, scale, kv_stride,
+                    )?;
+                } else {
+                    let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                    hip::cache_write(k_base, k, pos, kvdim, kv_stride)?;
+                    hip::cache_write(v_base, v, pos, kvdim, kv_stride)?;
+                    // Causal attention over this layer's cache.
+                    hip::attn(
+                        q, k_base, v_base, fp(&self.attn_out),
+                        fp(&self.attn_partial), fp(&self.attn_ml),
+                        n_head, n_kv, head_dim, pos, scale, kv_stride,
+                    )?;
+                }
             }
             // Output projection + residual.
             unsafe {
@@ -302,20 +321,34 @@ impl GpuBackend {
                 hip::rmsnorm(k, lw.attn_k_norm.f32_ptr(), k, MAX_BATCH * n_kv, head_dim, head_dim, head_dim, c.rms_eps)?;
             }
             // RoPE, KV-cache write and attention, per real token.
-            let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
             for t in 0..n {
                 let pos = start_pos + t;
                 let (qr, kr, vr) = unsafe { (q.add(t * qdim), k.add(t * kvdim), v.add(t * kvdim)) };
                 unsafe {
                     hip::rope(qr, n_head, head_dim, pos, c.rope_theta)?;
                     hip::rope(kr, n_kv, head_dim, pos, c.rope_theta)?;
-                    hip::cache_write(k_base, kr, pos, kvdim, kv_stride)?;
-                    hip::cache_write(v_base, vr, pos, kvdim, kv_stride)?;
-                    hip::attn(
-                        qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
-                        fp(&self.attn_partial), fp(&self.attn_ml),
-                        n_head, n_kv, head_dim, pos, scale, kv_stride,
-                    )?;
+                    if self.kv.fp16 {
+                        let (k_base, v_base) = (
+                            self.kv.k_ptr_layer_fp16(l),
+                            self.kv.v_ptr_layer_fp16(l),
+                        );
+                        hip::cache_write_fp16(k_base, kr, pos, kvdim, kv_stride)?;
+                        hip::cache_write_fp16(v_base, vr, pos, kvdim, kv_stride)?;
+                        hip::attn_fp16(
+                            qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
+                            fp(&self.attn_partial), fp(&self.attn_ml),
+                            n_head, n_kv, head_dim, pos, scale, kv_stride,
+                        )?;
+                    } else {
+                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        hip::cache_write(k_base, kr, pos, kvdim, kv_stride)?;
+                        hip::cache_write(v_base, vr, pos, kvdim, kv_stride)?;
+                        hip::attn(
+                            qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
+                            fp(&self.attn_partial), fp(&self.attn_ml),
+                            n_head, n_kv, head_dim, pos, scale, kv_stride,
+                        )?;
+                    }
                 }
             }
             // Output projection as GEMM, then residual per row.
@@ -1171,6 +1204,42 @@ mod tests {
         // Longest window wins over a shorter one.
         let ctx = [7, 8, 9, 10, 11, 7, 8, 9, 10];
         assert_eq!(draft_ngram(&ctx, 4), vec![11, 7, 8, 9]);
+    }
+
+    #[test]
+    #[ignore = "needs the Qwen3 GGUF in models/ and a GPU; run with --ignored"]
+    fn kv_fp16_matches_fp32() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let root = std::path::Path::new(root)
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .to_path_buf();
+        let p = root.join("models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf");
+        if !p.exists() {
+            eprintln!("skipping: Qwen3 model not present");
+            return;
+        }
+        let prompt = "The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Portugal is Lisbon. The capital of";
+        let params = GenParams {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 0x5EED,
+            max_tokens: 32,
+            ..Default::default()
+        };
+        let mut engine = Engine::load(&[p.clone()], 512).expect("load fp32");
+        let ids = engine.tokenizer.encode(prompt).expect("encode");
+        let fp32 = engine.generate(&ids, &params, &[]).expect("generate fp32");
+        std::env::set_var("TEZLLM_KV_FP16", "1");
+        let mut engine = Engine::load(&[p], 512).expect("load fp16");
+        let fp16 = engine.generate(&ids, &params, &[]).expect("generate fp16");
+        std::env::remove_var("TEZLLM_KV_FP16");
+        assert_eq!(
+            fp32.tokens, fp16.tokens,
+            "fp16 KV must reproduce fp32 greedy output: {fp32:?} vs {fp16:?}"
+        );
     }
 
     #[test]

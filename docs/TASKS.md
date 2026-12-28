@@ -368,6 +368,12 @@ Unless told otherwise, work the highest-priority incomplete task first.
   the per-head QK-norm/softmax precision: keep scores/accumulation in fp32.
 - **Feature flag:** `TEZLLM_KV_FP16=1` env var; **default off**. All attention kernels must
   keep an fp32 path; the flag selects the cache dtype at allocation time.
+- **Note (2026-12-27):** *Landed (Qwen3 only).* fp16 cache-write + fp16 split-K/block
+  attention kernels (scores/accumulation in fp32); flag or `--kv-fp16` selects the dtype
+  at allocation. Greedy output is identical to fp32 (`kv_fp16_matches_fp32`). Honest
+  measurement: at ≤2048 tokens it is roughly neutral (prefill 46.2 vs 47.8 tok/s at 2048;
+  decode 45.6 vs 44.4 at 512) — GEMV dominates until much longer contexts. The real win
+  is memory: KV at ctx 8192 drops 2.4 GB → 1.2 GB.
 
 ### T-018 · Qwen4 sparse lightning-indexer attention
 

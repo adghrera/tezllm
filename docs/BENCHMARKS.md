@@ -590,6 +590,14 @@ for tuning. Speculative decoding (T-013) is implemented as described in
 `docs/TASKS.md`: flag-gated, output-identical, but a wash on Qwen3's varied
 output — the draft model (Qwen4 MTP) is the real lever.
 
+## fp16 KV cache (T-017)
+
+`TEZLLM_KV_FP16=1` / `--kv-fp16` (default off, Qwen3 only) stores K/V as
+fp16 with dedicated cache-write and attention kernels (fp32 scores and
+accumulation). Output-identical to the fp32 cache; roughly neutral speed at
+≤2048 tokens (GEMV dominates), halves KV memory (2.4 GB → 1.2 GB at ctx
+8192).
+
 ## Status
 
 - [x] Baseline benchmark harness (`tezllm bench`) — **done**.

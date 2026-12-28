@@ -106,6 +106,11 @@ enum Cmd {
         /// Max draft tokens per speculative round (default 2).
         #[arg(long, default_value_t = 2)]
         draft_tokens: usize,
+
+        /// fp16 KV cache (T-017): halve K/V memory traffic. Same as
+        /// TEZLLM_KV_FP16=1. Off by default.
+        #[arg(long)]
+        kv_fp16: bool,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -159,6 +164,10 @@ enum Cmd {
         /// Max draft tokens per speculative round (default 2).
         #[arg(long, default_value_t = 2)]
         draft_tokens: usize,
+
+        /// fp16 KV cache (T-017): same as TEZLLM_KV_FP16=1. Off by default.
+        #[arg(long)]
+        kv_fp16: bool,
     },
 }
 
@@ -191,9 +200,13 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             prefill_gemm,
             spec_decode,
             draft_tokens,
+            kv_fp16,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+            }
+            if kv_fp16 {
+                std::env::set_var("TEZLLM_KV_FP16", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
@@ -230,9 +243,13 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             prefill_gemm,
             spec_decode,
             draft_tokens,
+            kv_fp16,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+            }
+            if kv_fp16 {
+                std::env::set_var("TEZLLM_KV_FP16", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");

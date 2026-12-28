@@ -205,9 +205,19 @@ extern "C" {
     fn tezllm_cache_write(
         cache: *mut f32, src: *const f32, pos: i32, n: i32, row_stride: i64,
     ) -> i32;
+    fn tezllm_cache_write_fp16(
+        cache: *mut u16, src: *const f32, pos: i32, n: i32, row_stride: i64,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn tezllm_attn(
         q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
+        partial: *mut f32, ml: *mut f32,
+        n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos: i32, scale: f32,
+        kv_row_stride: i64,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn tezllm_attn_fp16(
+        q: *const f32, k_cache: *const u16, v_cache: *const u16, out: *mut f32,
         partial: *mut f32, ml: *mut f32,
         n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos: i32, scale: f32,
         kv_row_stride: i64,
@@ -662,6 +672,13 @@ pub unsafe fn cache_write(
     finish(tezllm_cache_write(cache, src, pos as i32, n as i32, row_stride as i64))
 }
 
+/// Like [`cache_write`], but the cache stores fp16 (converting on write).
+pub unsafe fn cache_write_fp16(
+    cache: *mut u16, src: *const f32, pos: usize, n: usize, row_stride: usize,
+) -> Result<()> {
+    finish(tezllm_cache_write_fp16(cache, src, pos as i32, n as i32, row_stride as i64))
+}
+
 /// Causal single-query attention with online softmax over the KV cache.
 /// `partial`/`ml` are scratch for the split-K path (long contexts): they
 /// must hold at least `MAX_ATTN_SPLITS * n_heads_q * head_dim` and
@@ -674,6 +691,22 @@ pub unsafe fn attn(
     kv_row_stride: usize,
 ) -> Result<()> {
     finish(tezllm_attn(
+        q, k_cache, v_cache, out, partial, ml,
+        n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos as i32, scale,
+        kv_row_stride as i64,
+    ))
+}
+
+/// Like [`attn`], but K/V are read from an fp16 cache (converted to fp32
+/// on load; scores and accumulation stay fp32).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn attn_fp16(
+    q: *const f32, k_cache: *const u16, v_cache: *const u16, out: *mut f32,
+    partial: *mut f32, ml: *mut f32,
+    n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos: usize, scale: f32,
+    kv_row_stride: usize,
+) -> Result<()> {
+    finish(tezllm_attn_fp16(
         q, k_cache, v_cache, out, partial, ml,
         n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos as i32, scale,
         kv_row_stride as i64,

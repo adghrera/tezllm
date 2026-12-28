@@ -1654,6 +1654,227 @@ __global__ void cache_write_kernel(float* __restrict__ cache,
     if (i < n) cache[(long long)pos * row_stride + i] = src[i];
 }
 
+// fp32 -> fp16, round-to-nearest-even (bit-exact, no cuda_fp16.h).
+TEZLLM_DEV __forceinline__ uint16_t fp32_to_fp16(float f) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &f, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((bits >> 23) & 0xFF) - 112;
+    uint32_t man = bits & 0x7FFFFFu;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);          // inf / overflow
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;                   // underflow to zero
+        man |= 0x800000u;                                       // implicit leading 1
+        int shift = 14 - exp;
+        uint32_t half = 1u << (shift - 1);
+        uint32_t r = (man + half - 1u + ((man >> shift) & 1u)) >> shift;
+        return (uint16_t)(sign | r);
+    }
+    uint32_t r = (man + 0x1000u + ((man >> 13) & 1u)) >> 13;
+    if (r & 0x400u) { r &= 0x3FFu; ++exp; if (exp >= 31) return (uint16_t)(sign | 0x7C00u); }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | r);
+}
+
+__global__ void cache_write_fp16_kernel(uint16_t* __restrict__ cache,
+                                        const float* __restrict__ src,
+                                        int pos, int n, long long row_stride) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) cache[(long long)pos * row_stride + i] = fp32_to_fp16(src[i]);
+}
+
+TEZLLM_DEV __forceinline__ float4 load4_fp16(const uint16_t* p) {
+    // One 8-byte load for 4 fp16 values (alignment: 2-byte rows, but the
+    // 4-dim groups start at even offsets — uint64 load requires 8B
+    // alignment, so fall back to two uint32 loads when unaligned).
+    float4 r;
+    if (((uintptr_t)p & 7u) == 0) {
+        uint64_t v = *reinterpret_cast<const uint64_t*>(p);
+        r.x = fp16_to_fp32((uint16_t)(v & 0xFFFFu));
+        r.y = fp16_to_fp32((uint16_t)((v >> 16) & 0xFFFFu));
+        r.z = fp16_to_fp32((uint16_t)((v >> 32) & 0xFFFFu));
+        r.w = fp16_to_fp32((uint16_t)(v >> 48));
+    } else {
+        uint32_t lo = *reinterpret_cast<const uint32_t*>(p);
+        uint32_t hi = *reinterpret_cast<const uint32_t*>(p + 2);
+        r.x = fp16_to_fp32((uint16_t)(lo & 0xFFFFu));
+        r.y = fp16_to_fp32((uint16_t)(lo >> 16));
+        r.z = fp16_to_fp32((uint16_t)(hi & 0xFFFFu));
+        r.w = fp16_to_fp32((uint16_t)(hi >> 16));
+    }
+    return r;
+}
+
+// fp16-cache variants of attn_kernel / attn_partial_kernel: identical
+// algorithm, but K/V are read as fp16 and converted to fp32 on load;
+// scores and accumulation stay fp32.
+__global__ void attn_kernel_fp16(const float* __restrict__ q,
+                                 const uint16_t* __restrict__ k_cache,
+                                 const uint16_t* __restrict__ v_cache,
+                                 float* __restrict__ out,
+                                 int n_heads_q, int n_heads_kv, int head_dim,
+                                 int pos, float scale, long long kv_row_stride) {
+    int h = blockIdx.x;
+    if (h >= n_heads_q) return;
+    int t = threadIdx.x;
+    int gqa = n_heads_q / n_heads_kv;
+    int hkv = h / gqa;
+    const float* qrow = q + (long long)h * head_dim;
+    float qv = (t < head_dim) ? qrow[t] : 0.f;
+    float acc = 0.f;
+    float m = -INFINITY;
+    float l = 0.f;
+    __shared__ float red[256];
+    for (int j = 0; j <= pos; j++) {
+        const uint16_t* krow = k_cache + (long long)j * kv_row_stride + (long long)hkv * head_dim;
+        const uint16_t* vrow = v_cache + (long long)j * kv_row_stride + (long long)hkv * head_dim;
+        float kv = (t < head_dim) ? fp16_to_fp32(krow[t]) : 0.f;
+        float s = wave_block_sum2<256>(qv * kv, red) * scale;
+        float m_new = fmaxf(m, s);
+        float corr = __expf(m - m_new);
+        float e = __expf(s - m_new);
+        l = l * corr + e;
+        float vv = (t < head_dim) ? fp16_to_fp32(vrow[t]) : 0.f;
+        acc = acc * corr + e * vv;
+        m = m_new;
+    }
+    if (t < head_dim) out[(long long)h * head_dim + t] = acc / l;
+}
+
+__global__ void attn_partial_kernel_fp16(const float* __restrict__ q,
+                                         const uint16_t* __restrict__ k_cache,
+                                         const uint16_t* __restrict__ v_cache,
+                                         float* __restrict__ partial,
+                                         float* __restrict__ ml,
+                                         int n_heads_q, int n_heads_kv,
+                                         int head_dim, int pos, float scale,
+                                         long long kv_row_stride, int n_tiles,
+                                         int chunk) {
+    int lane = threadIdx.x;
+    int tile = blockIdx.x % n_tiles;
+    int h = blockIdx.x / n_tiles;
+    if (h >= n_heads_q) return;
+    int gqa = n_heads_q / n_heads_kv;
+    int hkv = h / gqa;
+    const float* qrow = q + (long long)h * head_dim;
+    int j0 = tile * chunk;
+    int j1 = min(j0 + chunk, pos + 1);
+    int npos = j1 - j0;
+    if (npos <= 0) {
+        float* prow = partial + ((long long)tile * n_heads_q + h) * head_dim;
+        for (int d = lane; d < head_dim; d += 32) prow[d] = 0.f;
+        if (lane == 0) {
+            ml[((long long)tile * n_heads_q + h) * 2] = -INFINITY;
+            ml[((long long)tile * n_heads_q + h) * 2 + 1] = 0.f;
+        }
+        return;
+    }
+    __shared__ float scores[256];
+    if ((head_dim & 127) == 0) {
+        float4 qv = *reinterpret_cast<const float4*>(qrow + lane * 4);
+        float m = -INFINITY;
+        for (int i = 0; i + 1 < npos; i += 2) {
+            const uint16_t* krow0 = k_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
+            const uint16_t* krow1 = k_cache + (long long)(j0 + i + 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 kv0 = load4_fp16(krow0 + lane * 4);
+            float4 kv1 = load4_fp16(krow1 + lane * 4);
+            float d0 = fmaf(qv.x, kv0.x, fmaf(qv.y, kv0.y, fmaf(qv.z, kv0.z, qv.w * kv0.w)));
+            float d1 = fmaf(qv.x, kv1.x, fmaf(qv.y, kv1.y, fmaf(qv.z, kv1.z, qv.w * kv1.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, d0, off);
+                d1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, d1, off);
+            }
+            scores[i] = d0 * scale;
+            scores[i + 1] = d1 * scale;
+        }
+        if ((npos & 1) != 0) {
+            const uint16_t* krow = k_cache + (long long)(j0 + npos - 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 kv = load4_fp16(krow + lane * 4);
+            float dsum = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                dsum += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, dsum, off);
+            scores[npos - 1] = dsum * scale;
+        }
+        for (int i = 0; i < npos; ++i) m = fmaxf(m, scores[i]);
+        float4 acc = {0.f, 0.f, 0.f, 0.f};
+        float l = 0.f;
+        for (int i = 0; i + 1 < npos; i += 2) {
+            const uint16_t* vrow0 = v_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
+            const uint16_t* vrow1 = v_cache + (long long)(j0 + i + 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 vv0 = load4_fp16(vrow0 + lane * 4);
+            float4 vv1 = load4_fp16(vrow1 + lane * 4);
+            float e0 = __expf(scores[i] - m);
+            float e1 = __expf(scores[i + 1] - m);
+            if (lane == 0) l += e0 + e1;
+            acc.x = fmaf(e0, vv0.x, fmaf(e1, vv1.x, acc.x));
+            acc.y = fmaf(e0, vv0.y, fmaf(e1, vv1.y, acc.y));
+            acc.z = fmaf(e0, vv0.z, fmaf(e1, vv1.z, acc.z));
+            acc.w = fmaf(e0, vv0.w, fmaf(e1, vv1.w, acc.w));
+        }
+        if ((npos & 1) != 0) {
+            float e = __expf(scores[npos - 1] - m);
+            if (lane == 0) l += e;
+            const uint16_t* vrow = v_cache + (long long)(j0 + npos - 1) * kv_row_stride + (long long)hkv * head_dim;
+            float4 vv = load4_fp16(vrow + lane * 4);
+            acc.x = fmaf(e, vv.x, acc.x);
+            acc.y = fmaf(e, vv.y, acc.y);
+            acc.z = fmaf(e, vv.z, acc.z);
+            acc.w = fmaf(e, vv.w, acc.w);
+        }
+        float* prow = partial + ((long long)tile * n_heads_q + h) * head_dim;
+        *reinterpret_cast<float4*>(prow + lane * 4) = acc;
+        if (lane == 0) {
+            ml[((long long)tile * n_heads_q + h) * 2] = m;
+            ml[((long long)tile * n_heads_q + h) * 2 + 1] = l;
+        }
+        return;
+    }
+    float qv[8];
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        int d = lane + 32 * n;
+        qv[n] = (d < head_dim) ? qrow[d] : 0.f;
+    }
+    float m = -INFINITY;
+    for (int i = 0; i < npos; ++i) {
+        const uint16_t* krow = k_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
+        float dsum = 0.f;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            int d = lane + 32 * n;
+            if (d < head_dim) dsum += qv[n] * fp16_to_fp32(krow[d]);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            dsum += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, dsum, off);
+        scores[i] = dsum * scale;
+    }
+    for (int i = 0; i < npos; ++i) m = fmaxf(m, scores[i]);
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float l = 0.f;
+    for (int i = 0; i < npos; ++i) {
+        float e = __expf(scores[i] - m);
+        if (lane == 0) l += e;
+        const uint16_t* vrow = v_cache + (long long)(j0 + i) * kv_row_stride + (long long)hkv * head_dim;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            int d = lane + 32 * n;
+            if (d < head_dim) acc[n] = fmaf(e, fp16_to_fp32(vrow[d]), acc[n]);
+        }
+    }
+    float* prow = partial + ((long long)tile * n_heads_q + h) * head_dim;
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        int d = lane + 32 * n;
+        if (d < head_dim) prow[d] = acc[n];
+    }
+    if (lane == 0) {
+        ml[((long long)tile * n_heads_q + h) * 2] = m;
+        ml[((long long)tile * n_heads_q + h) * 2 + 1] = l;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // causal attention, online-softmax (flash-style), single query position.
 //   q:       [n_heads_q * head_dim]           (post-RoPE, current token)
@@ -2162,6 +2383,13 @@ int32_t tezllm_cache_write(float* cache, const float* src, int32_t pos,
     return launch_ok();
 }
 
+int32_t tezllm_cache_write_fp16(uint16_t* cache, const float* src, int32_t pos,
+                                int32_t n, int64_t row_stride) {
+    dim3 grid((unsigned)((n + 255) / 256)), block(256);
+    cache_write_fp16_kernel<<<grid, block>>>(cache, src, pos, n, row_stride);
+    return launch_ok();
+}
+
 int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
                     float* out, float* partial, float* ml,
                     int32_t n_heads_q, int32_t n_heads_kv,
@@ -2193,6 +2421,40 @@ int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
         return launch_ok();
     }
     attn_partial_kernel<<<dim3((unsigned)n_heads_q * (unsigned)n_tiles), dim3(32)>>>(
+        q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos,
+        scale, kv_row_stride, n_tiles, chunk);
+    int32_t rc = launch_ok();
+    if (rc != 0) return rc;
+    attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32)>>>(
+        partial, ml, out, n_heads_q, head_dim, n_tiles);
+    return launch_ok();
+}
+
+int32_t tezllm_attn_fp16(const float* q, const uint16_t* k_cache,
+                         const uint16_t* v_cache, float* out, float* partial,
+                         float* ml, int32_t n_heads_q, int32_t n_heads_kv,
+                         int32_t head_dim, int32_t pos, float scale,
+                         int64_t kv_row_stride) {
+    // Same dispatch as tezllm_attn, with fp16 K/V loads.
+    if (head_dim > 256 || pos + 1 <= 32) {
+        dim3 grid((unsigned)n_heads_q), block(256);
+        attn_kernel_fp16<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q,
+                                          n_heads_kv, head_dim, pos, scale,
+                                          kv_row_stride);
+        return launch_ok();
+    }
+    int n_tiles = (pos + 1 + 15) / 16;
+    if (n_tiles > 32) n_tiles = 32;
+    int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
+    n_tiles = (pos + 1 + chunk - 1) / chunk;
+    if (chunk > 256) {
+        dim3 grid((unsigned)n_heads_q), block(256);
+        attn_kernel_fp16<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q,
+                                          n_heads_kv, head_dim, pos, scale,
+                                          kv_row_stride);
+        return launch_ok();
+    }
+    attn_partial_kernel_fp16<<<dim3((unsigned)n_heads_q * (unsigned)n_tiles), dim3(32)>>>(
         q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos,
         scale, kv_row_stride, n_tiles, chunk);
     int32_t rc = launch_ok();

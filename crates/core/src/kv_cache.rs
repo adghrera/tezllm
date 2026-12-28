@@ -15,17 +15,30 @@ pub struct KvCache {
     pub v: Buffer,
     pub max_seq: usize,
     pub n_layer: usize,
-    /// Floats between consecutive sequence positions: `n_head_kv * head_dim`.
+    /// Elements between consecutive sequence positions: `n_head_kv * head_dim`.
     pub row_stride: usize,
+    /// When true, the cache stores fp16 (half the bytes); `row_stride` is
+    /// still counted in elements.
+    pub fp16: bool,
 }
 
 impl KvCache {
     pub fn new(max_seq: usize, n_layer: usize, n_head_kv: usize, head_dim: usize) -> Result<Self> {
+        Self::new_with_dtype(max_seq, n_layer, n_head_kv, head_dim, false)
+    }
+
+    pub fn new_with_dtype(
+        max_seq: usize,
+        n_layer: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        fp16: bool,
+    ) -> Result<Self> {
         let row_stride = n_head_kv * head_dim;
         let bytes = n_layer
             .checked_mul(max_seq)
             .and_then(|n| n.checked_mul(row_stride))
-            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(if fp16 { 2 } else { 4 }))
             .ok_or_else(|| crate::CoreError::Config("KV cache size overflow".into()))?;
         Ok(Self {
             k: Buffer::alloc(bytes)?,
@@ -33,6 +46,7 @@ impl KvCache {
             max_seq,
             n_layer,
             row_stride,
+            fp16,
         })
     }
 
@@ -61,5 +75,15 @@ impl KvCache {
     #[inline]
     pub fn v_ptr_layer(&self, l: usize) -> *mut f32 {
         unsafe { self.v_ptr().add(l * self.layer_stride()) }
+    }
+    /// Base pointer for layer `l`'s K cache as fp16 (when `fp16`).
+    #[inline]
+    pub fn k_ptr_layer_fp16(&self, l: usize) -> *mut u16 {
+        unsafe { self.k.ptr().cast::<u16>().add(l * self.layer_stride()) }
+    }
+    /// Base pointer for layer `l`'s V cache as fp16 (when `fp16`).
+    #[inline]
+    pub fn v_ptr_layer_fp16(&self, l: usize) -> *mut u16 {
+        unsafe { self.v.ptr().cast::<u16>().add(l * self.layer_stride()) }
     }
 }
