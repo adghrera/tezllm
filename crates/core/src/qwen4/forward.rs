@@ -567,6 +567,10 @@ struct DevHc {
     inject: Buffer,
     gate: Buffer,
     mixed: Buffer,
+    /// Fast-GEMM (T-021) int8 quantization scratch for the down/up inputs
+    /// (sized for the larger input, `hc * e`).
+    qx: Buffer,
+    qxs: Buffer,
     in_pin: Pinned,
     out_pin: Pinned,
     inject_pin: Pinned,
@@ -601,15 +605,75 @@ impl DevHc {
                 self.eps,
             )?;
             let dg = down.gpu.as_ref().unwrap();
-            tezllm_hip::gemv(
-                dg.w.ptr(),
-                down.dtype,
-                down.rows,
-                down.cols,
-                self.xn.ptr().cast::<f32>(),
-                self.lo_inject.ptr().cast::<f32>(),
-            )?;
-            if up.dtype == tezllm_hip::refcpu::Q8_0 && up.cols % 128 == 0 {
+            let down_fast = weights::gemm_fast_enabled(down.dtype, down.cols);
+            if down_fast {
+                // Fast sudot4 path (T-021); fall back to plain gemv.
+                let fast = tezllm_hip::gemm_fast(
+                    dg.w.ptr(),
+                    down.dtype,
+                    down.rows,
+                    down.cols,
+                    self.xn.ptr().cast::<f32>(),
+                    self.lo_inject.ptr().cast::<f32>(),
+                    1,
+                    self.qx.ptr().cast::<i8>(),
+                    self.qxs.ptr().cast::<f32>(),
+                );
+                if fast.is_err() {
+                    tezllm_hip::gemv(
+                        dg.w.ptr(),
+                        down.dtype,
+                        down.rows,
+                        down.cols,
+                        self.xn.ptr().cast::<f32>(),
+                        self.lo_inject.ptr().cast::<f32>(),
+                    )?;
+                }
+            } else {
+                tezllm_hip::gemv(
+                    dg.w.ptr(),
+                    down.dtype,
+                    down.rows,
+                    down.cols,
+                    self.xn.ptr().cast::<f32>(),
+                    self.lo_inject.ptr().cast::<f32>(),
+                )?;
+            }
+            let up_fast = weights::gemm_fast_enabled(up.dtype, up.cols);
+            if up_fast {
+                // Fast sudot4 path (T-021): materialize lo first, then
+                // quantize and run the B=1 GEMM kernel.
+                tezllm_hip::hc_lo(
+                    self.lo_inject.ptr().cast::<f32>(),
+                    self.lo.ptr().cast::<f32>(),
+                    self.inject.ptr().cast::<f32>(),
+                    self.n_lo,
+                    if want_inject { self.hc } else { 0 },
+                    1.0 / self.hc as f32,
+                )?;
+                let ug = up.gpu.as_ref().unwrap();
+                let fast = tezllm_hip::gemm_fast(
+                    ug.w.ptr(),
+                    up.dtype,
+                    up.rows,
+                    up.cols,
+                    self.lo.ptr().cast::<f32>(),
+                    self.gate.ptr().cast::<f32>(),
+                    1,
+                    self.qx.ptr().cast::<i8>(),
+                    self.qxs.ptr().cast::<f32>(),
+                );
+                if fast.is_err() {
+                    tezllm_hip::gemv(
+                        ug.w.ptr(),
+                        up.dtype,
+                        up.rows,
+                        up.cols,
+                        self.lo.ptr().cast::<f32>(),
+                        self.gate.ptr().cast::<f32>(),
+                    )?;
+                }
+            } else if up.dtype == tezllm_hip::refcpu::Q8_0 && up.cols % 128 == 0 {
                 // Fused: the up GEMV applies silu(inv_hc * lo_inject) itself,
                 // skipping the lo materialization round trip.
                 if want_inject {
@@ -939,6 +1003,8 @@ impl Qwen4Forward {
                 inject: Buffer::alloc(hc * 4)?,
                 gate: Buffer::alloc(hc * e * 4)?,
                 mixed: Buffer::alloc(e * 4)?,
+                qx: Buffer::alloc(hc * e)?,
+                qxs: Buffer::alloc(hc * e / 32 * 4)?,
                 in_pin: Pinned::alloc(hc * e * 4)?,
                 out_pin: Pinned::alloc(e * 4)?,
                 inject_pin: Pinned::alloc(hc * 4)?,

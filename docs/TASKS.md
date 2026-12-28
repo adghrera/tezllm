@@ -387,6 +387,24 @@ Unless told otherwise, work the highest-priority incomplete task first.
   disabling the flag restores the exact current behaviour. Do not gate
   correctness on the flag — the fast kernels must match the reference
   (CPU `refcpu`) within GEMM rounding, verified by the existing hip tests.
+- **Landed 2026-12-28 (neutral-to-negative end-to-end, kept behind the
+  flag):** shared-staged `sudot4` kernels `gemm_q4k/q6k/q8_0_fast_kernel`
+  (B=1/2/4/8), `gemv_multi_fast_kernel` (Q4_K/Q6_K/Q8_0, constant-vector
+  bias dots), `quantize_x8_rows_kernel`, wired into `gemm_rows` (B=1
+  only), `gpu_gemv`, `gemv_from_device`, `DevHc`, and `gemv_batch` with
+  per-error fallback to the plain kernels. Correctness: hip tests
+  `gemm_fast_matches_cpu_reference`, `gemv_multi_fast_matches_cpu_reference`,
+  `gemm_fast_b_consistency`, `gemv_multi_fast_vs_gemm_fast_b1` (RMS
+  error vs `refcpu`); greedy output coherent with the flag on.
+  Async-cold (4-matrix rotation) bandwidth: fast wins at B=1 on several
+  shapes (Q4_K 4096×2048: 198 vs 187 GB/s; Q6_K 2048×2048: 196 vs 133;
+  Q8_0 512×2048: 152 vs 91) and loses at B≥2 (Q4_K 4096×2048 B=8: 61 vs
+  101) and on Q6_K 2048×512 (95 vs 106). End-to-end Qwen4 decode is
+  27.8–28.0 tok/s with the flag vs 29.5 without — the per-warp staging
+  and extra quantize launches eat the per-shape wins on cold DRAM.
+  What remains: block-cooperative staging for `gemv_multi_fast` (all
+  warps share one input in the common case) and a B≥2 tiling that does
+  not re-stage per token; split-K for the small-row shapes.
 
 ### T-018 · Qwen4 sparse lightning-indexer attention
 

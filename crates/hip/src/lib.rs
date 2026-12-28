@@ -202,6 +202,32 @@ pub struct GemvMultiDesc {
     pub n_blocks: i32,
 }
 
+/// One GEMV group in a fast [`gemv_multi_fast`] launch (must match the C++
+/// `GemvMultiDescQ` in `tezllm_kernels.hip` exactly: 4 pointers, an i64,
+/// then four i32 — 48 bytes, 8-byte aligned, no padding). The group's input
+/// is pre-quantized to int8 (`qx`, `cols` bytes) with per-32 scales (`xs`,
+/// `cols / 32` floats).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GemvMultiDescQ {
+    /// Device: row-major quantized weights for this group.
+    pub w: *const c_void,
+    /// Device: this group's pre-quantized input (`cols` int8 values).
+    pub qx: *const i8,
+    /// Device: per-32-value scales for `qx` (`cols / 32` floats).
+    pub xs: *const f32,
+    /// Device: this group's output (`rows` floats).
+    pub y: *mut f32,
+    /// Bytes per weight row for this group's dtype/cols.
+    pub row_bytes: i64,
+    pub rows: i32,
+    pub cols: i32,
+    /// Internal dtype code (see [`gemv_mode_of`]).
+    pub mode: i32,
+    /// `cols / 256` for K-quants, else 0.
+    pub n_blocks: i32,
+}
+
 /// Map a GGUF dtype code to the kernel's internal MODE constant (mirrors
 /// `mode_of` in `tezllm_kernels.hip`). Returns `None` for unknown dtypes.
 pub fn gemv_mode_of(gguf_dtype: i32) -> Option<i32> {
@@ -246,6 +272,16 @@ extern "C" {
     fn tezllm_gemm(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
         n_tokens: i32,
+    ) -> i32;
+    fn tezllm_quantize_x8_rows(
+        x: *const f32, qx: *mut i8, xs: *mut f32, n_rows: i32, cols: i32, stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_gemm_fast(
+        w: *const c_void, dtype: i32, rows: i32, cols: i32, qx: *const i8, xs: *const f32,
+        y: *mut f32, n_tokens: i32,
+    ) -> i32;
+    fn tezllm_gemv_multi_fast(
+        descs: *const GemvMultiDescQ, row_cum: *const i32, n_groups: i32, total_rows: i32,
     ) -> i32;
     fn tezllm_copy(src: *const f32, dst: *mut f32, n: i32) -> i32;
     fn tezllm_embed(
@@ -699,6 +735,38 @@ pub unsafe fn gemm(
     n_tokens: usize,
 ) -> Result<()> {
     finish(tezllm_gemm(w, dtype, rows as i32, cols as i32, x, y, n_tokens as i32))
+}
+
+/// Quantize `n_rows` fp32 activation rows `[n_rows][cols]` to int8 (per-32
+/// max-abs scale). `qx` takes `n_rows * cols` int8 values, `xs` takes
+/// `n_rows * (cols / 32)` scales. Requires `cols % 32 == 0`.
+pub unsafe fn quantize_x8_rows(
+    x: *const f32, qx: *mut i8, xs: *mut f32, n_rows: usize, cols: usize,
+) -> Result<()> {
+    finish(tezllm_quantize_x8_rows(x, qx, xs, n_rows as i32, cols as i32, current_stream()))
+}
+
+/// Fast batched GEMM (T-021): same layout as [`gemm`], but quantizes `x`
+/// to int8 first (into caller-provided `qx`/`xs` scratch) and runs the
+/// shared-staged `sudot4` kernel. Q4_K/Q6_K/Q8_0 only; returns an error
+/// for other dtypes/shapes so callers fall back to [`gemm`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_fast(
+    w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
+    n_tokens: usize, qx: *mut i8, xs: *mut f32,
+) -> Result<()> {
+    quantize_x8_rows(x, qx, xs, n_tokens, cols)?;
+    finish(tezllm_gemm_fast(w, dtype, rows as i32, cols as i32, qx, xs, y, n_tokens as i32))
+}
+
+/// Fast batched GEMV (T-021): same `row_cum` scheme as [`gemv_multi`], but
+/// each descriptor's input is pre-quantized to int8 (see
+/// [`GemvMultiDescQ`]). Q4_K/Q6_K/Q8_0 only; callers fall back to
+/// [`gemv_multi`] for other dtypes/shapes.
+pub unsafe fn gemv_multi_fast(
+    descs: *const GemvMultiDescQ, row_cum: *const i32, n_groups: usize, total_rows: usize,
+) -> Result<()> {
+    finish(tezllm_gemv_multi_fast(descs, row_cum, n_groups as i32, total_rows as i32))
 }
 
 /// dst[0..n) = src[0..n).
@@ -1278,6 +1346,414 @@ mod tests {
             }
             assert!(checked > rows / 2, "dtype {dtype}: too many non-finite results");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemm_fast_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Fast sudot4 GEMM (T-021) must match the CPU reference within
+        // int8-quantization rounding for every token count.
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K, refcpu::Q8_0] {
+            for (rows, cols) in [(64usize, 512usize), (33, 1024), (17, 2048)] {
+                let mut seed = 0x0BAD_C0DE_1234_5678_u64.wrapping_add(dtype as u64 * 7919);
+                let bytes = make_matrix(dtype, rows, cols, &mut seed);
+                let wbuf = Buffer::upload(&bytes).unwrap();
+                for n_tokens in [1usize, 2, 4, 8] {
+                    let mut xs: Vec<f32> = Vec::new();
+                    for _ in 0..n_tokens {
+                        xs.extend(random_f32s(cols, &mut seed));
+                    }
+                    let xbuf = Buffer::upload(&f32s_to_bytes(&xs)).unwrap();
+                    let ybuf = Buffer::alloc(n_tokens * rows * 4).unwrap();
+                    let qxbuf = Buffer::alloc(n_tokens * cols).unwrap();
+                    let qxsbuf = Buffer::alloc(n_tokens * cols / 32 * 4).unwrap();
+                    unsafe {
+                        gemm_fast(
+                            wbuf.ptr(), dtype, rows, cols,
+                            xbuf.ptr().cast(), ybuf.ptr().cast(), n_tokens,
+                            qxbuf.ptr().cast(), qxsbuf.ptr().cast(),
+                        )
+                    }
+                    .unwrap();
+                    Device::synchronize().unwrap();
+                    let got = bytes_to_f32s(&ybuf.download().unwrap());
+                    // Int8 activation quantization makes per-element ratios
+                    // meaningless for near-zero outputs (cancellation); use
+                    // the RMS relative error, as in the MMVQ test.
+                    let mut se = 0.0f64;
+                    let mut sr = 0.0f64;
+                    for t in 0..n_tokens {
+                        let expected = refcpu::gemv(&bytes, dtype, rows, cols, &xs[t * cols..(t + 1) * cols]);
+                        for (g, e) in got[t * rows..(t + 1) * rows].iter().zip(expected.iter()) {
+                            se += ((*g - *e) as f64).powi(2);
+                            sr += (*e as f64).powi(2);
+                        }
+                    }
+                    let n_out = (n_tokens * rows) as f64;
+                    let rms_err = (se / n_out).sqrt();
+                    let rms_ref = (sr / n_out).sqrt();
+                    assert!(
+                        rms_err < 0.02 * (1.0 + rms_ref),
+                        "dtype {dtype} {rows}x{cols} B={n_tokens}: rms error {rms_err} vs rms reference {rms_ref}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemm_fast_b_consistency() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Same quantized input through B=1 and B=8 must agree to fp32
+        // rounding: both kernels quantize identically and accumulate in
+        // the same order per token.
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K, refcpu::Q8_0] {
+            let (rows, cols) = (37usize, 2048usize);
+            let mut seed = 0xC0FF_EE00_1234_5678_u64.wrapping_add(dtype as u64);
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            let wbuf = Buffer::upload(&bytes).unwrap();
+            let x1 = random_f32s(cols, &mut seed);
+            let mut xs8 = Vec::new();
+            for _ in 0..8 {
+                xs8.extend(random_f32s(cols, &mut seed));
+            }
+            xs8[..cols].clone_from_slice(&x1);
+            let xbuf1 = Buffer::upload(&f32s_to_bytes(&x1)).unwrap();
+            let xbuf8 = Buffer::upload(&f32s_to_bytes(&xs8)).unwrap();
+            let y1 = Buffer::alloc(rows * 4).unwrap();
+            let y8 = Buffer::alloc(8 * rows * 4).unwrap();
+            let qx1 = Buffer::alloc(cols).unwrap();
+            let qxs1 = Buffer::alloc(cols / 32 * 4).unwrap();
+            let qx8 = Buffer::alloc(8 * cols).unwrap();
+            let qxs8 = Buffer::alloc(8 * cols / 32 * 4).unwrap();
+            unsafe {
+                gemm_fast(wbuf.ptr(), dtype, rows, cols, xbuf1.ptr().cast(), y1.ptr().cast(), 1, qx1.ptr().cast(), qxs1.ptr().cast())
+            }
+            .unwrap();
+            unsafe {
+                gemm_fast(wbuf.ptr(), dtype, rows, cols, xbuf8.ptr().cast(), y8.ptr().cast(), 8, qx8.ptr().cast(), qxs8.ptr().cast())
+            }
+            .unwrap();
+            Device::synchronize().unwrap();
+            let a = bytes_to_f32s(&y1.download().unwrap());
+            let b = bytes_to_f32s(&y8.download().unwrap());
+            let mut worst = 0.0f32;
+            for i in 0..rows {
+                worst = worst.max((a[i] - b[i]).abs() / (1.0 + a[i].abs()));
+            }
+            assert!(worst < 1e-4, "dtype {dtype}: B=1 vs B=8 worst rel diff {worst}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_multi_fast_vs_gemm_fast_b1() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // One gemv_multi_fast group must match gemm_fast B=1 on the same
+        // quantized input (same math, different staging layout).
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K, refcpu::Q8_0] {
+            for cols in [512usize, 1024, 2048, 4096] {
+                let rows = 37usize;
+                let mut seed = 0xBEEF_1234_5678_9ABC_u64.wrapping_add(dtype as u64 * 31 + cols as u64);
+                let bytes = make_matrix(dtype, rows, cols, &mut seed);
+                let wbuf = Buffer::upload(&bytes).unwrap();
+                let x = random_f32s(cols, &mut seed);
+                let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+                let y_gemm = Buffer::alloc(rows * 4).unwrap();
+                let y_multi = Buffer::alloc(rows * 4).unwrap();
+                let qx = Buffer::alloc(cols).unwrap();
+                let qxs = Buffer::alloc(cols / 32 * 4).unwrap();
+                unsafe {
+                    gemm_fast(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), y_gemm.ptr().cast(), 1, qx.ptr().cast(), qxs.ptr().cast())
+                }
+                .unwrap();
+                // Re-quantize into fresh buffers for the multi launch.
+                let qx2 = Buffer::alloc(cols).unwrap();
+                let qxs2 = Buffer::alloc(cols / 32 * 4).unwrap();
+                unsafe { quantize_x8_rows(xbuf.ptr().cast(), qx2.ptr().cast(), qxs2.ptr().cast(), 1, cols) }.unwrap();
+                let rb = refcpu::row_bytes(dtype, cols).unwrap() as i64;
+                let desc = GemvMultiDescQ {
+                    w: wbuf.ptr(),
+                    qx: qx2.ptr().cast(),
+                    xs: qxs2.ptr().cast(),
+                    y: y_multi.ptr().cast(),
+                    row_bytes: rb,
+                    rows: rows as i32,
+                    cols: cols as i32,
+                    mode: gemv_mode_of(dtype).unwrap(),
+                    n_blocks: if cols % 256 == 0 { (cols / 256) as i32 } else { 0 },
+                };
+                let mut db = Vec::new();
+                db.extend_from_slice(&(desc.w as usize).to_le_bytes());
+                db.extend_from_slice(&(desc.qx as usize).to_le_bytes());
+                db.extend_from_slice(&(desc.xs as usize).to_le_bytes());
+                db.extend_from_slice(&(desc.y as usize).to_le_bytes());
+                db.extend_from_slice(&desc.row_bytes.to_le_bytes());
+                db.extend_from_slice(&desc.rows.to_le_bytes());
+                db.extend_from_slice(&desc.cols.to_le_bytes());
+                db.extend_from_slice(&desc.mode.to_le_bytes());
+                db.extend_from_slice(&desc.n_blocks.to_le_bytes());
+                let desc_buf = Buffer::upload(&db).unwrap();
+                let cum_buf = Buffer::upload(&[0i32, rows as i32].iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                unsafe { gemv_multi_fast(desc_buf.ptr() as *const GemvMultiDescQ, cum_buf.ptr() as *const i32, 1, rows) }.unwrap();
+                Device::synchronize().unwrap();
+                let a = bytes_to_f32s(&y_gemm.download().unwrap());
+                let b = bytes_to_f32s(&y_multi.download().unwrap());
+                let mut worst = 0.0f32;
+                for i in 0..rows {
+                    worst = worst.max((a[i] - b[i]).abs() / (1.0 + a[i].abs()));
+                }
+                assert!(worst < 1e-4, "dtype {dtype} cols {cols}: multi vs gemm B=1 worst rel diff {worst}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemm_fast_async_cold_bandwidth() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Async-cold bandwidth (T-021): enqueue `iters` launches back to
+        // back, sync once. The queue stays full, so the GPU clock stays
+        // up and the number is a DRAM proxy (sync-per-iteration numbers
+        // are polluted by idle clock drop). Compare plain gemm vs the
+        // fast sudot4 gemm on Qwen4-shaped matrices.
+        let shapes: &[(i32, usize, usize)] = &[
+            (refcpu::Q4_K, 512, 2048),
+            (refcpu::Q6_K, 2048, 512),
+            (refcpu::Q4_K, 4096, 2048),
+            (refcpu::Q6_K, 2048, 2048),
+            (refcpu::Q8_0, 512, 2048),
+            (refcpu::Q8_0, 2048, 512),
+        ];
+        let iters = 30usize;
+        for (dtype, rows, cols) in shapes {
+            // Rotate 4 distinct matrices so the weight stream evicts L2
+            // between launches (single-matrix repeats are L2-resident
+            // and flatter the faster kernel). 4 * wbytes should exceed
+            // the L2 for the large shapes; small shapes stay L2-warm.
+            let mut wbufs: Vec<Buffer> = Vec::new();
+            for m in 0..4usize {
+                let mut seed = 0xBADA_0000_1111_2222_u64.wrapping_add(*dtype as u64 * 31 + *rows as u64 + m as u64 * 7919);
+                wbufs.push(Buffer::upload(&make_matrix(*dtype, *rows, *cols, &mut seed)).unwrap());
+            }
+            let rb = refcpu::row_bytes(*dtype, *cols).unwrap();
+            let wbytes = (*rows * rb) as f64;
+            for n_tokens in [1usize, 4, 8] {
+                let mut seed = 0xBADA_9999_8888_7777_u64.wrapping_add(*dtype as u64);
+                let mut xs = Vec::new();
+                for _ in 0..n_tokens {
+                    xs.extend(random_f32s(*cols, &mut seed));
+                }
+                let xbuf = Buffer::upload(&f32s_to_bytes(&xs)).unwrap();
+                let ybuf = Buffer::alloc(n_tokens * rows * 4).unwrap();
+                let qxbuf = Buffer::alloc(n_tokens * cols).unwrap();
+                let qxsbuf = Buffer::alloc(n_tokens * cols / 32 * 4).unwrap();
+                for _ in 0..10 {
+                    unsafe { gemm(wbufs[0].ptr(), *dtype, *rows, *cols, xbuf.ptr().cast(), ybuf.ptr().cast(), n_tokens) }.unwrap();
+                }
+                Device::synchronize().unwrap();
+                let t0 = std::time::Instant::now();
+                for i in 0..iters * 4 {
+                    unsafe { gemm(wbufs[i % 4].ptr(), *dtype, *rows, *cols, xbuf.ptr().cast(), ybuf.ptr().cast(), n_tokens) }.unwrap();
+                }
+                Device::synchronize().unwrap();
+                let plain_s = t0.elapsed().as_secs_f64();
+                let t1 = std::time::Instant::now();
+                for i in 0..iters * 4 {
+                    unsafe {
+                        gemm_fast(
+                            wbufs[i % 4].ptr(), *dtype, *rows, *cols, xbuf.ptr().cast(), ybuf.ptr().cast(),
+                            n_tokens, qxbuf.ptr().cast(), qxsbuf.ptr().cast(),
+                        )
+                    }
+                    .unwrap();
+                }
+                Device::synchronize().unwrap();
+                let fast_s = t1.elapsed().as_secs_f64();
+                let gb = |s: f64| wbytes * (iters * 4) as f64 / s / 1e9;
+                eprintln!(
+                    "dtype {dtype} {rows}x{cols} B={n_tokens}: plain {:.1} GB/s | fast {:.1} GB/s",
+                    gb(plain_s),
+                    gb(fast_s)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_multi_async_cold_bandwidth() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Async-cold bandwidth for the batched GEMV (MoE expert slices):
+        // one group, plain gemv_multi vs gemv_multi_fast, back-to-back
+        // launches, sync once.
+        let shapes: &[(i32, usize, usize)] = &[
+            (refcpu::Q4_K, 512, 2048),
+            (refcpu::Q6_K, 2048, 512),
+            (refcpu::Q4_K, 4096, 2048),
+            (refcpu::Q8_0, 512, 2048),
+        ];
+        let iters = 100usize;
+        for (dtype, rows, cols) in shapes {
+            let mut seed = 0xCAFE_0000_1111_2222_u64.wrapping_add(*dtype as u64 * 31 + *rows as u64);
+            let bytes = make_matrix(*dtype, *rows, *cols, &mut seed);
+            let wbuf = Buffer::upload(&bytes).unwrap();
+            let rb = refcpu::row_bytes(*dtype, *cols).unwrap() as i64;
+            let wbytes = (*rows * rb as usize) as f64;
+            let x = random_f32s(*cols, &mut seed);
+            let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+            let ybuf = Buffer::alloc(rows * 4).unwrap();
+            let qxbuf = Buffer::alloc(*cols).unwrap();
+            let qxsbuf = Buffer::alloc(*cols / 32 * 4).unwrap();
+            unsafe { quantize_x8_rows(xbuf.ptr().cast(), qxbuf.ptr().cast(), qxsbuf.ptr().cast(), 1, *cols) }.unwrap();
+            let make_desc = |w: *const c_void, x: *const f32, y: *mut f32, qx: *const i8, xs: *const f32, fast: bool| -> Vec<u8> {
+                let mut b = Vec::new();
+                if fast {
+                    b.extend_from_slice(&(w as usize).to_le_bytes());
+                    b.extend_from_slice(&(qx as usize).to_le_bytes());
+                    b.extend_from_slice(&(xs as usize).to_le_bytes());
+                    b.extend_from_slice(&(y as usize).to_le_bytes());
+                } else {
+                    b.extend_from_slice(&(w as usize).to_le_bytes());
+                    b.extend_from_slice(&(x as usize).to_le_bytes());
+                    b.extend_from_slice(&(y as usize).to_le_bytes());
+                }
+                b.extend_from_slice(&rb.to_le_bytes());
+                b.extend_from_slice(&(*rows as i32).to_le_bytes());
+                b.extend_from_slice(&(*cols as i32).to_le_bytes());
+                b.extend_from_slice(&gemv_mode_of(*dtype).unwrap().to_le_bytes());
+                b.extend_from_slice(&(if *cols % 256 == 0 { (*cols / 256) as i32 } else { 0 }).to_le_bytes());
+                b
+            };
+            let cum = Buffer::upload(&[0i32, *rows as i32].iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            let plain_desc = Buffer::upload(&make_desc(wbuf.ptr(), xbuf.ptr().cast(), ybuf.ptr().cast(), std::ptr::null(), std::ptr::null(), false)).unwrap();
+            let fast_desc = Buffer::upload(&make_desc(wbuf.ptr(), xbuf.ptr().cast(), ybuf.ptr().cast(), qxbuf.ptr().cast(), qxsbuf.ptr().cast(), true)).unwrap();
+            for _ in 0..10 {
+                unsafe { gemv_multi(plain_desc.ptr() as *const GemvMultiDesc, cum.ptr() as *const i32, 1, *rows) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                unsafe { gemv_multi(plain_desc.ptr() as *const GemvMultiDesc, cum.ptr() as *const i32, 1, *rows) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let plain_s = t0.elapsed().as_secs_f64();
+            for _ in 0..10 {
+                unsafe { gemv_multi_fast(fast_desc.ptr() as *const GemvMultiDescQ, cum.ptr() as *const i32, 1, *rows) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                unsafe { gemv_multi_fast(fast_desc.ptr() as *const GemvMultiDescQ, cum.ptr() as *const i32, 1, *rows) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let fast_s = t1.elapsed().as_secs_f64();
+            eprintln!(
+                "dtype {dtype} {rows}x{cols}: plain {:.1} GB/s | fast {:.1} GB/s",
+                wbytes * iters as f64 / plain_s / 1e9,
+                wbytes * iters as f64 / fast_s / 1e9
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_multi_fast_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Fast batched GEMV (T-021) over pre-quantized inputs, two groups
+        // sharing one input and one with its own.
+        let cols = 512usize;
+        let mut seed = 0xF00D_BA11_2233_4455_u64;
+        let x0 = random_f32s(cols, &mut seed);
+        let x1 = random_f32s(cols, &mut seed);
+        let mut descs: Vec<GemvMultiDescQ> = Vec::new();
+        let mut row_cum: Vec<i32> = vec![0];
+        let mut expected: Vec<Vec<f32>> = Vec::new();
+        let mut bufs: Vec<Buffer> = Vec::new();
+        for (dtype, rows, x) in [(refcpu::Q4_K, 32usize, &x0), (refcpu::Q6_K, 17, &x0), (refcpu::Q8_0, 23, &x1)] {
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            expected.push(refcpu::gemv(&bytes, dtype, rows, cols, x));
+            let w = Buffer::upload(&bytes).unwrap();
+            let xb = Buffer::upload(&f32s_to_bytes(x)).unwrap();
+            let yb = Buffer::alloc(rows * 4).unwrap();
+            let qxb = Buffer::alloc(cols).unwrap();
+            let qxsb = Buffer::alloc(cols / 32 * 4).unwrap();
+            unsafe {
+                quantize_x8_rows(xb.ptr().cast(), qxb.ptr().cast(), qxsb.ptr().cast(), 1, cols)
+            }
+            .unwrap();
+            let rb = refcpu::row_bytes(dtype, cols).unwrap() as i64;
+            descs.push(GemvMultiDescQ {
+                w: w.ptr(),
+                qx: qxb.ptr().cast(),
+                xs: qxsb.ptr().cast(),
+                y: yb.ptr().cast(),
+                row_bytes: rb,
+                rows: rows as i32,
+                cols: cols as i32,
+                mode: gemv_mode_of(dtype).unwrap(),
+                n_blocks: if cols % 256 == 0 { (cols / 256) as i32 } else { 0 },
+            });
+            row_cum.push(row_cum.last().unwrap() + rows as i32);
+            bufs.push(w);
+            bufs.push(xb);
+            bufs.push(yb);
+            bufs.push(qxb);
+            bufs.push(qxsb);
+        }
+        let desc_buf = Buffer::upload(&{
+            let mut b = Vec::new();
+            for d in &descs {
+                b.extend_from_slice(&{
+                    let mut v = Vec::new();
+                    v.extend_from_slice(&(d.w as usize).to_le_bytes());
+                    v.extend_from_slice(&(d.qx as usize).to_le_bytes());
+                    v.extend_from_slice(&(d.xs as usize).to_le_bytes());
+                    v.extend_from_slice(&(d.y as usize).to_le_bytes());
+                    v.extend_from_slice(&d.row_bytes.to_le_bytes());
+                    v.extend_from_slice(&d.rows.to_le_bytes());
+                    v.extend_from_slice(&d.cols.to_le_bytes());
+                    v.extend_from_slice(&d.mode.to_le_bytes());
+                    v.extend_from_slice(&d.n_blocks.to_le_bytes());
+                    v
+                });
+            }
+            b
+        }).unwrap();
+        let cum_buf = Buffer::upload(&{
+            let mut b = Vec::new();
+            for c in &row_cum {
+                b.extend_from_slice(&c.to_le_bytes());
+            }
+            b
+        }).unwrap();
+        let total_rows: usize = *row_cum.last().unwrap() as usize;
+        unsafe {
+            gemv_multi_fast(desc_buf.ptr() as *const GemvMultiDescQ, cum_buf.ptr() as *const i32, descs.len(), total_rows)
+        }
+        .unwrap();
+        Device::synchronize().unwrap();
+        let mut se = 0.0f64;
+        let mut sr = 0.0f64;
+        let mut n_out = 0usize;
+        for (gi, d) in descs.iter().enumerate() {
+            // The desc y buffers were allocated in `bufs` order
+            // (w, x, y, qx, qxs per group).
+            let y = bytes_to_f32s(&bufs[gi * 5 + 2].download().unwrap());
+            for (g, e) in y.iter().zip(expected[gi].iter()) {
+                se += ((*g - *e) as f64).powi(2);
+                sr += (*e as f64).powi(2);
+                n_out += 1;
+            }
+        }
+        let rms_err = (se / n_out as f64).sqrt();
+        let rms_ref = (sr / n_out as f64).sqrt();
+        assert!(
+            rms_err < 0.02 * (1.0 + rms_ref),
+            "rms error {rms_err} vs rms reference {rms_ref}"
+        );
     }
 
     #[test]

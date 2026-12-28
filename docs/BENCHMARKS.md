@@ -734,3 +734,26 @@ Per-layer profile shows the Qwen4 GEMV/GEMM kernels at only ~100–145 GB/s
 so even perfect acceptance at k=4 costs 85 ms/round. Next lever is the
 Qwen4 kernel bandwidth itself (new task T-021, `TEZLLM_QWEN4_GEMM_FAST`,
 default off); batched verification then has room to beat plain.
+
+## 2026-12-28 — T-021 fast sudot4 kernels: per-shape wins at B=1, end-to-end neutral
+
+Implemented the T-019 MMVQ recipe for Qwen4: `gemm_q4k/q6k/q8_0_fast_kernel`
+(warp-per-row, shared-staged int8 x, `sudot4` dots, B=1/2/4/8),
+`gemv_multi_fast_kernel` (per-warp staging, constant-vector bias dots),
+and `quantize_x8_rows_kernel`, wired behind `TEZLLM_QWEN4_GEMM_FAST=1`
+(default off) into `gemm_rows` (B=1 only), single `gemv`/`gemv_from_device`,
+`DevHc`, and `gemv_batch`, with per-error fallback to the plain kernels.
+Correctness verified by new hip tests (RMS vs `refcpu`); greedy output
+coherent with the flag on.
+
+Async-cold bandwidth (4-matrix rotation, back-to-back launches, sync
+once): fast wins at B=1 on several shapes — Q4_K 4096×2048 198 vs 187
+GB/s, Q6_K 2048×2048 196 vs 133, Q8_0 512×2048 152 vs 91 — and loses
+at B≥2 (Q4_K 4096×2048 B=8: 61 vs 101) and on Q6_K 2048×512 (95 vs
+106). End-to-end Qwen4 decode is 27.8–28.0 tok/s with the flag vs 29.5
+without: the per-warp staging and extra quantize launches eat the
+per-shape wins on cold DRAM. The plain warp kernels are already near
+the roofline on large shapes (Q8_0 2048×512: 212 GB/s). Next attempt
+needs block-cooperative staging for `gemv_multi_fast` and a B≥2 tiling
+that does not re-stage per token; split-K for small-row shapes. T-021
+stays open; T-020 MTP remains slower than plain.

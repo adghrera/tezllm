@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 
 use tezllm_gguf::{GGUFType, GgufFile};
-use tezllm_hip::{gemv_mode_of, GemvMultiDesc, refcpu, Buffer};
+use tezllm_hip::{gemv_mode_of, GemvMultiDesc, GemvMultiDescQ, refcpu, Buffer};
 
 use crate::weights::hip_dtype;
 use crate::{CoreError, Result};
@@ -206,6 +206,9 @@ pub struct GpuTensor {
     pub yb: Buffer,
     pub xb_pin: RefCell<tezllm_hip::Pinned>,
     pub yb_pin: RefCell<tezllm_hip::Pinned>,
+    /// Fast-GEMM (T-021) scratch: int8-quantized `xb` rows + per-32 scales.
+    pub qx: Buffer,
+    pub qxs: Buffer,
 }
 
 pub(crate) fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -218,6 +221,18 @@ pub(crate) fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
 
 pub(crate) fn bytes_to_f32_slice(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// Whether the fast sudot4 GEMM/GEMV path (T-021) applies: the
+/// `TEZLLM_QWEN4_GEMM_FAST=1` env flag (default off) plus a dtype/shape
+/// the fast kernels cover. Q4_K/Q6_K only: the Q8_0 warp kernels are
+/// already at the DRAM roofline and the staged variant does not beat
+/// them (see `docs/BENCHMARKS.md`). `cols` must be a multiple of 256.
+/// Qwen4-only: the Qwen3 engine never calls these helpers.
+pub(crate) fn gemm_fast_enabled(dtype: i32, cols: usize) -> bool {
+    std::env::var("TEZLLM_QWEN4_GEMM_FAST").is_ok()
+        && matches!(dtype, 12 | 14)
+        && cols % 256 == 0
 }
 
 /// A 2-D weight tensor resident in host memory, kept in its on-disk
@@ -323,13 +338,34 @@ impl HostTensor {
         g.x_pin.borrow_mut().store(&f32_slice_to_bytes(x)).expect("gpu gemv: stage x");
         g.x.copy_from_pinned(&g.x_pin.borrow(), x.len() * 4).expect("gpu gemv: upload x");
         let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * rb) } as *const c_void;
-        unsafe {
-            tezllm_hip::gemv(
-                w_base, self.dtype, rows, self.cols,
-                g.x.ptr().cast::<f32>(), g.y.ptr().cast::<f32>(),
-            )
+        if gemm_fast_enabled(self.dtype, self.cols) {
+            // Fast sudot4 path (T-021) via the B=1 GEMM kernel; fall back
+            // to the plain GEMV on any error.
+            let fast = unsafe {
+                tezllm_hip::gemm_fast(
+                    w_base, self.dtype, rows, self.cols,
+                    g.x.ptr().cast::<f32>(), g.y.ptr().cast::<f32>(), 1,
+                    g.qx.ptr().cast::<i8>(), g.qxs.ptr().cast::<f32>(),
+                )
+            };
+            if fast.is_err() {
+                unsafe {
+                    tezllm_hip::gemv(
+                        w_base, self.dtype, rows, self.cols,
+                        g.x.ptr().cast::<f32>(), g.y.ptr().cast::<f32>(),
+                    )
+                }
+                .expect("gpu gemv: launch");
+            }
+        } else {
+            unsafe {
+                tezllm_hip::gemv(
+                    w_base, self.dtype, rows, self.cols,
+                    g.x.ptr().cast::<f32>(), g.y.ptr().cast::<f32>(),
+                )
+            }
+            .expect("gpu gemv: launch");
         }
-        .expect("gpu gemv: launch");
         g.y.download_to_pinned(&mut g.y_pin.borrow_mut(), rows * 4).expect("gpu gemv: download y");
         bytes_to_f32_slice(&g.y_pin.borrow().take(rows * 4))
     }
@@ -342,17 +378,48 @@ impl HostTensor {
             CoreError::Config("gemv_from_device: tensor has no device backing".into())
         })?;
         let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
-        unsafe {
-            tezllm_hip::gemv(
-                g.w.ptr(),
-                self.dtype,
-                self.rows,
-                self.cols,
-                x_dev,
-                g.y.ptr().cast::<f32>(),
-            )
+        if gemm_fast_enabled(self.dtype, self.cols) {
+            // Fast sudot4 path (T-021) via the B=1 GEMM kernel; fall back
+            // to the plain GEMV on any error.
+            let fast = unsafe {
+                tezllm_hip::gemm_fast(
+                    g.w.ptr(),
+                    self.dtype,
+                    self.rows,
+                    self.cols,
+                    x_dev,
+                    g.y.ptr().cast::<f32>(),
+                    1,
+                    g.qx.ptr().cast::<i8>(),
+                    g.qxs.ptr().cast::<f32>(),
+                )
+            };
+            if fast.is_err() {
+                unsafe {
+                    tezllm_hip::gemv(
+                        g.w.ptr(),
+                        self.dtype,
+                        self.rows,
+                        self.cols,
+                        x_dev,
+                        g.y.ptr().cast::<f32>(),
+                    )
+                }
+                .expect("gpu gemv_from_device: launch");
+            }
+        } else {
+            unsafe {
+                tezllm_hip::gemv(
+                    g.w.ptr(),
+                    self.dtype,
+                    self.rows,
+                    self.cols,
+                    x_dev,
+                    g.y.ptr().cast::<f32>(),
+                )
+            }
+            .expect("gpu gemv_from_device: launch");
         }
-        .expect("gpu gemv_from_device: launch");
         g.y.download_to_pinned(&mut g.y_pin.borrow_mut(), self.rows * 4)
             .expect("gpu gemv_from_device: download y");
         Ok(bytes_to_f32_slice(&g.y_pin.borrow().take(self.rows * 4)))
@@ -371,7 +438,9 @@ impl HostTensor {
         let yb = Buffer::alloc(MAX_GEMM_TOKENS * self.rows * 4)?;
         let xb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * self.cols * 4)?);
         let yb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * self.rows * 4)?);
-        self.gpu = Some(GpuTensor { w, x, y, x_pin, y_pin, xb, yb, xb_pin, yb_pin });
+        let qx = Buffer::alloc(MAX_GEMM_TOKENS * self.cols)?;
+        let qxs = Buffer::alloc(MAX_GEMM_TOKENS * self.cols / 32 * 4)?;
+        self.gpu = Some(GpuTensor { w, x, y, x_pin, y_pin, xb, yb, xb_pin, yb_pin, qx, qxs });
         Ok(())
     }
 
@@ -396,9 +465,28 @@ impl HostTensor {
         g.xb_pin.borrow_mut().store(&f32_slice_to_bytes(&flat))?;
         g.xb.copy_from_pinned(&g.xb_pin.borrow(), flat.len() * 4)?;
         let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * rb) } as *const c_void;
-        unsafe {
-            tezllm_hip::gemm(w_base, self.dtype, rows, self.cols, g.xb.ptr().cast::<f32>(), g.yb.ptr().cast::<f32>(), padded)
-        }?;
+        if padded == 1 && gemm_fast_enabled(self.dtype, self.cols) {
+            // Fast sudot4 path (T-021), single token only: the staged
+            // kernel loses to the plain warp GEMM at B >= 2 (measured
+            // async-cold). Fall back to the plain GEMM on any error so
+            // a kernel regression can never corrupt output.
+            let fast = unsafe {
+                tezllm_hip::gemm_fast(
+                    w_base, self.dtype, rows, self.cols,
+                    g.xb.ptr().cast::<f32>(), g.yb.ptr().cast::<f32>(), padded,
+                    g.qx.ptr().cast::<i8>(), g.qxs.ptr().cast::<f32>(),
+                )
+            };
+            if fast.is_err() {
+                unsafe {
+                    tezllm_hip::gemm(w_base, self.dtype, rows, self.cols, g.xb.ptr().cast::<f32>(), g.yb.ptr().cast::<f32>(), padded)
+                }?;
+            }
+        } else {
+            unsafe {
+                tezllm_hip::gemm(w_base, self.dtype, rows, self.cols, g.xb.ptr().cast::<f32>(), g.yb.ptr().cast::<f32>(), padded)
+            }?;
+        }
         g.yb.download_to_pinned(&mut g.yb_pin.borrow_mut(), padded * rows * 4)?;
         let all = bytes_to_f32_slice(&g.yb_pin.borrow().take(padded * rows * 4));
         Ok((0..n).map(|t| all[t * rows..(t + 1) * rows].to_vec()).collect())
@@ -655,6 +743,9 @@ impl Q4Nextn {
 struct BatchBufs {
     /// Concatenated (deduplicated) batch inputs, `MAX_BATCH_X` floats.
     xbuf: Buffer,
+    /// Fast-path (T-021) int8 quantization of the deduped inputs.
+    qxbuf: Buffer,
+    qxsbuf: Buffer,
     /// Batch outputs, `MAX_BATCH_Y` floats.
     ybuf: Buffer,
     /// Per-group descriptors, `MAX_BATCH_GROUPS` entries.
@@ -963,25 +1054,44 @@ impl Qwen4Weights {
         let mut x_bytes: Vec<u8> = Vec::new();
         let mut x_off = vec![0usize; n];
         let mut x_dev_ptrs: Vec<*const f32> = Vec::new();
+        let mut n_unique = 0usize;
+        let mut uniq_idx = vec![0usize; n];
+        let mut unique_dev: Vec<*const f32> = Vec::new();
         match &inputs {
             BatchInputs::Host(xs) => {
                 let mut seen: Vec<(*const f32, usize)> = Vec::new();
                 for (gi, x) in xs.iter().enumerate() {
                     let ptr = x.as_ptr();
-                    match seen.iter().find(|&&(p, _)| p == ptr) {
-                        Some(&(_, off)) => x_off[gi] = off,
+                    match seen.iter().position(|&(p, _)| p == ptr) {
+                        Some(ui) => {
+                            x_off[gi] = seen[ui].1;
+                            uniq_idx[gi] = ui;
+                        }
                         None => {
                             let off = x_bytes.len();
                             x_off[gi] = off;
+                            uniq_idx[gi] = seen.len();
                             seen.push((ptr, off));
                             x_bytes.extend_from_slice(&f32_slice_to_bytes(x));
                         }
                     }
                 }
+                n_unique = seen.len();
                 assert!(x_bytes.len() / 4 <= MAX_BATCH_X, "batch input exceeds {MAX_BATCH_X} floats");
             }
             BatchInputs::Device(x) => {
                 x_dev_ptrs = x.to_vec();
+                for (gi, &ptr) in x.iter().enumerate() {
+                    match unique_dev.iter().position(|&p| p == ptr) {
+                        Some(ui) => uniq_idx[gi] = ui,
+                        None => {
+                            uniq_idx[gi] = unique_dev.len();
+                            unique_dev.push(ptr);
+                        }
+                    }
+                }
+                n_unique = unique_dev.len();
+                assert!(n_unique * reqs[0].t.cols <= MAX_BATCH_X, "batch input exceeds {MAX_BATCH_X} floats");
             }
         }
 
@@ -990,6 +1100,8 @@ impl Qwen4Weights {
         if state.is_none() {
             *state = Some(BatchBufs {
                 xbuf: Buffer::alloc(MAX_BATCH_X * 4)?,
+                qxbuf: Buffer::alloc(MAX_BATCH_X)?,
+                qxsbuf: Buffer::alloc(MAX_BATCH_X / 32 * 4)?,
                 ybuf: Buffer::alloc(MAX_BATCH_Y * 4)?,
                 descs: Buffer::alloc(MAX_BATCH_GROUPS * std::mem::size_of::<GemvMultiDesc>())?,
                 row_cum: Buffer::alloc((MAX_BATCH_GROUPS + 1) * 4)?,
@@ -1003,6 +1115,121 @@ impl Qwen4Weights {
             });
         }
         let bufs = state.as_mut().unwrap();
+
+        // Fast path (T-021): homogeneous-cols Q4_K/Q6_K/Q8_0 batches
+        // quantize the deduplicated inputs once and run the sudot4
+        // kernel. Host inputs upload via pinned memory; device inputs
+        // stage into xbuf first. On any error, fall through to the
+        // plain path.
+        let fast_ok = std::env::var("TEZLLM_QWEN4_GEMM_FAST").is_ok()
+            && !reqs.is_empty()
+            && reqs.iter().all(|r| matches!(r.t.dtype, 12 | 14 | 8) && r.t.cols % 256 == 0)
+            && reqs.iter().all(|r| r.t.cols == reqs[0].t.cols);
+        if fast_ok {
+            let cols = reqs[0].t.cols;
+            let staged = match &inputs {
+                BatchInputs::Host(_) => {
+                    bufs.x_pin.store(&x_bytes)?;
+                    bufs.xbuf.copy_from_pinned(&bufs.x_pin, x_bytes.len())?;
+                    Ok(())
+                }
+                BatchInputs::Device(_) => {
+                    let mut ok = Ok(());
+                    for (ui, &ptr) in unique_dev.iter().enumerate() {
+                        let dst = unsafe { (bufs.xbuf.ptr() as *mut f32).add(ui * cols) };
+                        if let Err(e) = unsafe { tezllm_hip::copy(ptr, dst, cols) } {
+                            ok = Err(e);
+                            break;
+                        }
+                    }
+                    ok
+                }
+            };
+            let quant = if staged.is_ok() {
+                unsafe {
+                    tezllm_hip::quantize_x8_rows(
+                        bufs.xbuf.ptr().cast::<f32>(),
+                        bufs.qxbuf.ptr().cast::<i8>(),
+                        bufs.qxsbuf.ptr().cast::<f32>(),
+                        n_unique,
+                        cols,
+                    )
+                }
+            } else {
+                staged
+            };
+            if quant.is_ok() {
+                let mut qdescs: Vec<GemvMultiDescQ> = Vec::with_capacity(n);
+                let mut row_cum: Vec<i32> = Vec::with_capacity(n + 1);
+                row_cum.push(0);
+                for (gi, r) in reqs.iter().enumerate() {
+                    let t = r.t;
+                    let gpu = t.gpu.as_ref().unwrap();
+                    let rb = refcpu::row_bytes(t.dtype, t.cols).expect("row_bytes");
+                    let mode = gemv_mode_of(t.dtype).unwrap();
+                    let rows = (r.r1 - r.r0) as i32;
+                    let w_dev = unsafe { (gpu.w.ptr() as *mut u8).add(r.r0 * rb) } as *const c_void;
+                    let uniq = uniq_idx[gi];
+                    let qx_dev = unsafe { (bufs.qxbuf.ptr() as *const i8).add(uniq * cols) };
+                    let xs_dev = unsafe { (bufs.qxsbuf.ptr() as *const f32).add(uniq * (cols / 32)) };
+                    let y_base = y_dev_out.unwrap_or(bufs.ybuf.ptr().cast::<f32>());
+                    let y_dev = unsafe { y_base.add(*row_cum.last().unwrap() as usize) };
+                    qdescs.push(GemvMultiDescQ {
+                        w: w_dev,
+                        qx: qx_dev,
+                        xs: xs_dev,
+                        y: y_dev,
+                        row_bytes: rb as i64,
+                        rows,
+                        cols: t.cols as i32,
+                        mode,
+                        n_blocks: if t.cols % 256 == 0 && matches!(t.dtype, 12 | 13 | 14) {
+                            (t.cols / 256) as i32
+                        } else {
+                            0
+                        },
+                    });
+                    row_cum.push(*row_cum.last().unwrap() + rows);
+                }
+                let qdesc_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(
+                        qdescs.as_ptr() as *const u8,
+                        qdescs.len() * std::mem::size_of::<GemvMultiDescQ>(),
+                    )
+                };
+                let cum_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(row_cum.as_ptr() as *const u8, row_cum.len() * 4)
+                };
+                bufs.desc_pin.store(qdesc_bytes)?;
+                bufs.descs.copy_from_pinned(&bufs.desc_pin, qdesc_bytes.len())?;
+                bufs.cum_pin.store(cum_bytes)?;
+                bufs.row_cum.copy_from_pinned(&bufs.cum_pin, cum_bytes.len())?;
+                let launch = unsafe {
+                    tezllm_hip::gemv_multi_fast(
+                        bufs.descs.ptr() as *const GemvMultiDescQ,
+                        bufs.row_cum.ptr() as *const i32,
+                        n,
+                        total_rows,
+                    )
+                };
+                if launch.is_ok() {
+                    if y_dev_out.is_some() {
+                        return Ok(Vec::new());
+                    }
+                    bufs.ybuf.download_to_pinned(&mut bufs.y_pin, total_rows * 4)?;
+                    let y_all = bytes_to_f32_slice(&bufs.y_pin.take(total_rows * 4));
+                    let mut out: Vec<Vec<f32>> = Vec::with_capacity(n);
+                    let mut off = 0;
+                    for r in reqs.iter() {
+                        let rows = r.r1 - r.r0;
+                        out.push(y_all[off..off + rows].to_vec());
+                        off += rows;
+                    }
+                    return Ok(out);
+                }
+            }
+            // Fall through to the plain path on any fast-path error.
+        }
 
         // Build descriptors + row prefix-sum (host side; pointers are device).
         let mut descs: Vec<GemvMultiDesc> = Vec::with_capacity(n);
@@ -1231,6 +1458,8 @@ mod tests {
                 yb: Buffer::alloc(MAX_GEMM_TOKENS * rows * 4).unwrap(),
                 xb_pin: RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * cols * 4).unwrap()),
                 yb_pin: RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * rows * 4).unwrap()),
+                qx: Buffer::alloc(MAX_GEMM_TOKENS * cols).unwrap(),
+                qxs: Buffer::alloc(MAX_GEMM_TOKENS * cols / 32 * 4).unwrap(),
             });
             tensors.push(gpu_t);
         }
