@@ -57,6 +57,20 @@ fn check(code: i32) -> Result<()> {
     Err(Error { code, message })
 }
 
+extern "C" {
+    fn hipStreamCreate(stream: *mut *mut c_void) -> i32;
+    fn hipStreamDestroy(stream: *mut c_void) -> i32;
+    fn hipStreamBeginCapture(stream: *mut c_void, mode: i32) -> i32;
+    fn hipStreamEndCapture(stream: *mut c_void, graph: *mut *mut c_void) -> i32;
+    fn hipGraphInstantiate(
+        graph_exec: *mut *mut c_void, graph: *mut c_void,
+        params: *mut c_void, deps: *mut c_void, flags: u32,
+    ) -> i32;
+    fn hipGraphLaunch(graph_exec: *mut c_void, stream: *mut c_void) -> i32;
+    fn hipGraphDestroy(graph: *mut c_void) -> i32;
+    fn hipGraphExecDestroy(graph_exec: *mut c_void) -> i32;
+}
+
 /// Check a kernel return code; optionally synchronize (TEZLLM_SYNC=1).
 /// With TEZLLM_PROFILE=1, synchronize after every call and record the
 /// per-call durations (µs); after 200 calls, print them (in call order)
@@ -88,6 +102,39 @@ fn finish(code: i32) -> Result<()> {
 }
 
 static SYNC_EVERY_CALL: AtomicBool = AtomicBool::new(false);
+/// HIP stream used by the kernel wrappers (0 = legacy default stream).
+/// HIP-graph capture sets this to the capture stream for the duration of
+/// one `step()`; every other call site leaves it at 0.
+static CURRENT_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set the stream the kernel wrappers launch on (0 = legacy default).
+pub fn set_stream(stream: u64) {
+    CURRENT_STREAM.store(stream, Ordering::Relaxed);
+}
+
+/// Suppress the TEZLLM_SYNC / TEZLLM_PROFILE synchronizations in
+/// [`finish`] while HIP graph capture runs (synchronizing during
+/// capture is illegal). `on` disables them; pass `false` to restore
+/// the env-flag behaviour (read fresh, so the default off stays off).
+pub fn suppress_sync(on: bool) {
+    if on {
+        SYNC_EVERY_CALL.store(false, Ordering::Relaxed);
+        PROFILE_EVERY_CALL.store(false, Ordering::Relaxed);
+    } else {
+        let sync = std::env::var("TEZLLM_SYNC")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let profile = std::env::var("TEZLLM_PROFILE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        SYNC_EVERY_CALL.store(sync, Ordering::Relaxed);
+        PROFILE_EVERY_CALL.store(profile, Ordering::Relaxed);
+    }
+}
+
+fn current_stream() -> *mut c_void {
+    CURRENT_STREAM.load(Ordering::Relaxed) as usize as *mut c_void
+}
 static PROFILE_EVERY_CALL: AtomicBool = AtomicBool::new(false);
 static PROFILE_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static PROFILE_HIST: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
@@ -176,7 +223,20 @@ pub fn gemv_mode_of(gguf_dtype: i32) -> Option<i32> {
 extern "C" {
     fn tezllm_gemv(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
+        stream: *mut c_void,
     ) -> i32;
+    fn tezllm_gemv_mmvq(
+        w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_quantize_x8(
+        x: *const f32, qx: *mut i8, xs: *mut f32, cols: i32, stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_gemv_mmvq_preq(
+        w: *const c_void, dtype: i32, rows: i32, cols: i32,
+        qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_prealloc(max_cols: i32, max_rows: i32) -> i32;
     fn tezllm_gemv_q8_0_silu(
         w: *const c_void, rows: i32, cols: i32, x: *const f32, y: *mut f32, inv: f32,
     ) -> i32;
@@ -189,38 +249,42 @@ extern "C" {
     ) -> i32;
     fn tezllm_copy(src: *const f32, dst: *mut f32, n: i32) -> i32;
     fn tezllm_embed(
-        table: *const c_void, dtype: i32, token: i32, cols: i32, out: *mut f32,
+        table: *const c_void, dtype: i32, token_ptr: *const u32, cols: i32, out: *mut f32,
+        stream: *mut c_void,
     ) -> i32;
     fn tezllm_rmsnorm(
-        x: *const f32, w: *const f32, y: *mut f32,
+        x: *const f32, addend: *const f32, w: *const f32, y: *mut f32,
         n_rows: i32, n_cols: i32, x_stride: i64, y_stride: i64, eps: f32,
+        stream: *mut c_void,
     ) -> i32;
     fn tezllm_moe_reduce(
         dn: *const f32, w: *const f32, out: *mut f32, n_slots: i32, e: i32,
     ) -> i32;
-    fn tezllm_add(a: *const f32, b: *const f32, c: *mut f32, n: i32) -> i32;
-    fn tezllm_swiglu(gate: *const f32, up: *const f32, out: *mut f32, n: i32) -> i32;
+    fn tezllm_add(a: *const f32, b: *const f32, c: *mut f32, n: i32, stream: *mut c_void) -> i32;
+    fn tezllm_swiglu(gate: *const f32, up: *const f32, out: *mut f32, n: i32, stream: *mut c_void) -> i32;
     fn tezllm_swiglu_multi(gu: *const f32, act: *mut f32, pairs: i32, n: i32) -> i32;
-    fn tezllm_rope(x: *mut f32, n_heads: i32, head_dim: i32, pos: i32, theta: f32) -> i32;
+    fn tezllm_rope(x: *mut f32, n_heads: i32, head_dim: i32, pos_ptr: *const i32, theta: f32, stream: *mut c_void) -> i32;
     fn tezllm_cache_write(
-        cache: *mut f32, src: *const f32, pos: i32, n: i32, row_stride: i64,
+        cache: *mut f32, src: *const f32, pos_ptr: *const i32, n: i32, row_stride: i64,
+        stream: *mut c_void,
     ) -> i32;
     fn tezllm_cache_write_fp16(
-        cache: *mut u16, src: *const f32, pos: i32, n: i32, row_stride: i64,
+        cache: *mut u16, src: *const f32, pos_ptr: *const i32, n: i32, row_stride: i64,
+        stream: *mut c_void,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn tezllm_attn(
         q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
         partial: *mut f32, ml: *mut f32,
-        n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos: i32, scale: f32,
-        kv_row_stride: i64,
+        n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos_ptr: *const i32, scale: f32,
+        kv_row_stride: i64, stream: *mut c_void,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn tezllm_attn_fp16(
         q: *const f32, k_cache: *const u16, v_cache: *const u16, out: *mut f32,
         partial: *mut f32, ml: *mut f32,
-        n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos: i32, scale: f32,
-        kv_row_stride: i64,
+        n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos_ptr: *const i32, scale: f32,
+        kv_row_stride: i64, stream: *mut c_void,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn tezllm_ssm_step(
@@ -524,7 +588,88 @@ impl Drop for Buffer {
 pub unsafe fn gemv(
     w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
 ) -> Result<()> {
-    finish(tezllm_gemv(w, dtype, rows as i32, cols as i32, x, y))
+    finish(tezllm_gemv(w, dtype, rows as i32, cols as i32, x, y, current_stream()))
+}
+
+/// MMVQ-style Q4_K GEMV (T-019): int8 activation quantization + 8-warp
+/// K-split sudot4 dots. Returns an error for unsupported shapes; callers
+/// fall back to [`gemv`].
+pub unsafe fn gemv_mmvq(
+    w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
+) -> Result<()> {
+    finish(tezllm_gemv_mmvq(w, dtype, rows as i32, cols as i32, x, y, current_stream()))
+}
+
+/// Quantize `x` to int8 (per-32 max-abs scale) into caller-provided
+/// buffers, for reuse by [`gemv_mmvq_preq`] across several GEMVs over the
+/// same input.
+pub unsafe fn quantize_x8(
+    x: *const f32, qx: *mut i8, xs: *mut f32, cols: usize,
+) -> Result<()> {
+    finish(tezllm_quantize_x8(x, qx, xs, cols as i32, current_stream()))
+}
+
+/// MMVQ GEMV over an already-quantized `x` (see [`quantize_x8`]).
+pub unsafe fn gemv_mmvq_preq(
+    w: *const c_void, dtype: i32, rows: usize, cols: usize,
+    qx: *const i8, xs: *const f32, y: *mut f32,
+) -> Result<()> {
+    finish(tezllm_gemv_mmvq_preq(w, dtype, rows as i32, cols as i32, qx, xs, y, current_stream()))
+}
+
+/// Allocate the lazily-grown GEMV scratch buffers up front, so HIP graph
+/// capture never hits a hipMalloc (illegal during capture).
+pub unsafe fn prealloc(max_cols: usize, max_rows: usize) -> Result<()> {
+    finish(tezllm_prealloc(max_cols as i32, max_rows as i32))
+}
+
+/// HIP graph helpers for the decode-step capture (T-016). Stream/graph
+/// handles are opaque `u64`s; 0 is the legacy default stream.
+pub unsafe fn stream_create() -> Result<u64> {
+    let mut stream: *mut c_void = std::ptr::null_mut();
+    check(hipStreamCreate(&mut stream))?;
+    Ok(stream as usize as u64)
+}
+
+pub unsafe fn stream_destroy(stream: u64) -> Result<()> {
+    check(hipStreamDestroy(stream as usize as *mut c_void))
+}
+
+pub unsafe fn graph_begin_capture(stream: u64) -> Result<()> {
+    check(hipStreamBeginCapture(stream as usize as *mut c_void, 0))
+}
+
+pub unsafe fn graph_end_capture(stream: u64) -> Result<u64> {
+    let mut graph: *mut c_void = std::ptr::null_mut();
+    check(hipStreamEndCapture(stream as usize as *mut c_void, &mut graph))?;
+    Ok(graph as usize as u64)
+}
+
+pub unsafe fn graph_instantiate(graph: u64) -> Result<u64> {
+    let mut exec: *mut c_void = std::ptr::null_mut();
+    check(hipGraphInstantiate(
+        &mut exec, graph as usize as *mut c_void,
+        std::ptr::null_mut(), std::ptr::null_mut(), 0,
+    ))?;
+    Ok(exec as usize as u64)
+}
+
+pub unsafe fn graph_launch(exec: u64, stream: u64) -> Result<()> {
+    check(hipGraphLaunch(exec as usize as *mut c_void, stream as usize as *mut c_void))
+}
+
+pub unsafe fn graph_destroy(graph: u64) -> Result<()> {
+    check(hipGraphDestroy(graph as usize as *mut c_void))
+}
+
+pub unsafe fn graph_exec_destroy(exec: u64) -> Result<()> {
+    check(hipGraphExecDestroy(exec as usize as *mut c_void))
+}
+
+/// Blocking host->device copy (used to upload the graph's token/pos
+/// scalars before launching the captured step).
+pub unsafe fn memcpy_h2d(dst: *mut c_void, src: *const c_void, count: usize) -> Result<()> {
+    check(hipMemcpy(dst, src, count, HIP_MEMCPY_HOST_TO_DEVICE))
 }
 
 /// Q8_0 GEMV with `silu(inv*x[i])` applied to the input on the fly.
@@ -563,9 +708,9 @@ pub unsafe fn copy(src: *const f32, dst: *mut f32, n: usize) -> Result<()> {
 
 /// out[0..cols) = dequant(table[token, :]).
 pub unsafe fn embed(
-    table: *const c_void, dtype: i32, token: u32, cols: usize, out: *mut f32,
+    table: *const c_void, dtype: i32, token_ptr: *const u32, cols: usize, out: *mut f32,
 ) -> Result<()> {
-    finish(tezllm_embed(table, dtype, token as i32, cols as i32, out))
+    finish(tezllm_embed(table, dtype, token_ptr, cols as i32, out, current_stream()))
 }
 
 /// Per-row RMSNorm: y[r,:] = x[r,:]·rsqrt(mean(x[r,:]²)+eps)·w.
@@ -576,7 +721,21 @@ pub unsafe fn rmsnorm(
     n_rows: usize, n_cols: usize, x_stride: usize, y_stride: usize, eps: f32,
 ) -> Result<()> {
     finish(tezllm_rmsnorm(
-        x, w, y, n_rows as i32, n_cols as i32, x_stride as i64, y_stride as i64, eps,
+        x, std::ptr::null(), w, y, n_rows as i32, n_cols as i32, x_stride as i64,
+        y_stride as i64, eps, current_stream(),
+    ))
+}
+
+/// RMSNorm fused with the residual add: y = (x + addend)·norm·w.
+/// Saves one `add` launch per residual connection on the decode path.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn rmsnorm_add(
+    x: *const f32, addend: *const f32, w: *const f32, y: *mut f32,
+    n_rows: usize, n_cols: usize, x_stride: usize, y_stride: usize, eps: f32,
+) -> Result<()> {
+    finish(tezllm_rmsnorm(
+        x, addend, w, y, n_rows as i32, n_cols as i32, x_stride as i64,
+        y_stride as i64, eps, current_stream(),
     ))
 }
 
@@ -589,12 +748,12 @@ pub unsafe fn moe_reduce(
 
 /// c = a + b (may alias).
 pub unsafe fn add(a: *const f32, b: *const f32, c: *mut f32, n: usize) -> Result<()> {
-    finish(tezllm_add(a, b, c, n as i32))
+    finish(tezllm_add(a, b, c, n as i32, current_stream()))
 }
 
 /// out = silu(gate)·up.
 pub unsafe fn swiglu(gate: *const f32, up: *const f32, out: *mut f32, n: usize) -> Result<()> {
-    finish(tezllm_swiglu(gate, up, out, n as i32))
+    finish(tezllm_swiglu(gate, up, out, n as i32, current_stream()))
 }
 
 /// SwiGLU for `pairs` gate/up pairs laid out consecutively in `gu` into
@@ -660,23 +819,23 @@ pub unsafe fn hc_gated_mean(
 /// NeoX-style RoPE in place over `n_heads` rows of `head_dim` at position `pos`.
 /// `theta` is the rope base (e.g. 5e6 for Qwen3); inv_freq_i = theta^(-2i/head_dim).
 pub unsafe fn rope(
-    x: *mut f32, n_heads: usize, head_dim: usize, pos: usize, theta: f32,
+    x: *mut f32, n_heads: usize, head_dim: usize, pos_ptr: *const i32, theta: f32,
 ) -> Result<()> {
-    finish(tezllm_rope(x, n_heads as i32, head_dim as i32, pos as i32, theta))
+    finish(tezllm_rope(x, n_heads as i32, head_dim as i32, pos_ptr, theta, current_stream()))
 }
 
 /// cache[pos, 0..n) = src (row_stride floats between positions).
 pub unsafe fn cache_write(
-    cache: *mut f32, src: *const f32, pos: usize, n: usize, row_stride: usize,
+    cache: *mut f32, src: *const f32, pos_ptr: *const i32, n: usize, row_stride: usize,
 ) -> Result<()> {
-    finish(tezllm_cache_write(cache, src, pos as i32, n as i32, row_stride as i64))
+    finish(tezllm_cache_write(cache, src, pos_ptr, n as i32, row_stride as i64, current_stream()))
 }
 
 /// Like [`cache_write`], but the cache stores fp16 (converting on write).
 pub unsafe fn cache_write_fp16(
-    cache: *mut u16, src: *const f32, pos: usize, n: usize, row_stride: usize,
+    cache: *mut u16, src: *const f32, pos_ptr: *const i32, n: usize, row_stride: usize,
 ) -> Result<()> {
-    finish(tezllm_cache_write_fp16(cache, src, pos as i32, n as i32, row_stride as i64))
+    finish(tezllm_cache_write_fp16(cache, src, pos_ptr, n as i32, row_stride as i64, current_stream()))
 }
 
 /// Causal single-query attention with online softmax over the KV cache.
@@ -687,13 +846,13 @@ pub unsafe fn cache_write_fp16(
 pub unsafe fn attn(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
     partial: *mut f32, ml: *mut f32,
-    n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos: usize, scale: f32,
+    n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos_ptr: *const i32, scale: f32,
     kv_row_stride: usize,
 ) -> Result<()> {
     finish(tezllm_attn(
         q, k_cache, v_cache, out, partial, ml,
-        n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos as i32, scale,
-        kv_row_stride as i64,
+        n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos_ptr, scale,
+        kv_row_stride as i64, current_stream(),
     ))
 }
 
@@ -703,13 +862,13 @@ pub unsafe fn attn(
 pub unsafe fn attn_fp16(
     q: *const f32, k_cache: *const u16, v_cache: *const u16, out: *mut f32,
     partial: *mut f32, ml: *mut f32,
-    n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos: usize, scale: f32,
+    n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos_ptr: *const i32, scale: f32,
     kv_row_stride: usize,
 ) -> Result<()> {
     finish(tezllm_attn_fp16(
         q, k_cache, v_cache, out, partial, ml,
-        n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos as i32, scale,
-        kv_row_stride as i64,
+        n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos_ptr, scale,
+        kv_row_stride as i64, current_stream(),
     ))
 }
 
@@ -928,6 +1087,11 @@ mod tests {
         (0..n)
             .map(|_| (xorshift(seed) >> 40) as f32 / (1u32 << 24) as f32 - 1.0)
             .collect()
+    }
+
+    fn pos_buf(pos: usize) -> Buffer {
+        let v = pos as i32;
+        Buffer::upload(&v.to_ne_bytes()).unwrap()
     }
 
     fn f32s_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -1935,7 +2099,8 @@ mod tests {
 
         let tbuf = Buffer::upload(&bytes).unwrap();
         let obuf = Buffer::alloc(cols * 4).unwrap();
-        unsafe { embed(tbuf.ptr(), refcpu::Q4_K, token, cols, obuf.ptr().cast()) }.unwrap();
+        let tokbuf = Buffer::upload(&token.to_ne_bytes()).unwrap();
+        unsafe { embed(tbuf.ptr(), refcpu::Q4_K, tokbuf.ptr().cast(), cols, obuf.ptr().cast()) }.unwrap();
         Device::synchronize().unwrap();
         let got = bytes_to_f32s(&obuf.download().unwrap());
         for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
@@ -1992,7 +2157,8 @@ mod tests {
         let r = random_f32s(4 * 128, &mut seed);
         let expect0 = r.clone();
         let rbuf = Buffer::upload(&f32s_to_bytes(&r)).unwrap();
-        unsafe { rope(rbuf.ptr().cast::<f32>(), 4, 128, 0, 5e6) }.unwrap();
+        let pbuf = pos_buf(0);
+        unsafe { rope(rbuf.ptr().cast::<f32>(), 4, 128, pbuf.ptr().cast(), 5e6) }.unwrap();
         Device::synchronize().unwrap();
         let got = bytes_to_f32s(&rbuf.download().unwrap());
         for i in 0..r.len() {
@@ -2042,11 +2208,12 @@ mod tests {
         let obuf = Buffer::alloc(nq * hd * 4).unwrap();
         let pbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * hd * 4).unwrap();
         let mbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * 2 * 4).unwrap();
+        let posb = pos_buf(seq - 1);
         unsafe {
             attn(
                 qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
                 pbuf.ptr().cast(), mbuf.ptr().cast(),
-                nq, nkv, hd, seq - 1, scale, nkv * hd,
+                nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
             )
         }
         .unwrap();
@@ -2100,11 +2267,12 @@ mod tests {
         let obuf = Buffer::alloc(nq * hd * 4).unwrap();
         let pbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * hd * 4).unwrap();
         let mbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * 2 * 4).unwrap();
+        let posb = pos_buf(seq - 1);
         unsafe {
             attn(
                 qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
                 pbuf.ptr().cast(), mbuf.ptr().cast(),
-                nq, nkv, hd, seq - 1, scale, nkv * hd,
+                nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
             )
         }
         .unwrap();
@@ -2160,11 +2328,12 @@ mod tests {
             let obuf = Buffer::alloc(nq * hd * 4).unwrap();
             let pbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * hd * 4).unwrap();
             let mbuf = Buffer::alloc(MAX_ATTN_SPLITS * nq * 2 * 4).unwrap();
+            let posb = pos_buf(seq - 1);
             unsafe {
                 attn(
                     qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
                     pbuf.ptr().cast(), mbuf.ptr().cast(),
-                    nq, nkv, hd, seq - 1, scale, nkv * hd,
+                    nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
                 )
             }
             .unwrap();
@@ -2228,6 +2397,179 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn gemv_mmvq_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // MMVQ quantizes the activation to int8, so results differ from the
+        // fp32 reference by quantization noise: check relative error.
+        let rows = 4096usize;
+        let cols = 512usize;
+        let mut seed = 0x0123_4567_89AB_CDEF_u64;
+        let x = random_f32s(cols, &mut seed);
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K] {
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            let expected = refcpu::gemv(&bytes, dtype, rows, cols, &x);
+            let wbuf = Buffer::upload(&bytes).unwrap();
+            let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+            let ybuf = Buffer::alloc(rows * 4).unwrap();
+            unsafe { gemv_mmvq(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast()) }
+                .unwrap();
+            Device::synchronize().unwrap();
+            let got = bytes_to_f32s(&ybuf.download().unwrap());
+            // Int8 activation quantization adds noise proportional to the
+            // output magnitude, so check the RMS relative error (a per-row
+            // worst-case ratio is meaningless for near-zero outputs).
+            let (mut se, mut sr) = (0f64, 0f64);
+            let mut n = 0usize;
+            for (g, e) in got.iter().zip(expected.iter()) {
+                if !e.is_finite() {
+                    continue;
+                }
+                se += (*g - *e) as f64 * (*g - *e) as f64;
+                sr += *e as f64 * *e as f64;
+                n += 1;
+            }
+            let rms_err = (se / n as f64).sqrt();
+            let rms_ref = (sr / n as f64).sqrt();
+            assert!(
+                rms_err < 0.02 * (1.0 + rms_ref),
+                "dtype {dtype}: rms error {rms_err} vs rms reference {rms_ref} (int8 activation quant)"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_mmvq_bandwidth_shapes() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0xBEEF_1234_CAFE_5678_u64;
+        // Real Qwen3-4B decode shapes: (dtype, rows, cols, label)
+        let shapes = [
+            (refcpu::Q4_K, 9728usize, 2560usize, "gate Q4_K"),
+            (refcpu::Q6_K, 9728, 2560, "gate-as-Q6_K"),
+            (refcpu::Q4_K, 4096, 2560, "q Q4_K"),
+            (refcpu::Q4_K, 1024, 2560, "k Q4_K"),
+            (refcpu::Q6_K, 1024, 2560, "v Q6_K"),
+            (refcpu::Q4_K, 2560, 4096, "o Q4_K"),
+            (refcpu::Q6_K, 2560, 9728, "down Q6_K"),
+            (refcpu::Q6_K, 151936, 2560, "lm_head Q6_K"),
+        ];
+        for (dtype, rows, cols, label) in shapes {
+            let x = random_f32s(cols, &mut seed);
+            let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            let wbuf = Buffer::upload(&bytes).unwrap();
+            let ybuf = Buffer::alloc(rows * 4).unwrap();
+            let nbytes = rows * refcpu::row_bytes(dtype, cols).unwrap();
+            let time_n = |f: &dyn Fn()| {
+                for _ in 0..3 {
+                    f();
+                }
+                Device::synchronize().unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..10 {
+                    f();
+                }
+                Device::synchronize().unwrap();
+                t0.elapsed().as_secs_f64() / 10.0
+            };
+            let t_plain = time_n(&|| unsafe {
+                gemv(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast()).unwrap()
+            });
+            let t_mmvq = time_n(&|| unsafe {
+                gemv_mmvq(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast())
+                    .unwrap()
+            });
+            // Cold-DRAM estimate: cycle 4 distinct matrices (total > L2) so
+            // each launch reads from DRAM, like the engine's per-layer weights.
+            let mut cold_bufs = Vec::new();
+            for _ in 0..4 {
+                let b = make_matrix(dtype, rows, cols, &mut seed);
+                cold_bufs.push(Buffer::upload(&b).unwrap());
+            }
+            let ci = std::cell::Cell::new(0usize);
+            // 30 iterations, rotating through 4 matrices; print per-iter times
+            // for the first shape only to spot first-touch effects.
+            let mut cold_times = Vec::new();
+            for _ in 0..3 {
+                unsafe {
+                    gemv_mmvq(cold_bufs[ci.get() % 4].ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast()).unwrap()
+                }
+                ci.set(ci.get() + 1);
+            }
+            Device::synchronize().unwrap();
+            for _ in 0..30 {
+                let t0 = std::time::Instant::now();
+                unsafe {
+                    gemv_mmvq(cold_bufs[ci.get() % 4].ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast()).unwrap()
+                }
+                ci.set(ci.get() + 1);
+                Device::synchronize().unwrap();
+                cold_times.push(t0.elapsed().as_secs_f64());
+            }
+            // Async cold: enqueue 30 rotations back-to-back (no sync
+            // between launches, so GPU clocks stay boosted) and time the
+            // batch. Matrices total > L2, so most reads miss.
+            for _ in 0..3 {
+                unsafe {
+                    gemv_mmvq(cold_bufs[ci.get() % 4].ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast()).unwrap()
+                }
+                ci.set(ci.get() + 1);
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..30 {
+                unsafe {
+                    gemv_mmvq(cold_bufs[ci.get() % 4].ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast()).unwrap()
+                }
+                ci.set(ci.get() + 1);
+            }
+            Device::synchronize().unwrap();
+            let t_cold_async = t0.elapsed().as_secs_f64() / 30.0;
+            let t_cold = cold_times.iter().sum::<f64>() / cold_times.len() as f64;
+            if label.contains("o Q4_K") {
+                eprintln!("[cold per-iter] {label}: {:?}", cold_times.iter().map(|t| format!("{:.1}", t * 1e6)).collect::<Vec<_>>());
+            }
+            println!(
+                "[bw] {label} {rows}x{cols}: plain {:.3}ms {:.0} GB/s | mmvq {:.3}ms {:.0} GB/s | cold {:.3}ms {:.0} GB/s | cold_async {:.3}ms {:.0} GB/s",
+                t_plain * 1e3, nbytes as f64 / t_plain / 1e9,
+                t_mmvq * 1e3, nbytes as f64 / t_mmvq / 1e9,
+                t_cold * 1e3, nbytes as f64 / t_cold / 1e9,
+                t_cold_async * 1e3, nbytes as f64 / t_cold_async / 1e9
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn launch_overhead_probe() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let buf = Buffer::alloc(256 * 4).unwrap();
+        let p = buf.ptr().cast::<f32>();
+        // Async launch throughput: enqueue 2000 tiny kernels, then sync once.
+        let t0 = std::time::Instant::now();
+        for _ in 0..2000 {
+            unsafe { add(p, p, p, 256) }.unwrap();
+        }
+        let enqueue = t0.elapsed();
+        Device::synchronize().unwrap();
+        let total = t0.elapsed();
+        // Sync-per-launch throughput.
+        let t1 = std::time::Instant::now();
+        for _ in 0..200 {
+            unsafe { add(p, p, p, 256) }.unwrap();
+            Device::synchronize().unwrap();
+        }
+        let synced = t1.elapsed();
+        eprintln!(
+            "launch probe: enqueue {:.2} us/launch, total {:.2} us/launch, sync-per-launch {:.2} us/launch",
+            enqueue.as_secs_f64() * 1e6 / 2000.0,
+            total.as_secs_f64() * 1e6 / 2000.0,
+            synced.as_secs_f64() * 1e6 / 200.0
+        );
+    }
+
+    #[test]
+    #[ignore]
     fn attention_timing_qwen3_geom() {
         let Some(_dev) = gpu_or_skip() else { return };
         // Qwen3-4B geometry: 32 q-heads, 8 kv-heads, head_dim 128.
@@ -2254,10 +2596,11 @@ mod tests {
         for pos in [0usize, 32, 100, 300, 600, 900, 1500, 3000, 4095] {
             for i in 0..8 {
                 unsafe {
+                    let posb = pos_buf(pos);
                     attn(
                         qbuf.ptr().cast(), kbufs[i].ptr().cast(), vbufs[i].ptr().cast(),
                         obuf.ptr().cast(), pbuf.ptr().cast(), mbuf.ptr().cast(),
-                        nq, nkv, hd, pos, scale, nkv * hd,
+                        nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
                     )
                 }
                 .unwrap();
@@ -2266,10 +2609,11 @@ mod tests {
             let t0 = std::time::Instant::now();
             for i in 0..8 {
                 unsafe {
+                    let posb = pos_buf(pos);
                     attn(
                         qbuf.ptr().cast(), kbufs[i].ptr().cast(), vbufs[i].ptr().cast(),
                         obuf.ptr().cast(), pbuf.ptr().cast(), mbuf.ptr().cast(),
-                        nq, nkv, hd, pos, scale, nkv * hd,
+                        nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
                     )
                 }
                 .unwrap();

@@ -46,6 +46,67 @@ fn fp(buf: &Buffer) -> *mut f32 {
     buf.ptr().cast::<f32>()
 }
 
+/// MMVQ-style Q4_K GEMV (T-019), behind `TEZLLM_GEMV_MMVQ=1` (default
+/// off). Qwen3-only: only this backend's forward calls it, so Qwen4's
+/// GEMV paths are unaffected. Falls back to the warp-per-row GEMV when
+/// the shape is not a large-row Q4_K matrix.
+fn mmvq_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("TEZLLM_GEMV_MMVQ").is_ok())
+}
+
+fn gemv(
+    w: *const std::ffi::c_void,
+    dtype: i32,
+    rows: usize,
+    cols: usize,
+    x: *const f32,
+    y: *mut f32,
+) -> Result<()> {
+    if mmvq_enabled() && (dtype == 12 || dtype == 14) && cols % 256 == 0 {
+        // SAFETY: same pointer validity requirements as hip::gemv.
+        if unsafe { hip::gemv_mmvq(w, dtype, rows, cols, x, y) }.is_ok() {
+            return Ok(());
+        }
+    }
+    // SAFETY: same pointer validity requirements as hip::gemv.
+    unsafe { hip::gemv(w, dtype, rows, cols, x, y) }.map_err(Into::into)
+}
+
+/// Several GEMVs over one shared input `x` (q/k/v or gate/up), with the
+/// MMVQ activation quantized once into `qx`/`xs` for the whole group
+/// (T-019). Falls back to the warp-per-row GEMV per job when MMVQ is off
+/// or any job is not a Q4_K/Q6_K shape with cols % 256 == 0.
+fn gemv_mmvq_group(
+    qx: &Buffer,
+    xs: &Buffer,
+    x: *const f32,
+    cols: usize,
+    jobs: &[(*const std::ffi::c_void, i32, usize, *mut f32)],
+) -> Result<()> {
+    if mmvq_enabled()
+        && cols % 256 == 0
+        && jobs.iter().all(|(_, d, _, _)| *d == 12 || *d == 14)
+        && unsafe { hip::quantize_x8(x, qx.ptr().cast(), xs.ptr().cast(), cols) }.is_ok()
+    {
+        for &(w, d, rows, y) in jobs {
+            // SAFETY: same pointer validity requirements as hip::gemv.
+            if unsafe { hip::gemv_mmvq_preq(w, d, rows, cols, qx.ptr().cast(), xs.ptr().cast(), y) }
+                .is_err()
+            {
+                // SAFETY: same pointer validity requirements as hip::gemv.
+                unsafe { hip::gemv(w, d, rows, cols, x, y) }.map_err(CoreError::from)?;
+            }
+        }
+        return Ok(());
+    }
+    for &(w, d, rows, y) in jobs {
+        // SAFETY: same pointer validity requirements as hip::gemv.
+        unsafe { hip::gemv(w, d, rows, cols, x, y) }.map_err(CoreError::from)?;
+    }
+    Ok(())
+}
+
 /// The default backend: the per-token forward pass over the HIP kernels.
 pub struct GpuBackend {
     weights: Weights,
@@ -67,6 +128,11 @@ pub struct GpuBackend {
     act: Buffer,      // [n_ffn]             swiglu output
     down: Buffer,     // [n_embd]            ffn down output
     logits: Buffer,   // [vocab]
+    // MMVQ shared-quantization scratch (T-019): int8 activation + per-32
+    // scales, sized for the widest input (n_ffn). One quantization serves
+    // the q/k/v or gate/up group over the same input vector.
+    qx: Buffer,       // [max(n_embd, n_ffn)] int8
+    xs: Buffer,       // [max(n_embd, n_ffn) / 32] fp32 scales
     // Batched-prefill scratch (T-015): [MAX_BATCH][...] row-major matrices.
     // Only used when TEZLLM_PREFILL_GEMM is set; the single-token path never
     // touches them, so disabling the flag restores the old behaviour exactly.
@@ -79,6 +145,16 @@ pub struct GpuBackend {
     actb: Buffer,     // [MAX_BATCH][n_ffn]
     downb: Buffer,    // [MAX_BATCH][n_embd]
     logits_b: Buffer, // [MAX_BATCH][vocab] (batched lm_head for spec decode)
+    /// Device scalars read by the step kernels: [token, pos] as i32. The
+    /// HIP-graph capture (T-016) bakes the kernel sequence once; only
+    /// these two values change per token, so they live in device memory
+    /// and are uploaded with one small copy before each launch.
+    scalars: Buffer,
+    /// Captured HIP graph of one `step()` (T-016), behind
+    /// `TEZLLM_HIP_GRAPHS=1` (default off). `graph_failed` latches a
+    /// capture/instantiate error so the plain launch path takes over.
+    graph_exec: Option<u64>,
+    graph_failed: bool,
 }
 
 /// Prefill chunk size for the batched (GEMM) path. Chunks are padded to
@@ -122,6 +198,8 @@ impl GpuBackend {
             act: Buffer::alloc(ffn * 4)?,
             down: Buffer::alloc(e * 4)?,
             logits: Buffer::alloc(vocab * 4)?,
+            qx: Buffer::alloc(e.max(ffn))?,
+            xs: Buffer::alloc(e.max(ffn) / 32 * 4)?,
             xb: Buffer::alloc(MAX_BATCH * e * 4)?,
             hb: Buffer::alloc(MAX_BATCH * e * 4)?,
             qkvb: Buffer::alloc(MAX_BATCH * (qdim + 2 * kvdim) * 4)?,
@@ -131,18 +209,116 @@ impl GpuBackend {
             actb: Buffer::alloc(MAX_BATCH * ffn * 4)?,
             downb: Buffer::alloc(MAX_BATCH * e * 4)?,
             logits_b: Buffer::alloc(MAX_BATCH * vocab * 4)?,
+            scalars: Buffer::alloc(8)?,
+            graph_exec: None,
+            graph_failed: false,
         })
+    }
+
+    fn graphs_enabled() -> bool {
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ONCE.get_or_init(|| std::env::var("TEZLLM_HIP_GRAPHS").is_ok())
+    }
+
+    /// Upload the [token, pos] scalars the step kernels read.
+    fn upload_scalars(&self, token: i32, pos: usize) -> Result<()> {
+        let vals = [token, pos as i32];
+        // SAFETY: `scalars` is a live device buffer of 8 bytes.
+        unsafe { hip::memcpy_h2d(self.scalars.ptr().cast(), vals.as_ptr().cast(), 8) }
+            .map_err(Into::into)
+    }
+
+    fn upload_pos(&self, pos: usize) -> Result<()> {
+        let val = pos as i32;
+        // SAFETY: `scalars` is a live device buffer; pos lives at offset 4.
+        unsafe {
+            hip::memcpy_h2d(
+                self.scalars.ptr().cast::<std::ffi::c_void>().add(4),
+                &val as *const i32 as *const std::ffi::c_void,
+                4,
+            )
+        }
+        .map_err(Into::into)
+    }
+
+    /// Run one `step()` for the scalars already uploaded, capturing it
+    /// into a HIP graph on first use when graphs are enabled.
+    fn step_graph_or_plain(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<()> {
+        if !Self::graphs_enabled() || self.graph_failed {
+            self.upload_scalars(token, pos)?;
+            return self.step(cfg);
+        }
+        if let Some(exec) = self.graph_exec {
+            self.upload_scalars(token, pos)?;
+            // SAFETY: `exec` was instantiated from this backend's capture.
+            return unsafe { hip::graph_launch(exec, 0) }.map_err(Into::into);
+        }
+        // First use: capture this very step, then launch the graph.
+        self.upload_scalars(token, pos)?;
+        let c = cfg;
+        let max_cols = c.n_embd.max(c.n_ffn);
+        // SAFETY: prealloc only allocates scratch buffers.
+        if unsafe { hip::prealloc(max_cols, c.vocab_size) }.is_err() {
+            self.graph_failed = true;
+            return self.step(cfg);
+        }
+        let stream = match unsafe { hip::stream_create() } {
+            Ok(s) => s,
+            Err(_) => {
+                self.graph_failed = true;
+                return self.step(cfg);
+            }
+        };
+        hip::set_stream(stream);
+        hip::suppress_sync(true);
+        let captured = (|| -> Result<u64> {
+            unsafe { hip::graph_begin_capture(stream) }.map_err(CoreError::from)?;
+            let r = self.step(cfg);
+            if let Err(e) = r {
+                let _ = unsafe { hip::graph_end_capture(stream) };
+                return Err(e);
+            }
+            unsafe { hip::graph_end_capture(stream) }.map_err(CoreError::from)
+        })();
+        hip::set_stream(0);
+        hip::suppress_sync(false);
+        let _ = unsafe { hip::stream_destroy(stream) };
+        if std::env::var("TEZLLM_HIP_GRAPHS_DEBUG").is_ok() {
+            eprintln!("hip-graph: capture result: {captured:?}");
+        }
+        let graph = match captured {
+            Ok(g) => g,
+            Err(_) => {
+                self.graph_failed = true;
+                return self.step(cfg);
+            }
+        };
+        let exec = match unsafe { hip::graph_instantiate(graph) } {
+            Ok(e) => e,
+            Err(_) => {
+                let _ = unsafe { hip::graph_destroy(graph) };
+                self.graph_failed = true;
+                return self.step(cfg);
+            }
+        };
+        let _ = unsafe { hip::graph_destroy(graph) };
+        self.graph_exec = Some(exec);
+        if std::env::var("TEZLLM_HIP_GRAPHS_DEBUG").is_ok() {
+            eprintln!("hip-graph: captured and instantiated (T-016)");
+        }
+        // SAFETY: `exec` was just instantiated from this backend's capture.
+        unsafe { hip::graph_launch(exec, 0) }.map_err(Into::into)
     }
 }
 
 impl GpuBackend {
-    /// Run one forward step for `token` at sequence position `pos`, leaving
-    /// the final hidden state (residual stream after the output norm) in
-    /// `self.x`. Also writes this token's K/V into the cache.
-    fn step(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<()> {
-        if pos >= self.kv.max_seq {
-            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
-        }
+    /// Run one forward step for the [token, pos] scalars already uploaded
+    /// to `self.scalars`, leaving the final hidden state (residual stream
+    /// after the output norm) in `self.x`. Also writes this token's K/V
+    /// into the cache. The caller uploads the scalars (see
+    /// `step_graph_or_plain`); this split is what makes the step
+    /// capturable into a HIP graph.
+    fn step(&mut self, cfg: &Qwen3Config) -> Result<()> {
         let c = cfg;
         let (n_embd, n_head, n_kv, head_dim, n_ffn) =
             (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ffn);
@@ -151,24 +327,34 @@ impl GpuBackend {
         let kv_stride = self.kv.row_stride;
         let scale = 1.0 / (head_dim as f32).sqrt();
 
-        // Embedding gather.
+        // Embedding gather (token read from the device scalars).
+        let token_ptr = self.scalars.ptr().cast::<u32>();
+        let pos_ptr = unsafe { self.scalars.ptr().cast::<std::ffi::c_void>().add(4).cast::<i32>() };
         unsafe {
             hip::embed(
                 self.weights.token_embd.ptr(),
                 self.weights.token_embd.dtype,
-                token as u32,
+                token_ptr,
                 n_embd,
                 fp(&self.x),
             )?;
         }
 
         for (l, lw) in self.weights.layers.iter().enumerate() {
-            // Attention pre-norm.
+            // Attention pre-norm, fused with the previous layer's FFN
+            // residual add (layer 0 has no residual yet).
             unsafe {
-                hip::rmsnorm(
-                    fp(&self.x), lw.attn_norm.f32_ptr(), fp(&self.h),
-                    1, n_embd, n_embd, n_embd, c.rms_eps,
-                )?;
+                if l == 0 {
+                    hip::rmsnorm(
+                        fp(&self.x), lw.attn_norm.f32_ptr(), fp(&self.h),
+                        1, n_embd, n_embd, n_embd, c.rms_eps,
+                    )?;
+                } else {
+                    hip::rmsnorm_add(
+                        fp(&self.x), fp(&self.down), lw.attn_norm.f32_ptr(), fp(&self.h),
+                        1, n_embd, n_embd, n_embd, c.rms_eps,
+                    )?;
+                }
             }
             // QKV projections — one GEMV per tensor (mixed-quant files give
             // q/k/v different dtypes, so they cannot be fused). The outputs
@@ -177,10 +363,17 @@ impl GpuBackend {
                 let qkv = fp(&self.qkv);
                 (qkv, qkv.add(qdim), qkv.add(qdim + kvdim))
             };
+            gemv_mmvq_group(
+                &self.qx, &self.xs,
+                fp(&self.h),
+                n_embd,
+                &[
+                    (lw.attn_q.ptr(), lw.attn_q.dtype, qdim, q),
+                    (lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, k),
+                    (lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, v),
+                ],
+            )?;
             unsafe {
-                hip::gemv(lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.h), q)?;
-                hip::gemv(lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.h), k)?;
-                hip::gemv(lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.h), v)?;
                 // Per-head QK RMSNorm (in place), then RoPE (in place).
                 hip::rmsnorm(
                     q, lw.attn_q_norm.f32_ptr(), q,
@@ -190,69 +383,77 @@ impl GpuBackend {
                     k, lw.attn_k_norm.f32_ptr(), k,
                     n_kv, head_dim, head_dim, head_dim, c.rms_eps,
                 )?;
-                hip::rope(q, n_head, head_dim, pos, c.rope_theta)?;
-                hip::rope(k, n_kv, head_dim, pos, c.rope_theta)?;
+                hip::rope(q, n_head, head_dim, pos_ptr, c.rope_theta)?;
+                hip::rope(k, n_kv, head_dim, pos_ptr, c.rope_theta)?;
                 // KV cache write — into *this layer's* slice of the cache.
                 if self.kv.fp16 {
                     let (k_base, v_base) = (
                         self.kv.k_ptr_layer_fp16(l),
                         self.kv.v_ptr_layer_fp16(l),
                     );
-                    hip::cache_write_fp16(k_base, k, pos, kvdim, kv_stride)?;
-                    hip::cache_write_fp16(v_base, v, pos, kvdim, kv_stride)?;
+                    hip::cache_write_fp16(k_base, k, pos_ptr, kvdim, kv_stride)?;
+                    hip::cache_write_fp16(v_base, v, pos_ptr, kvdim, kv_stride)?;
                     hip::attn_fp16(
                         q, k_base, v_base, fp(&self.attn_out),
                         fp(&self.attn_partial), fp(&self.attn_ml),
-                        n_head, n_kv, head_dim, pos, scale, kv_stride,
+                        n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
                     )?;
                 } else {
                     let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
-                    hip::cache_write(k_base, k, pos, kvdim, kv_stride)?;
-                    hip::cache_write(v_base, v, pos, kvdim, kv_stride)?;
+                    hip::cache_write(k_base, k, pos_ptr, kvdim, kv_stride)?;
+                    hip::cache_write(v_base, v, pos_ptr, kvdim, kv_stride)?;
                     // Causal attention over this layer's cache.
                     hip::attn(
                         q, k_base, v_base, fp(&self.attn_out),
                         fp(&self.attn_partial), fp(&self.attn_ml),
-                        n_head, n_kv, head_dim, pos, scale, kv_stride,
+                        n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
                     )?;
                 }
             }
             // Output projection + residual.
             unsafe {
-                hip::gemv(
+                gemv(
                     lw.attn_output.ptr(), lw.attn_output.dtype, n_embd, qdim,
                     fp(&self.attn_out), fp(&self.o),
                 )?;
-                hip::add(fp(&self.x), fp(&self.o), fp(&self.x), n_embd)?;
             }
-            // FFN pre-norm.
+            // FFN pre-norm, fused with the attention residual add.
             unsafe {
-                hip::rmsnorm(
-                    fp(&self.x), lw.ffn_norm.f32_ptr(), fp(&self.h),
+                hip::rmsnorm_add(
+                    fp(&self.x), fp(&self.o), lw.ffn_norm.f32_ptr(), fp(&self.h),
                     1, n_embd, n_embd, n_embd, c.rms_eps,
                 )?;
             }
             // Gate / up projections — one GEMV per tensor (mixed-quant files
             // give gate/up different dtypes, so they cannot be fused), SwiGLU,
             // down projection, residual.
+            let gu = fp(&self.gu);
+            let gate = gu;
+            let up = unsafe { gu.add(n_ffn) };
+            gemv_mmvq_group(
+                &self.qx, &self.xs,
+                fp(&self.h),
+                n_embd,
+                &[
+                    (lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, gate),
+                    (lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, up),
+                ],
+            )?;
             unsafe {
-                let gu = fp(&self.gu);
-                let gate = gu;
-                let up = gu.add(n_ffn);
-                hip::gemv(lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.h), gate)?;
-                hip::gemv(lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.h), up)?;
                 hip::swiglu(gate, up, fp(&self.act), n_ffn)?;
-                hip::gemv(
+                gemv(
                     lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn, fp(&self.act), fp(&self.down),
                 )?;
-                hip::add(fp(&self.x), fp(&self.down), fp(&self.x), n_embd)?;
+                // Residual add fused into the next layer's attention
+                // rmsnorm (see `residual_addend` below).
             }
         }
 
-        // Final norm (in place). The hidden state stays in `self.x`.
+        // Final norm (in place), fused with the last layer's FFN
+        // residual add. The hidden state stays in `self.x`.
         unsafe {
-            hip::rmsnorm(
-                fp(&self.x), self.weights.output_norm.f32_ptr(), fp(&self.x),
+            hip::rmsnorm_add(
+                fp(&self.x), fp(&self.down), self.weights.output_norm.f32_ptr(), fp(&self.x),
                 1, n_embd, n_embd, n_embd, c.rms_eps,
             )?;
         }
@@ -284,13 +485,15 @@ impl GpuBackend {
         let pad = tokens.last().copied().unwrap_or(0);
 
         // Embedding gather for all rows (padded rows reuse the last token).
-        unsafe {
-            for r in 0..MAX_BATCH {
-                let tok = if r < n { tokens[r] } else { pad };
+        let token_ptr = self.scalars.ptr().cast::<u32>();
+        for r in 0..MAX_BATCH {
+            let tok = if r < n { tokens[r] } else { pad };
+            self.upload_scalars(tok, 0)?;
+            unsafe {
                 hip::embed(
                     self.weights.token_embd.ptr(),
                     self.weights.token_embd.dtype,
-                    tok as u32,
+                    token_ptr,
                     n_embd,
                     fp(&self.xb).add(r * n_embd),
                 )?;
@@ -323,30 +526,32 @@ impl GpuBackend {
             // RoPE, KV-cache write and attention, per real token.
             for t in 0..n {
                 let pos = start_pos + t;
+                self.upload_pos(pos)?;
+                let pos_ptr = unsafe { self.scalars.ptr().cast::<std::ffi::c_void>().add(4).cast::<i32>() };
                 let (qr, kr, vr) = unsafe { (q.add(t * qdim), k.add(t * kvdim), v.add(t * kvdim)) };
                 unsafe {
-                    hip::rope(qr, n_head, head_dim, pos, c.rope_theta)?;
-                    hip::rope(kr, n_kv, head_dim, pos, c.rope_theta)?;
+                    hip::rope(qr, n_head, head_dim, pos_ptr, c.rope_theta)?;
+                    hip::rope(kr, n_kv, head_dim, pos_ptr, c.rope_theta)?;
                     if self.kv.fp16 {
                         let (k_base, v_base) = (
                             self.kv.k_ptr_layer_fp16(l),
                             self.kv.v_ptr_layer_fp16(l),
                         );
-                        hip::cache_write_fp16(k_base, kr, pos, kvdim, kv_stride)?;
-                        hip::cache_write_fp16(v_base, vr, pos, kvdim, kv_stride)?;
+                        hip::cache_write_fp16(k_base, kr, pos_ptr, kvdim, kv_stride)?;
+                        hip::cache_write_fp16(v_base, vr, pos_ptr, kvdim, kv_stride)?;
                         hip::attn_fp16(
                             qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
                         )?;
                     } else {
                         let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
-                        hip::cache_write(k_base, kr, pos, kvdim, kv_stride)?;
-                        hip::cache_write(v_base, vr, pos, kvdim, kv_stride)?;
+                        hip::cache_write(k_base, kr, pos_ptr, kvdim, kv_stride)?;
+                        hip::cache_write(v_base, vr, pos_ptr, kvdim, kv_stride)?;
                         hip::attn(
                             qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
                         )?;
                     }
                 }
@@ -427,11 +632,14 @@ impl Backend for GpuBackend {
         pos: usize,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
-        self.step(cfg, token, pos)?;
+        if pos >= self.kv.max_seq {
+            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+        }
+        self.step_graph_or_plain(cfg, token, pos)?;
         if want_logits {
             // Tied lm_head: logits = token_embd · hidden.
             unsafe {
-                hip::gemv(
+                gemv(
                     self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
                     cfg.vocab_size, cfg.n_embd, fp(&self.x), fp(&self.logits),
                 )?;
@@ -445,7 +653,11 @@ impl Backend for GpuBackend {
     }
 
     fn embed(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<Vec<f32>> {
-        self.step(cfg, token, pos)?;
+        if pos >= self.kv.max_seq {
+            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+        }
+        self.upload_scalars(token, pos)?;
+        self.step(cfg)?;
         Device::synchronize()?;
         let bytes = self.x.download()?;
         Ok(bytes_to_f32s(&bytes))
@@ -469,7 +681,7 @@ impl Backend for GpuBackend {
         self.step_batch(cfg, tokens, start_pos)?;
         if want_logits {
             unsafe {
-                hip::gemv(
+                gemv(
                     self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
                     cfg.vocab_size, cfg.n_embd, fp(&self.x), fp(&self.logits),
                 )?;

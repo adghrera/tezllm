@@ -424,3 +424,28 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   prefill/decode tps. Verified: 32 server tests (2 new); live — /health ok; after
   1 chat + 1 completions + 1 embeddings + one 400: requests 2/1/1, client errors 1,
   prompt tokens 16, completion tokens 6, in_flight back to 0; correct content-type.
+
+### T-016 · HIP graphs for the decode step
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-27
+- **Summary:** Capture the decode step as one HIP graph replay instead of ~579 launches.
+- **Description:** Per-launch host overhead (~15–20 µs) dominates Qwen4 decode and is visible in
+  Qwen3 too; in-sequence GEMV runs at ~130 GB/s vs the 240–246 GB/s roofline. Capture one decode
+  step with device-side token/position indirection (the graph is re-parameterized by writing
+  the token/pos into device memory, not by re-capturing). Fall back to the launch-per-kernel
+  path when capture fails.
+- **Feature flag:** `TEZLLM_HIP_GRAPHS=1` env var; **default off**. Per-backend only — a capture
+  failure must degrade to the plain launch path, never fail the run.
+- **Completed:** 2026-12-27
+- **Done note:** `step()` captures into a HIP graph on a dedicated stream; token/pos
+  live in an 8-byte device scalar buffer (kernels take `pos_ptr`/`token_ptr`);
+  split-K attention unified on a fixed 32-tile grid deriving `chunk` from `pos_ptr`;
+  all 13 step launchers take a `hipStream_t`. Behind `TEZLLM_HIP_GRAPHS=1` /
+  `--hip-graphs`, default off; capture failure falls back to plain launches.
+  Honest measurement: **neutral** (96-token decode 51–53 tok/s with graphs vs
+  52–54 without, `--gemv-mmvq` on) — the host enqueues ahead of the GPU, so
+  per-launch host gaps were never the bottleneck; GEMV DRAM bandwidth is.
+  Kept behind the flag as a verified no-op; the real lever is GEMV bandwidth
+  (see T-019). Also landed: residual adds fused into RMSNorm (`rmsnorm_add`).

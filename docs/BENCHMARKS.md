@@ -672,3 +672,15 @@ both the dot and the sum. Closing the gap needs a proper MMVQ-style kernel
    efficiency (76 / ~45 GB/s effective); MTP speculative decoding from `blk.40.nextn` is the
    multiplier needed to close it. `TEZLLM_DEV_SSM=0` / `TEZLLM_DEV_HC=0` / `TEZLLM_DEV_MOE=0`
    fall back to the host paths for A/B.
+
+## 2026-12-27 — MMVQ Q4_K/Q6_K + HIP graphs (T-019, T-016)
+
+Qwen3-4B Q4_K_M, `--gemv-mmvq` (Q4_K/Q6_K MMVQ, shared quantization):
+96-token greedy decode 52–55 tok/s (baseline 42–47); `--hip-graphs` 51–53 tok/s
+(neutral — host enqueues ahead of the GPU; GEMV bandwidth is the wall).
+Per-shape async-cold bandwidth (back-to-back launches, clocks boosted;
+`gemv_mmvq_bandwidth_shapes`): gate Q4_K 9728×2560 185 GB/s, q 202, down Q6_K
+203, lm_head Q6_K 232 (roofline ~240–246). Q4_K gate/up ~190 GB/s is the
+remaining gap; tried block 128–1024, quad-superblock unroll, branchless scale
+decoding, shuffle header broadcast, `__ldcs` — all neutral or regressed.
+Residual adds fused into RMSNorm (`rmsnorm_add`) on the decode path.

@@ -111,6 +111,17 @@ enum Cmd {
         /// TEZLLM_KV_FP16=1. Off by default.
         #[arg(long)]
         kv_fp16: bool,
+
+        /// MMVQ-style Q4_K GEMV (T-019): int8 activation quantization +
+        /// 8-warp K-split sudot4 dots. Same as TEZLLM_GEMV_MMVQ=1.
+        /// Off by default.
+        #[arg(long)]
+        gemv_mmvq: bool,
+
+        /// HIP graphs (T-016): capture one decode step and replay it per
+        /// token. Same as TEZLLM_HIP_GRAPHS=1. Off by default.
+        #[arg(long)]
+        hip_graphs: bool,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -168,6 +179,15 @@ enum Cmd {
         /// fp16 KV cache (T-017): same as TEZLLM_KV_FP16=1. Off by default.
         #[arg(long)]
         kv_fp16: bool,
+
+        /// MMVQ-style Q4_K GEMV (T-019): same as TEZLLM_GEMV_MMVQ=1.
+        /// Off by default.
+        #[arg(long)]
+        gemv_mmvq: bool,
+
+        /// HIP graphs (T-016): same as TEZLLM_HIP_GRAPHS=1. Off by default.
+        #[arg(long)]
+        hip_graphs: bool,
     },
 }
 
@@ -201,12 +221,20 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             spec_decode,
             draft_tokens,
             kv_fp16,
+            gemv_mmvq,
+            hip_graphs,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
             }
             if kv_fp16 {
                 std::env::set_var("TEZLLM_KV_FP16", "1");
+            }
+            if gemv_mmvq {
+                std::env::set_var("TEZLLM_GEMV_MMVQ", "1");
+            }
+            if hip_graphs {
+                std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
@@ -244,12 +272,20 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             spec_decode,
             draft_tokens,
             kv_fp16,
+            gemv_mmvq,
+            hip_graphs,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
             }
             if kv_fp16 {
                 std::env::set_var("TEZLLM_KV_FP16", "1");
+            }
+            if gemv_mmvq {
+                std::env::set_var("TEZLLM_GEMV_MMVQ", "1");
+            }
+            if hip_graphs {
+                std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");

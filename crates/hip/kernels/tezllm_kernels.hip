@@ -17,6 +17,7 @@
 //   syncs at forward-pass boundaries, or per call with TEZLLM_SYNC=1).
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include <cstdint>
 #include <cstddef>
@@ -51,24 +52,8 @@ __device__ __constant__ int kIQ4NL[16] = {
 // half-precision conversions (bit-exact, no cuda_fp16.h dependency)
 // ---------------------------------------------------------------------------
 TEZLLM_DEV __forceinline__ float fp16_to_fp32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15) << 31;
-    uint32_t em = h & 0x7FFFu;
-    uint32_t bits;
-    if (em >= 0x7C00u) {                 // inf / nan
-        bits = sign | 0x7F800000u | (em << 13);
-    } else if (em >= 0x0400u) {         // normal
-        bits = sign | (((em >> 10) + 112u) << 23) | ((em & 0x3FFu) << 13);
-    } else if (em > 0) {                // subnormal: value = man * 2^-24
-        uint32_t m = em;
-        uint32_t k = 10;
-        while (!(m & 0x400u)) { m <<= 1; k -= 1; }
-        bits = sign | ((103u + k) << 23) | ((m & 0x3FFu) << 13);
-    } else {                             // zero
-        bits = sign;
-    }
-    float f;
-    __builtin_memcpy(&f, &bits, sizeof(f));
-    return f;
+    // Hardware conversion (one v_cvt_f32_f16), bit-exact incl. subnormals.
+    return __half2float(__ushort_as_half(h));
 }
 
 TEZLLM_DEV __forceinline__ float bf16_to_fp32(uint16_t h) {
@@ -530,6 +515,307 @@ __global__ void gemv_q8_0_warp_kernel(const uint8_t* __restrict__ W,
     for (int off = 16; off > 0; off >>= 1)
         acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
     if (lane == 0) y[warp] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// MMVQ-style Q4_K GEMV (llama.cpp mul_mat_vec_q shape): one 256-thread block
+// per output row, 8 warps split the row's superblocks between them, and the
+// activation vector is pre-quantized to int8 (one scale per 32 values) so
+// the dot runs on v_dot4_i32_i8 with 4× less x traffic through L1/L2.
+// Warps reduce through shared memory in fixed warp order (deterministic).
+// ---------------------------------------------------------------------------
+TEZLLM_DEV __forceinline__ int mmvq_sudot4(int a, int b) {
+    return __builtin_amdgcn_sudot4(true, a, true, b, 0, false);
+}
+
+// One warp per 32-value block: max-abs scale, then quantize.
+__global__ void quantize_x8_mmvq_kernel(const float* __restrict__ x,
+                                        int8_t* __restrict__ qx,
+                                        float* __restrict__ xs, int cols) {
+    int b = blockIdx.x;
+    int lane = threadIdx.x & 31;
+    int base = b * 32;
+    if (base + lane >= cols) return;
+    float v = x[base + lane];
+    float m = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, m, off));
+    float scale = (m > 0.f) ? m / 127.f : 1.f;
+    int q = (int)lrintf(v / scale);
+    q = max(-127, min(127, q));
+    qx[base + lane] = (int8_t)q;
+    if (lane == 0) xs[b] = scale;
+}
+
+TEZLLM_DEV __forceinline__ void mmvq_q4k_scales(const uint8_t* blk, int j0,
+                                                float d, float dmin,
+                                                float& A0, float& B0,
+                                                float& A1, float& B1) {
+    uint32_t s0 = *reinterpret_cast<const uint32_t*>(blk + 4);
+    uint32_t s1 = *reinterpret_cast<const uint32_t*>(blk + 8);
+    uint32_t s2 = *reinterpret_cast<const uint32_t*>(blk + 12);
+    auto byteat = [&](int j) -> uint8_t {
+        uint32_t w = j < 4 ? s0 : (j < 8 ? s1 : s2);
+        return (uint8_t)(w >> (8 * (j & 3)));
+    };
+    uint8_t sj0 = byteat(j0), sj1 = byteat(j0 + 1);
+    uint8_t sm0 = byteat(j0 + 4), sm1 = byteat(j0 + 5);
+    if (j0 < 4) {
+        A0 = d * (float)(sj0 & 63);  B0 = dmin * (float)(sm0 & 63);
+        A1 = d * (float)(sj1 & 63);  B1 = dmin * (float)(sm1 & 63);
+    } else {
+        A0 = d * (float)((sm0 & 0xF) | ((byteat(j0 - 4) >> 6) << 4));
+        B0 = dmin * (float)((sm0 >> 4) | ((sj0 >> 6) << 4));
+        A1 = d * (float)((sm1 & 0xF) | ((byteat(j0 - 3) >> 6) << 4));
+        B1 = dmin * (float)((sm1 >> 4) | ((sj1 >> 6) << 4));
+    }
+}
+
+TEZLLM_DEV __forceinline__ void mmvq_q4k_scales_from(const uint32_t* s, int j0,
+                                                     float d, float dmin,
+                                                     float& A0, float& B0,
+                                                     float& A1, float& B1) {
+    auto byteat = [&](int j) -> uint8_t {
+        return (uint8_t)(s[j >> 2] >> (8 * (j & 3)));
+    };
+    // Branchless: the j0<4 / j0>=4 cases differ only in how the 6-bit
+    // scale is assembled from two bytes; select instead of branching so
+    // all lanes in the warp execute the same instruction stream.
+    uint8_t sj0 = byteat(j0), sj1 = byteat(j0 + 1);
+    uint8_t sm0 = byteat(j0 + 4), sm1 = byteat(j0 + 5);
+    int hi = (j0 >= 4) ? 1 : 0;
+    int lo0 = sj0 & 63, lo1 = sj1 & 63;
+    int hi0 = (sm0 & 0xF) | ((byteat(max(j0 - 4, 0)) >> 6) << 4);
+    int hi1 = (sm1 & 0xF) | ((byteat(max(j0 - 3, 0)) >> 6) << 4);
+    int blo0 = sm0 & 63, blo1 = sm1 & 63;
+    int bhi0 = (sm0 >> 4) | ((sj0 >> 6) << 4);
+    int bhi1 = (sm1 >> 4) | ((sj1 >> 6) << 4);
+    A0 = d * (float)(hi ? hi0 : lo0);
+    B0 = dmin * (float)(hi ? bhi0 : blo0);
+    A1 = d * (float)(hi ? hi1 : lo1);
+    B1 = dmin * (float)(hi ? bhi1 : blo1);
+}
+
+// Sum of the four signed bytes packed in a uint32 (bias-dot replacement:
+// the -B term needs sum(x) over the same 4 activation values, computed
+// once during staging instead of spending a v_dot4 per superblock).
+TEZLLM_DEV __forceinline__ int mmvq_bytesum(uint32_t w) {
+    return (int)(int8_t)w + (int)(int8_t)(w >> 8) + (int)(int8_t)(w >> 16) +
+           (int)(int8_t)(w >> 24);
+}
+
+__global__ void gemv_q4k_mmvq_kernel(const uint8_t* __restrict__ W,
+                                     const int8_t* __restrict__ qx,
+                                     const float* __restrict__ xs,
+                                     float* __restrict__ y,
+                                     int rows, long long row_bytes,
+                                     int n_blocks) {
+    extern __shared__ unsigned char mmvq_smem[];
+    int8_t* sqx = (int8_t*)mmvq_smem;
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    // Stage the quantized activation in shared memory: every warp reads the
+    // same x, so global x traffic happens once per block, not per warp.
+    int cols = n_blocks * 256;
+    float* sxs = (float*)(mmvq_smem + cols);
+    int32_t* sqsum = (int32_t*)(mmvq_smem + cols + (size_t)(cols >> 5) * sizeof(float));
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    for (int i = threadIdx.x; i < (cols >> 2); i += blockDim.x)
+        sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
+    __syncthreads();
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    int m = lane;
+    int g = m >> 3;
+    int b4 = (m & 7) << 2;
+    int j0 = g << 1;
+    float acc0 = 0.f, acc1 = 0.f;
+    int sb = 0;
+    // Pipelined pair loop: load both superblocks' data first, then compute.
+    for (; sb + 1 < n_blocks; sb += 2) {
+        const uint8_t* blk0 = wrow + (long long)sb * 144;
+        const uint8_t* blk1 = blk0 + 144;
+        uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk0 + 16 + (m << 2));
+        uint32_t u1 = *reinterpret_cast<const uint32_t*>(blk1 + 16 + (m << 2));
+        uint32_t hd0 = *reinterpret_cast<const uint32_t*>(blk0);
+        uint32_t hd1 = *reinterpret_cast<const uint32_t*>(blk1);
+        uint32_t s0[3], s1[3];
+        s0[0] = *reinterpret_cast<const uint32_t*>(blk0 + 4);
+        s0[1] = *reinterpret_cast<const uint32_t*>(blk0 + 8);
+        s0[2] = *reinterpret_cast<const uint32_t*>(blk0 + 12);
+        s1[0] = *reinterpret_cast<const uint32_t*>(blk1 + 4);
+        s1[1] = *reinterpret_cast<const uint32_t*>(blk1 + 8);
+        s1[2] = *reinterpret_cast<const uint32_t*>(blk1 + 12);
+        int r0 = sb * 256 + (g << 6) + b4;
+        int r1 = r0 + 256;
+        uint32_t xq00 = *(const uint32_t*)(sqx + r0);
+        uint32_t xq01 = *(const uint32_t*)(sqx + r0 + 32);
+        uint32_t xq10 = *(const uint32_t*)(sqx + r1);
+        uint32_t xq11 = *(const uint32_t*)(sqx + r1 + 32);
+        float A00, B00, A01, B01, A10, B10, A11, B11;
+        mmvq_q4k_scales_from(s0, j0, fp16_to_fp32((uint16_t)(hd0 & 0xFFFF)),
+                             fp16_to_fp32((uint16_t)(hd0 >> 16)), A00, B00, A01, B01);
+        mmvq_q4k_scales_from(s1, j0, fp16_to_fp32((uint16_t)(hd1 & 0xFFFF)),
+                             fp16_to_fp32((uint16_t)(hd1 >> 16)), A10, B10, A11, B11);
+        acc0 = fmaf((float)mmvq_sudot4((int)(u0 & 0x0F0F0F0Fu), (int)xq00), A00 * sxs[r0 >> 5], acc0);
+        acc0 = fmaf((float)mmvq_sudot4((int)((u0 >> 4) & 0x0F0F0F0Fu), (int)xq01), A01 * sxs[(r0 + 32) >> 5], acc0);
+        acc0 = fmaf((float)sqsum[r0 >> 2], -B00 * sxs[r0 >> 5], acc0);
+        acc0 = fmaf((float)sqsum[(r0 + 32) >> 2], -B01 * sxs[(r0 + 32) >> 5], acc0);
+        acc1 = fmaf((float)mmvq_sudot4((int)(u1 & 0x0F0F0F0Fu), (int)xq10), A10 * sxs[r1 >> 5], acc1);
+        acc1 = fmaf((float)mmvq_sudot4((int)((u1 >> 4) & 0x0F0F0F0Fu), (int)xq11), A11 * sxs[(r1 + 32) >> 5], acc1);
+        acc1 = fmaf((float)sqsum[r1 >> 2], -B10 * sxs[r1 >> 5], acc1);
+        acc1 = fmaf((float)sqsum[(r1 + 32) >> 2], -B11 * sxs[(r1 + 32) >> 5], acc1);
+    }
+    for (; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 144;
+        uint32_t u = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
+        uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+        uint32_t s[3];
+        s[0] = *reinterpret_cast<const uint32_t*>(blk + 4);
+        s[1] = *reinterpret_cast<const uint32_t*>(blk + 8);
+        s[2] = *reinterpret_cast<const uint32_t*>(blk + 12);
+        float A0, B0, A1, B1;
+        mmvq_q4k_scales_from(s, j0, fp16_to_fp32((uint16_t)(hd & 0xFFFF)),
+                             fp16_to_fp32((uint16_t)(hd >> 16)), A0, B0, A1, B1);
+        int r = sb * 256 + (g << 6) + b4;
+        uint32_t xq0 = *(const uint32_t*)(sqx + r);
+        uint32_t xq1 = *(const uint32_t*)(sqx + r + 32);
+        acc0 = fmaf((float)mmvq_sudot4((int)(u & 0x0F0F0F0Fu), (int)xq0), A0 * sxs[r >> 5], acc0);
+        acc0 = fmaf((float)mmvq_sudot4((int)((u >> 4) & 0x0F0F0F0Fu), (int)xq1), A1 * sxs[(r + 32) >> 5], acc0);
+        acc0 = fmaf((float)sqsum[r >> 2], -B0 * sxs[r >> 5], acc0);
+        acc0 = fmaf((float)sqsum[(r + 32) >> 2], -B1 * sxs[(r + 32) >> 5], acc0);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
+        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
+    }
+    if (lane == 0) y[warp] = acc0 + acc1;
+}
+
+// ---------------------------------------------------------------------------
+// MMVQ-style Q6_K GEMV (T-019, second dtype): same 256-thread warp-per-row
+// layout and shared-memory x staging as the Q4_K MMVQ kernel, but the 6-bit
+// values are packed into bytes (low 4 bits from ql, high 2 bits from qh)
+// and dotted with sudot4, with the -32 bias folded in via a second dot
+// against 0xE0E0E0E0 (signed -32 per byte). One scale per 16 values.
+// ---------------------------------------------------------------------------
+__global__ void gemv_q6k_mmvq_kernel(const uint8_t* __restrict__ W,
+                                     const int8_t* __restrict__ qx,
+                                     const float* __restrict__ xs,
+                                     float* __restrict__ y,
+                                     int rows, long long row_bytes,
+                                     int n_blocks) {
+    extern __shared__ unsigned char mmvq_q6k_smem[];
+    int8_t* sqx = (int8_t*)mmvq_q6k_smem;
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    int cols = n_blocks * 256;
+    float* sxs = (float*)(mmvq_q6k_smem + cols);
+    int32_t* sqsum = (int32_t*)(mmvq_q6k_smem + cols + (size_t)(cols >> 5) * sizeof(float));
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    for (int i = threadIdx.x; i < (cols >> 2); i += blockDim.x)
+        sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
+    __syncthreads();
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    float acc0 = 0.f, acc1 = 0.f;
+    int sb = 0;
+    // Pipelined pair loop: load both superblocks' data first, then compute.
+    for (; sb + 1 < n_blocks; sb += 2) {
+        const uint8_t* blk0 = wrow + (long long)sb * 210;
+        const uint8_t* blk1 = blk0 + 210;
+        float d0 = fp16_to_fp32(*(const uint16_t*)(blk0 + 208));
+        float d1 = fp16_to_fp32(*(const uint16_t*)(blk1 + 208));
+        uint32_t qlb0[2], qlb1[2];
+        uint32_t qhb0[2], qhb1[2];
+        uint8_t sc0[2], sc1[2];
+        uint32_t xq0[2], xq1[2];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int s = p * 8 + (lane >> 2);
+            int v = s * 16 + (lane & 3) * 4;
+            qlb0[p] = *(const uint32_t*)(blk0 + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
+            qhb0[p] = *(const uint32_t*)(blk0 + 128 + (v >> 7) * 32 + (v & 31));
+            sc0[p] = *(const uint8_t*)(blk0 + 192 + s);
+            xq0[p] = *(const uint32_t*)(sqx + sb * 256 + v);
+            qlb1[p] = *(const uint32_t*)(blk1 + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
+            qhb1[p] = *(const uint32_t*)(blk1 + 128 + (v >> 7) * 32 + (v & 31));
+            sc1[p] = *(const uint8_t*)(blk1 + 192 + s);
+            xq1[p] = *(const uint32_t*)(sqx + (sb + 1) * 256 + v);
+        }
+        float& acc_lo = acc0;
+        float& acc_hi = acc1;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int s = p * 8 + (lane >> 2);
+            int v = s * 16 + (lane & 3) * 4;
+            // Pack 4 values into a uint32 byte-wise.
+            uint32_t packed = 0;
+            int sh = 2 * ((v >> 5) & 3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t qlb = (qlb0[p] >> (8 * j)) & 0xFFu;
+                uint32_t low = ((v >> 5) & 3) < 2 ? (qlb & 0xFu) : (qlb >> 4);
+                uint32_t high = ((qhb0[p] >> (8 * j)) >> sh) & 3u;
+                packed |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
+            }
+            float P0 = d0 * (float)(int8_t)sc0[p] * sxs[(sb * 256 + v) >> 5];
+            acc_lo = fmaf((float)mmvq_sudot4((int)packed, (int)xq0[p]), P0, acc_lo);
+            acc_lo = fmaf((float)sqsum[(sb * 256 + v) >> 2], -32.f * P0, acc_lo);
+            uint32_t packed1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t qlb = (qlb1[p] >> (8 * j)) & 0xFFu;
+                uint32_t low = ((v >> 5) & 3) < 2 ? (qlb & 0xFu) : (qlb >> 4);
+                uint32_t high = ((qhb1[p] >> (8 * j)) >> sh) & 3u;
+                packed1 |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
+            }
+            float P1 = d1 * (float)(int8_t)sc1[p] * sxs[((sb + 1) * 256 + v) >> 5];
+            acc_hi = fmaf((float)mmvq_sudot4((int)packed1, (int)xq1[p]), P1, acc_hi);
+            acc_hi = fmaf((float)sqsum[((sb + 1) * 256 + v) >> 2], -32.f * P1, acc_hi);
+        }
+    }
+    for (; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 210;
+        float d = fp16_to_fp32(*(const uint16_t*)(blk + 208));
+        float acc = 0.f;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int s = p * 8 + (lane >> 2);
+            int v = s * 16 + (lane & 3) * 4;
+            uint32_t qlb0 = *(const uint32_t*)(blk + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
+            uint32_t qhb = *(const uint32_t*)(blk + 128 + (v >> 7) * 32 + (v & 31));
+            uint8_t sc = *(const uint8_t*)(blk + 192 + s);
+            uint32_t xq = *(const uint32_t*)(sqx + sb * 256 + v);
+            uint32_t packed = 0;
+            int sh = 2 * ((v >> 5) & 3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t qlb = (qlb0 >> (8 * j)) & 0xFFu;
+                uint32_t low = ((v >> 5) & 3) < 2 ? (qlb & 0xFu) : (qlb >> 4);
+                uint32_t high = ((qhb >> (8 * j)) >> sh) & 3u;
+                packed |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
+            }
+            float P = d * (float)(int8_t)sc * sxs[(sb * 256 + v) >> 5];
+            acc = fmaf((float)mmvq_sudot4((int)packed, (int)xq), P, acc);
+            acc = fmaf((float)sqsum[(sb * 256 + v) >> 2], -32.f * P, acc);
+        }
+        acc0 += acc;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
+        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
+    }
+    if (lane == 0) y[warp] = acc0 + acc1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,9 +1572,11 @@ static inline int launch_ok() {
 }
 
 static float* splitk_partials_buf = nullptr;
+static size_t splitk_cap = 0;
 
 static int32_t launch_splitk(const uint8_t* w, int mode, int rows, int cols,
-                             const float* x, float* y, long long row_bytes) {
+                             const float* x, float* y, long long row_bytes,
+                             hipStream_t stream) {
     int n_chunks;
     if (mode == MODE_Q8_0 || mode == MODE_F32) {
         if ((cols & 127) != 0) return -1;
@@ -1313,7 +1601,6 @@ static int32_t launch_splitk(const uint8_t* w, int mode, int rows, int cols,
     if (splits > 8) splits = 8;
     if (splits > n_chunks) splits = n_chunks;
     if (splits < 2) return -1;
-    static size_t splitk_cap = 0;
     size_t need = (size_t)rows * (size_t)splits * sizeof(float);
     if (need > splitk_cap) {
         if (splitk_partials_buf) hipFree(splitk_partials_buf);
@@ -1323,14 +1610,14 @@ static int32_t launch_splitk(const uint8_t* w, int mode, int rows, int cols,
     }
     dim3 grid((unsigned)((rows * splits + 7) / 8)), block(256);
     switch (mode) {
-        case MODE_Q8_0: gemv_splitk_kernel<MODE_Q8_0><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_Q4_K: gemv_splitk_kernel<MODE_Q4_K><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_Q5_K: gemv_splitk_kernel<MODE_Q5_K><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_Q6_K: gemv_splitk_kernel<MODE_Q6_K><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_F32:  gemv_splitk_kernel<MODE_F32><<<grid, block>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q8_0: gemv_splitk_kernel<MODE_Q8_0><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q4_K: gemv_splitk_kernel<MODE_Q4_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q5_K: gemv_splitk_kernel<MODE_Q5_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q6_K: gemv_splitk_kernel<MODE_Q6_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_F32:  gemv_splitk_kernel<MODE_F32><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
         default: return -1;
     }
-    gemv_splitk_reduce_kernel<<<dim3((unsigned)rows), dim3(32)>>>(
+    gemv_splitk_reduce_kernel<<<dim3((unsigned)rows), dim3(32), 0, stream>>>(
         splitk_partials_buf, y, rows, splits);
     return launch_ok();
 }
@@ -1340,9 +1627,10 @@ static int32_t launch_splitk(const uint8_t* w, int mode, int rows, int cols,
 // ---------------------------------------------------------------------------
 template <int MODE>
 __global__ void embed_kernel(const uint8_t* __restrict__ table,
-                             int token, int cols, long long row_bytes,
+                             const uint32_t* token_ptr, int cols, long long row_bytes,
                              float* __restrict__ out) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    int token = (int)*token_ptr;    int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < cols) {
         out[i] = dequant_at<MODE>(table + (long long)token * row_bytes, i);
     }
@@ -1352,23 +1640,25 @@ __global__ void embed_kernel(const uint8_t* __restrict__ table,
 // RMSNorm over rows: y[r, 0..n) = x[r, 0..n) * rsqrt(mean(x^2)+eps) * w
 // ---------------------------------------------------------------------------
 __global__ void rmsnorm_kernel(const float* __restrict__ x,
+                               const float* __restrict__ addend,
                                const float* __restrict__ w,
                                float* __restrict__ y,
                                int n_cols, long long x_stride, long long y_stride,
                                float eps) {
     int row = blockIdx.x;
     const float* xr = x + (long long)row * x_stride;
+    const float* ar = addend ? addend + (long long)row * x_stride : nullptr;
     float* yr = y + (long long)row * y_stride;
     float acc = 0.f;
     for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
-        float v = xr[i];
+        float v = xr[i] + (ar ? ar[i] : 0.f);
         acc += v * v;
     }
     __shared__ float red[256];
     float ss = wave_block_sum<256>(acc, red);
     float scale = rsqrtf(ss / (float)n_cols + eps);
     for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
-        yr[i] = xr[i] * scale * w[i];
+        yr[i] = (xr[i] + (ar ? ar[i] : 0.f)) * scale * w[i];
     }
 }
 
@@ -1628,8 +1918,9 @@ __global__ void swiglu_multi_kernel(const float* __restrict__ gu,
 // x is [n_heads, head_dim]; rotates pairs (i, i + head_dim/2) at position pos.
 // ---------------------------------------------------------------------------
 __global__ void rope_kernel(float* __restrict__ x,
-                            int n_heads, int head_dim, int pos, float theta) {
-    int head = blockIdx.x;
+                            int n_heads, int head_dim, const int* pos_ptr, float theta) {
+
+    int pos = *pos_ptr;    int head = blockIdx.x;
     if (head >= n_heads) return;
     int half = head_dim >> 1;
     int i = threadIdx.x;
@@ -1649,8 +1940,9 @@ __global__ void rope_kernel(float* __restrict__ x,
 // ---------------------------------------------------------------------------
 __global__ void cache_write_kernel(float* __restrict__ cache,
                                    const float* __restrict__ src,
-                                   int pos, int n, long long row_stride) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+                                   const int* pos_ptr, int n, long long row_stride) {
+
+    int pos = *pos_ptr;    int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) cache[(long long)pos * row_stride + i] = src[i];
 }
 
@@ -1677,8 +1969,9 @@ TEZLLM_DEV __forceinline__ uint16_t fp32_to_fp16(float f) {
 
 __global__ void cache_write_fp16_kernel(uint16_t* __restrict__ cache,
                                         const float* __restrict__ src,
-                                        int pos, int n, long long row_stride) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+                                        const int* pos_ptr, int n, long long row_stride) {
+
+    int pos = *pos_ptr;    int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) cache[(long long)pos * row_stride + i] = fp32_to_fp16(src[i]);
 }
 
@@ -1712,7 +2005,8 @@ __global__ void attn_kernel_fp16(const float* __restrict__ q,
                                  const uint16_t* __restrict__ v_cache,
                                  float* __restrict__ out,
                                  int n_heads_q, int n_heads_kv, int head_dim,
-                                 int pos, float scale, long long kv_row_stride) {
+                                 const int* pos_ptr, float scale, long long kv_row_stride) {
+    int pos = *pos_ptr;
     int h = blockIdx.x;
     if (h >= n_heads_q) return;
     int t = threadIdx.x;
@@ -1746,9 +2040,13 @@ __global__ void attn_partial_kernel_fp16(const float* __restrict__ q,
                                          float* __restrict__ partial,
                                          float* __restrict__ ml,
                                          int n_heads_q, int n_heads_kv,
-                                         int head_dim, int pos, float scale,
-                                         long long kv_row_stride, int n_tiles,
-                                         int chunk) {
+                                         int head_dim, const int* pos_ptr, float scale,
+                                          long long kv_row_stride) {
+    // Fixed 32 tiles: chunk derives from pos so one HIP graph serves
+    // every position (chunk <= 256 for ctx <= 8192).
+    int pos = *pos_ptr;
+    int n_tiles = 32;
+    int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
     int lane = threadIdx.x;
     int tile = blockIdx.x % n_tiles;
     int h = blockIdx.x / n_tiles;
@@ -1887,7 +2185,8 @@ __global__ void attn_kernel(const float* __restrict__ q,
                             const float* __restrict__ v_cache,
                             float* __restrict__ out,
                             int n_heads_q, int n_heads_kv, int head_dim,
-                            int pos, float scale, long long kv_row_stride) {
+                            const int* pos_ptr, float scale, long long kv_row_stride) {
+    int pos = *pos_ptr;
     int h = blockIdx.x;
     if (h >= n_heads_q) return;
     int t = threadIdx.x;                       // dimension index (0..255)
@@ -1934,9 +2233,12 @@ __global__ void attn_partial_kernel(const float* __restrict__ q,
                                     float* __restrict__ partial,
                                     float* __restrict__ ml,
                                     int n_heads_q, int n_heads_kv,
-                                    int head_dim, int pos, float scale,
-                                    long long kv_row_stride, int n_tiles,
-                                    int chunk) {
+                                    int head_dim, const int* pos_ptr, float scale,
+                                     long long kv_row_stride) {
+    // Fixed 32 tiles (see attn_partial_kernel_fp16).
+    int pos = *pos_ptr;
+    int n_tiles = 32;
+    int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
     int lane = threadIdx.x;
     int tile = blockIdx.x % n_tiles;
     int h = blockIdx.x / n_tiles;
@@ -2150,8 +2452,97 @@ int32_t tezllm_gemv_q8_0_silu(const void* w, int32_t rows, int32_t cols,
     return launch_ok();
 }
 
+// MMVQ-style Q4_K GEMV (T-019): quantize x to int8 once, then run the
+// 8-warp-per-row sudot4 kernel. Returns -1 for any unsupported shape so
+// the Rust wrapper can fall back to tezllm_gemv.
+static int8_t* mmvq_qx_buf = nullptr;
+static float* mmvq_xs_buf = nullptr;
+static int mmvq_cap = 0;
+
+// Allocate the lazily-grown scratch buffers (MMVQ activation buffers and
+// split-K partials) up front, so HIP graph capture never hits a hipMalloc
+// (illegal during capture). Sizes cover the widest GEMV in the model.
+int32_t tezllm_prealloc(int32_t max_cols, int32_t max_rows) {
+    if (max_cols > mmvq_cap) {
+        if (mmvq_qx_buf) hipFree(mmvq_qx_buf);
+        if (mmvq_xs_buf) hipFree(mmvq_xs_buf);
+        if (hipMalloc(&mmvq_qx_buf, (size_t)max_cols) != 0) return -1;
+        if (hipMalloc(&mmvq_xs_buf, (size_t)(max_cols >> 5) * sizeof(float)) != 0) return -1;
+        mmvq_cap = max_cols;
+    }
+    size_t need = (size_t)(max_rows > 8192 ? max_rows * 2 : max_rows * 8) * sizeof(float);
+    if (need > splitk_cap) {
+        if (splitk_partials_buf) hipFree(splitk_partials_buf);
+        splitk_partials_buf = nullptr;
+        if (hipMalloc(&splitk_partials_buf, need) != 0) return -1;
+        splitk_cap = need;
+    }
+    return 0;
+}
+
+// Quantize x to int8 (per-32 max-abs scale) into caller-provided buffers.
+// Used by the shared-quantization path: one quantization serves several
+// GEMVs over the same input (q/k/v, gate/up).
+int32_t tezllm_quantize_x8(const float* x, int8_t* qx, float* xs, int32_t cols,
+                           hipStream_t stream) {
+    if ((cols & 31) != 0 || cols <= 0) return -1;
+    quantize_x8_mmvq_kernel<<<dim3((unsigned)(cols >> 5)), dim3(32), 0, stream>>>(
+        x, qx, xs, cols);
+    return launch_ok();
+}
+
+// MMVQ GEMV over an already-quantized x (see tezllm_quantize_x8).
+int32_t tezllm_gemv_mmvq_preq(const void* w, int32_t dtype, int32_t rows, int32_t cols,
+                              const int8_t* qx, const float* xs, float* y,
+                              hipStream_t stream) {
+    int mode;
+    if (mode_of(dtype, &mode) < 0 || (mode != MODE_Q4_K && mode != MODE_Q6_K)) return -1;
+    if ((cols & 255) != 0 || rows <= 0) return -1;
+    long long rb = row_bytes_of(dtype, cols);
+    if (rb < 0) return -1;
+    size_t smem_bytes = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
+                        (size_t)(cols >> 2) * sizeof(int32_t);
+    // Block size is a tuning knob (TEZLLM_MMVQ_BLOCK, default 512):
+    // one warp per row, so grid = ceil(rows / warps_per_block).
+    static int threads = 0;
+    if (threads == 0) {
+        const char* e = getenv("TEZLLM_MMVQ_BLOCK");
+        int t = e ? atoi(e) : 512;
+        threads = (t == 128 || t == 256 || t == 512 || t == 1024) ? t : 512;
+    }
+    dim3 grid((unsigned)((rows + (threads >> 5) - 1) / (threads >> 5)));
+    dim3 block((unsigned)threads);
+    if (mode == MODE_Q6_K) {
+        gemv_q6k_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
+            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+    } else {
+        gemv_q4k_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
+            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+    }
+    return launch_ok();
+}
+
+int32_t tezllm_gemv_mmvq(const void* w, int32_t dtype, int32_t rows, int32_t cols,
+                         const float* x, float* y, hipStream_t stream) {
+    int mode;
+    if (mode_of(dtype, &mode) < 0 || (mode != MODE_Q4_K && mode != MODE_Q6_K)) return -1;
+    if ((cols & 255) != 0 || rows <= 0) return -1;
+    long long rb = row_bytes_of(dtype, cols);
+    if (rb < 0) return -1;
+    if (cols > mmvq_cap) {
+        if (mmvq_qx_buf) hipFree(mmvq_qx_buf);
+        if (mmvq_xs_buf) hipFree(mmvq_xs_buf);
+        if (hipMalloc(&mmvq_qx_buf, (size_t)cols) != 0) return -1;
+        if (hipMalloc(&mmvq_xs_buf, (size_t)(cols >> 5) * sizeof(float)) != 0) return -1;
+        mmvq_cap = cols;
+    }
+    int32_t rc = tezllm_quantize_x8(x, mmvq_qx_buf, mmvq_xs_buf, cols, stream);
+    if (rc != 0) return rc;
+    return tezllm_gemv_mmvq_preq(w, dtype, rows, cols, mmvq_qx_buf, mmvq_xs_buf, y, stream);
+}
+
 int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
-                    const float* x, float* y) {
+                    const float* x, float* y, hipStream_t stream) {
     long long rb = row_bytes_of(dtype, cols);
     if (rb < 0) return -(int32_t)dtype;  // unsupported dtype
     int mode;
@@ -2166,7 +2557,7 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     // the regular warp kernels when the shape does not qualify.
     if ((mode == MODE_Q8_0 || mode == MODE_F32 || mode == MODE_Q4_K ||
          mode == MODE_Q5_K || mode == MODE_Q6_K) && rows <= 2048) {
-        int32_t sk = launch_splitk((const uint8_t*)w, mode, rows, cols, x, y, rb);
+        int32_t sk = launch_splitk((const uint8_t*)w, mode, rows, cols, x, y, rb, stream);
         if (sk == 0) return 0;
         if (sk > 0) return sk;  // launch error: propagate
     }
@@ -2175,7 +2566,7 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     // Needs cols % 128 == 0; otherwise fall through to the generic kernel.
     if (mode == MODE_Q8_0 && (cols % 128) == 0) {
         dim3 wgrid((unsigned)((rows + 7) / 8)), wblock(256);
-        gemv_q8_0_warp_kernel<<<wgrid, wblock>>>(
+        gemv_q8_0_warp_kernel<<<wgrid, wblock, 0, stream>>>(
             (const uint8_t*)w, x, y, rows, rb, cols);
         return launch_ok();
     }
@@ -2191,15 +2582,15 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
         if (warp) {
             dim3 wgrid((unsigned)((rows + 7) / 8)), wblock(256);
             if (mode == MODE_Q4_K) {
-                gemv_q4k_warp_kernel<<<wgrid, wblock>>>(
+                gemv_q4k_warp_kernel<<<wgrid, wblock, 0, stream>>>(
                     (const uint8_t*)w, x, y, rows, rb, n_blocks);
             } else {
-                gemv_q6k_warp_kernel<<<wgrid, wblock>>>(
+                gemv_q6k_warp_kernel<<<wgrid, wblock, 0, stream>>>(
                     (const uint8_t*)w, x, y, rows, rb, n_blocks);
             }
         } else {
             size_t vsmem = (size_t)n_blocks * 16 * sizeof(float) + 256 * sizeof(float);
-            gemv_q6k_kernel<<<dim3((unsigned)rows), dim3(256), vsmem>>>(
+            gemv_q6k_kernel<<<dim3((unsigned)rows), dim3(256), vsmem, stream>>>(
                 (const uint8_t*)w, x, y, rows, cols, rb, n_blocks);
         }
         return launch_ok();
@@ -2286,32 +2677,33 @@ int32_t tezllm_gemv_multi(const GemvMultiDesc* descs, const int* row_cum,
     return launch_ok();
 }
 
-int32_t tezllm_embed(const void* table, int32_t dtype, int32_t token,
-                     int32_t cols, float* out) {
+int32_t tezllm_embed(const void* table, int32_t dtype, const uint32_t* token_ptr,
+                     int32_t cols, float* out, hipStream_t stream) {
     long long rb = row_bytes_of(dtype, cols);
     if (rb < 0) return -(int32_t)dtype;
     int mode;
     if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
     dim3 grid((unsigned)((cols + 255) / 256)), block(256);
     switch (mode) {
-        case MODE_F32:  embed_kernel<MODE_F32><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_F16:  embed_kernel<MODE_F16><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_BF16: embed_kernel<MODE_BF16><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_Q4_0: embed_kernel<MODE_Q4_0><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_Q8_0: embed_kernel<MODE_Q8_0><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_Q4_K: embed_kernel<MODE_Q4_K><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_Q6_K: embed_kernel<MODE_Q6_K><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_Q5_K: embed_kernel<MODE_Q5_K><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
-        case MODE_IQ4_NL: embed_kernel<MODE_IQ4_NL><<<grid, block>>>((const uint8_t*)table, token, cols, rb, out); break;
+        case MODE_F32:  embed_kernel<MODE_F32><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_F16:  embed_kernel<MODE_F16><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_BF16: embed_kernel<MODE_BF16><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_Q4_0: embed_kernel<MODE_Q4_0><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_Q8_0: embed_kernel<MODE_Q8_0><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_Q4_K: embed_kernel<MODE_Q4_K><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_Q6_K: embed_kernel<MODE_Q6_K><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_Q5_K: embed_kernel<MODE_Q5_K><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
+        case MODE_IQ4_NL: embed_kernel<MODE_IQ4_NL><<<grid, block, 0, stream>>>((const uint8_t*)table, token_ptr, cols, rb, out); break;
     }
     return launch_ok();
 }
 
-int32_t tezllm_rmsnorm(const float* x, const float* w, float* y,
+int32_t tezllm_rmsnorm(const float* x, const float* addend, const float* w, float* y,
                        int32_t n_rows, int32_t n_cols,
-                       int64_t x_stride, int64_t y_stride, float eps) {
+                       int64_t x_stride, int64_t y_stride, float eps,
+                       hipStream_t stream) {
     dim3 grid((unsigned)n_rows), block(256);
-    rmsnorm_kernel<<<grid, block>>>(x, w, y, n_cols, x_stride, y_stride, eps);
+    rmsnorm_kernel<<<grid, block, 0, stream>>>(x, addend, w, y, n_cols, x_stride, y_stride, eps);
     return launch_ok();
 }
 
@@ -2322,15 +2714,17 @@ int32_t tezllm_moe_reduce(const float* dn, const float* w, float* out,
     return launch_ok();
 }
 
-int32_t tezllm_add(const float* a, const float* b, float* c, int32_t n) {
+int32_t tezllm_add(const float* a, const float* b, float* c, int32_t n,
+                   hipStream_t stream) {
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
-    add_kernel<<<grid, block>>>(a, b, c, n);
+    add_kernel<<<grid, block, 0, stream>>>(a, b, c, n);
     return launch_ok();
 }
 
-int32_t tezllm_swiglu(const float* gate, const float* up, float* out, int32_t n) {
+int32_t tezllm_swiglu(const float* gate, const float* up, float* out, int32_t n,
+                      hipStream_t stream) {
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
-    swiglu_kernel<<<grid, block>>>(gate, up, out, n);
+    swiglu_kernel<<<grid, block, 0, stream>>>(gate, up, out, n);
     return launch_ok();
 }
 
@@ -2370,97 +2764,71 @@ int32_t tezllm_hc_gated_mean(const float* xn, const float* gate, float* mixed,
 }
 
 int32_t tezllm_rope(float* x, int32_t n_heads, int32_t head_dim,
-                    int32_t pos, float theta) {
+                    const int* pos_ptr, float theta, hipStream_t stream) {
     dim3 grid((unsigned)n_heads), block((unsigned)(head_dim / 2));
-    rope_kernel<<<grid, block>>>(x, n_heads, head_dim, pos, theta);
+    rope_kernel<<<grid, block, 0, stream>>>(x, n_heads, head_dim, pos_ptr, theta);
     return launch_ok();
 }
 
-int32_t tezllm_cache_write(float* cache, const float* src, int32_t pos,
-                           int32_t n, int64_t row_stride) {
+int32_t tezllm_cache_write(float* cache, const float* src, const int* pos_ptr,
+                           int32_t n, int64_t row_stride, hipStream_t stream) {
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
-    cache_write_kernel<<<grid, block>>>(cache, src, pos, n, row_stride);
+    cache_write_kernel<<<grid, block, 0, stream>>>(cache, src, pos_ptr, n, row_stride);
     return launch_ok();
 }
 
-int32_t tezllm_cache_write_fp16(uint16_t* cache, const float* src, int32_t pos,
-                                int32_t n, int64_t row_stride) {
+int32_t tezllm_cache_write_fp16(uint16_t* cache, const float* src, const int* pos_ptr,
+                                int32_t n, int64_t row_stride, hipStream_t stream) {
     dim3 grid((unsigned)((n + 255) / 256)), block(256);
-    cache_write_fp16_kernel<<<grid, block>>>(cache, src, pos, n, row_stride);
+    cache_write_fp16_kernel<<<grid, block, 0, stream>>>(cache, src, pos_ptr, n, row_stride);
     return launch_ok();
 }
 
 int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
                     float* out, float* partial, float* ml,
                     int32_t n_heads_q, int32_t n_heads_kv,
-                    int32_t head_dim, int32_t pos, float scale,
-                    int64_t kv_row_stride) {
-    // Short contexts: the single-launch block kernel is cheaper than two
-    // launches. Longer contexts: split-K (see attn_partial_kernel) — the
-    // block kernel's per-position __syncthreads made decode slow down
-    // linearly with context length.
-    if (head_dim > 256 || pos + 1 <= 32) {
+                    int32_t head_dim, const int* pos_ptr, float scale,
+                    int64_t kv_row_stride, hipStream_t stream) {
+    // head_dim > 256: the partial kernel's generic path is not worth it;
+    // the block kernel handles any head_dim. Everything else uses the
+    // fixed-32-tile split-K path (chunk derives from pos in-kernel), so
+    // one HIP graph serves every position.
+    if (head_dim > 256) {
         dim3 grid((unsigned)n_heads_q), block(256);
-        attn_kernel<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
-                                     head_dim, pos, scale, kv_row_stride);
+        attn_kernel<<<grid, block, 0, stream>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
+                                                 head_dim, pos_ptr, scale, kv_row_stride);
         return launch_ok();
     }
-    // Target ~16 positions per tile, capped at 32 tiles; the partial
-    // kernel buffers at most 256 scores per warp, so contexts beyond
-    // 32*256 positions fall back to the block kernel.
-    int n_tiles = (pos + 1 + 15) / 16;
-    if (n_tiles > 32) n_tiles = 32;
-    int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
-    // Recompute the tile count from the chunk so the last tile is never
-    // empty (an empty tile would make npos negative in the kernel).
-    n_tiles = (pos + 1 + chunk - 1) / chunk;
-    if (chunk > 256) {
-        dim3 grid((unsigned)n_heads_q), block(256);
-        attn_kernel<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
-                                     head_dim, pos, scale, kv_row_stride);
-        return launch_ok();
-    }
-    attn_partial_kernel<<<dim3((unsigned)n_heads_q * (unsigned)n_tiles), dim3(32)>>>(
-        q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos,
-        scale, kv_row_stride, n_tiles, chunk);
+    attn_partial_kernel<<<dim3((unsigned)n_heads_q * 32u), dim3(32), 0, stream>>>(
+        q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos_ptr,
+        scale, kv_row_stride);
     int32_t rc = launch_ok();
     if (rc != 0) return rc;
-    attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32)>>>(
-        partial, ml, out, n_heads_q, head_dim, n_tiles);
+    attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32), 0, stream>>>(
+        partial, ml, out, n_heads_q, head_dim, 32);
     return launch_ok();
 }
 
 int32_t tezllm_attn_fp16(const float* q, const uint16_t* k_cache,
                          const uint16_t* v_cache, float* out, float* partial,
                          float* ml, int32_t n_heads_q, int32_t n_heads_kv,
-                         int32_t head_dim, int32_t pos, float scale,
-                         int64_t kv_row_stride) {
+                         int32_t head_dim, const int* pos_ptr, float scale,
+                         int64_t kv_row_stride, hipStream_t stream) {
     // Same dispatch as tezllm_attn, with fp16 K/V loads.
-    if (head_dim > 256 || pos + 1 <= 32) {
+    if (head_dim > 256) {
         dim3 grid((unsigned)n_heads_q), block(256);
-        attn_kernel_fp16<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q,
-                                          n_heads_kv, head_dim, pos, scale,
-                                          kv_row_stride);
+        attn_kernel_fp16<<<grid, block, 0, stream>>>(q, k_cache, v_cache, out, n_heads_q,
+                                                     n_heads_kv, head_dim, pos_ptr, scale,
+                                                     kv_row_stride);
         return launch_ok();
     }
-    int n_tiles = (pos + 1 + 15) / 16;
-    if (n_tiles > 32) n_tiles = 32;
-    int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
-    n_tiles = (pos + 1 + chunk - 1) / chunk;
-    if (chunk > 256) {
-        dim3 grid((unsigned)n_heads_q), block(256);
-        attn_kernel_fp16<<<grid, block>>>(q, k_cache, v_cache, out, n_heads_q,
-                                          n_heads_kv, head_dim, pos, scale,
-                                          kv_row_stride);
-        return launch_ok();
-    }
-    attn_partial_kernel_fp16<<<dim3((unsigned)n_heads_q * (unsigned)n_tiles), dim3(32)>>>(
-        q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos,
-        scale, kv_row_stride, n_tiles, chunk);
+    attn_partial_kernel_fp16<<<dim3((unsigned)n_heads_q * 32u), dim3(32), 0, stream>>>(
+        q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos_ptr,
+        scale, kv_row_stride);
     int32_t rc = launch_ok();
     if (rc != 0) return rc;
-    attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32)>>>(
-        partial, ml, out, n_heads_q, head_dim, n_tiles);
+    attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32), 0, stream>>>(
+        partial, ml, out, n_heads_q, head_dim, 32);
     return launch_ok();
 }
 

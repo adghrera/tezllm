@@ -342,20 +342,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   path. **Remaining:** larger chunks (B=16/32) and batched attention for prefill; Qwen4
   prefill still uses the per-token path.
 
-### T-016 · HIP graphs for the decode step
-
-- **Priority:** Medium
-- **Phase:** P4 (tuning)
-- **Added:** 2026-12-27
-- **Summary:** Capture the decode step as one HIP graph replay instead of ~579 launches.
-- **Description:** Per-launch host overhead (~15–20 µs) dominates Qwen4 decode and is visible in
-  Qwen3 too; in-sequence GEMV runs at ~130 GB/s vs the 240–246 GB/s roofline. Capture one decode
-  step with device-side token/position indirection (the graph is re-parameterized by writing
-  the token/pos into device memory, not by re-capturing). Fall back to the launch-per-kernel
-  path when capture fails.
-- **Feature flag:** `TEZLLM_HIP_GRAPHS=1` env var; **default off**. Per-backend only — a capture
-  failure must degrade to the plain launch path, never fail the run.
-
 ### T-017 · fp16 KV cache
 
 - **Priority:** Medium
@@ -404,6 +390,15 @@ Unless told otherwise, work the highest-priority incomplete task first.
   compares per-shape bandwidth against the 240 GB/s roofline before/after.
 - **Feature flag:** `TEZLLM_GEMV_MMVQ=1` env var; **default off** until it beats the
   warp-per-row path on every major shape (Q4_K/Q6_K/Q8_0, large and small rows).
+- **Note (2026-12-27):** *Landed for Q4_K + Q6_K* (warp-per-row, 512-thread blocks,
+  shared-memory x staging, pipelined pair loop, sudot4 dots; bias via shared-memory
+  byte sums; shared quantization across q/k/v and gate/up groups). Q8_0 still
+  pending. Measured async-cold (back-to-back, clocks boosted): gate Q4_K 185 GB/s,
+  down Q6_K 203, lm_head Q6_K 232 (roofline ~240); 96-token decode 52–55 tok/s
+  with `--gemv-mmvq` vs 42–47 baseline. Short of the 60 tok/s bar: Q4_K gate/up
+  caps ~190 GB/s (tried block 128–1024, quad unroll, branchless scales, shuffle
+  broadcast — all neutral/regressed); the remaining gap is GEMV DRAM bandwidth,
+  not launch overhead (HIP graphs, T-016, are neutral).
 
 ### T-014 · Continuous batching for serving throughput
 
