@@ -128,6 +128,27 @@ impl Qwen4Engine {
         Ok(self.forward_token_h(token)?.0)
     }
 
+    /// Batched prefill (flag `TEZLLM_QWEN4_PREFILL_BATCH=1`, default
+    /// off): forward `tokens` in one `forward_batch` pass instead of one
+    /// trunk forward per token. GEMM projections batch across positions
+    /// (weight read amortized), recurrent state is stepped in position
+    /// order, so results match per-token forwarding within GEMM
+    /// rounding. Returns `(logits, res_hc)` per token.
+    fn prefill_batch(&mut self, tokens: &[i32]) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        if self.state.n_tok + tokens.len() > self.ctx_len {
+            return Err(CoreError::CtxOverflow {
+                pos: self.state.n_tok,
+                max: self.ctx_len,
+            });
+        }
+        let mut dump = DumpSink::new();
+        self.fwd.forward_batch(tokens, &mut self.state, &mut dump)
+    }
+
+    fn prefill_batch_enabled(&self) -> bool {
+        std::env::var("TEZLLM_QWEN4_PREFILL_BATCH").is_ok()
+    }
+
     /// Like [`Self::forward_token`], but also returns the trunk's hc
     /// residual state (the `h_nextn` input for the MTP draft block).
     fn forward_token_h(&mut self, token: i32) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -355,12 +376,25 @@ impl Qwen4Engine {
         // prompt token (the draft attends over the whole prompt).
         let mut last_logits = Vec::new();
         let mut last_h = Vec::new();
-        for (pos, &tok) in prompt.iter().enumerate() {
-            let (logits, h) = self.forward_token_h(tok)?;
-            let mut dump = DumpSink::new();
-            self.fwd.forward_nextn(tok as usize, &h, &mut draft, pos, &mut dump)?;
-            last_logits = logits;
-            last_h = h;
+        if self.prefill_batch_enabled() && prompt.len() > 1 {
+            // Batched trunk prefill; the draft cache is still seeded one
+            // nextn forward per prompt token, in position order, from
+            // each token's batched h_nextn.
+            let results = self.prefill_batch(prompt)?;
+            for (pos, ((logits, h), &tok)) in results.into_iter().zip(prompt.iter()).enumerate() {
+                let mut dump = DumpSink::new();
+                self.fwd.forward_nextn(tok as usize, &h, &mut draft, pos, &mut dump)?;
+                last_logits = logits;
+                last_h = h;
+            }
+        } else {
+            for (pos, &tok) in prompt.iter().enumerate() {
+                let (logits, h) = self.forward_token_h(tok)?;
+                let mut dump = DumpSink::new();
+                self.fwd.forward_nextn(tok as usize, &h, &mut draft, pos, &mut dump)?;
+                last_logits = logits;
+                last_h = h;
+            }
         }
         let prefill_secs = t_prefill.elapsed().as_secs_f64();
         let mut out: Vec<i32> = Vec::new();
@@ -397,8 +431,14 @@ impl Qwen4Engine {
         self.reset_state();
         let t_prefill = Instant::now();
         let mut logits = Vec::new();
-        for &tok in prompt {
-            logits = self.forward_token(tok)?;
+        if self.prefill_batch_enabled() && prompt.len() > 1 {
+            // Batched prefill (flag-gated): one forward_batch pass, last
+            // token's logits seed decode. Same recurrent state advance.
+            logits = self.prefill_batch(prompt)?.into_iter().last().unwrap().0;
+        } else {
+            for &tok in prompt {
+                logits = self.forward_token(tok)?;
+            }
         }
         let prefill_secs = t_prefill.elapsed().as_secs_f64();
 
@@ -644,19 +684,40 @@ impl Qwen4ChatSession {
         let t_prefill = Instant::now();
         let mut logits: Option<Vec<f32>> = None;
         let mut new_h: Option<Vec<f32>> = None;
-        for (i, &tok) in all[prefix..].iter().enumerate() {
-            if use_mtp {
-                let (l, h) = self.engine.forward_token_h(tok)?;
-                if let Some(draft) = self.draft.as_mut() {
-                    let mut dump = DumpSink::new();
-                    self.engine
-                        .fwd
-                        .forward_nextn(tok as usize, &h, draft, prefix + i, &mut dump)?;
+        let suffix = &all[prefix..];
+        if self.engine.prefill_batch_enabled() && suffix.len() > 1 {
+            // Batched suffix prefill (flag-gated); draft seeding stays
+            // per-token, in position order, from each batched h_nextn.
+            let results = self.engine.prefill_batch(suffix)?;
+            for (i, ((l, h), &tok)) in results.into_iter().zip(suffix.iter()).enumerate() {
+                if use_mtp {
+                    if let Some(draft) = self.draft.as_mut() {
+                        let mut dump = DumpSink::new();
+                        self.engine
+                            .fwd
+                            .forward_nextn(tok as usize, &h, draft, prefix + i, &mut dump)?;
+                    }
+                    logits = Some(l);
+                    new_h = Some(h);
+                } else {
+                    logits = Some(l);
                 }
-                logits = Some(l);
-                new_h = Some(h);
-            } else {
-                logits = Some(self.engine.forward_token(tok)?);
+            }
+        } else {
+            for (i, &tok) in suffix.iter().enumerate() {
+                if use_mtp {
+                    let (l, h) = self.engine.forward_token_h(tok)?;
+                    if let Some(draft) = self.draft.as_mut() {
+                        let mut dump = DumpSink::new();
+                        self.engine
+                            .fwd
+                            .forward_nextn(tok as usize, &h, draft, prefix + i, &mut dump)?;
+                    }
+                    logits = Some(l);
+                    new_h = Some(h);
+                } else {
+                    logits = Some(self.engine.forward_token(tok)?);
+                }
             }
         }
         let prefill_secs = t_prefill.elapsed().as_secs_f64();

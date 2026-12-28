@@ -134,6 +134,12 @@ enum Cmd {
         /// Off by default.
         #[arg(long)]
         qwen4_gemm_fast: bool,
+
+        /// Batched Qwen4 prefill (Qwen4 only): forward prompt/suffix
+        /// chunks of 8 tokens with GEMM instead of per-token GEMVs.
+        /// Same as TEZLLM_QWEN4_PREFILL_BATCH=1. Off by default.
+        #[arg(long)]
+        qwen4_prefill_batch: bool,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -210,6 +216,12 @@ enum Cmd {
         /// TEZLLM_QWEN4_GEMM_FAST=1. Off by default.
         #[arg(long)]
         qwen4_gemm_fast: bool,
+
+        /// Batched Qwen4 prefill (Qwen4 only): forward prompt/suffix
+        /// chunks of 8 tokens with GEMM instead of per-token GEMVs.
+        /// Same as TEZLLM_QWEN4_PREFILL_BATCH=1. Off by default.
+        #[arg(long)]
+        qwen4_prefill_batch: bool,
     },
 }
 
@@ -247,6 +259,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
+            qwen4_prefill_batch,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -262,6 +275,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if qwen4_gemm_fast {
                 std::env::set_var("TEZLLM_QWEN4_GEMM_FAST", "1");
+            }
+            if qwen4_prefill_batch {
+                std::env::set_var("TEZLLM_QWEN4_PREFILL_BATCH", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
@@ -316,6 +332,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
+            qwen4_prefill_batch,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -331,6 +348,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if qwen4_gemm_fast {
                 std::env::set_var("TEZLLM_QWEN4_GEMM_FAST", "1");
+            }
+            if qwen4_prefill_batch {
+                std::env::set_var("TEZLLM_QWEN4_PREFILL_BATCH", "1");
             }
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");

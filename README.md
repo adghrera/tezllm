@@ -81,6 +81,7 @@ the plain per-token path exactly.
 | `TEZLLM_HIP_GRAPHS=1` | `--hip-graphs` | off | HIP graphs (T-016, Qwen3): capture one decode step and replay it per token. Measured neutral (host already enqueues ahead of the GPU). |
 | `TEZLLM_QWEN4_MTP=1` | `--mtp` | off | MTP speculative decoding (T-020, Qwen4 only, greedy only): draft with the built-in `blk.40.nextn` block, verify with the trunk in one batched pass. Still slower than plain Qwen4 decode (~20 vs ~30 tok/s); the draft block loads only when set. |
 | `TEZLLM_QWEN4_GEMM_FAST=1` | `--qwen4-gemm-fast` | off | Fast Qwen4 GEMV/GEMM kernels (T-021, Qwen4 only): shared-memory staged `sudot4` kernels. ~30 tok/s Qwen4 decode vs ~29 without. |
+| `TEZLLM_QWEN4_PREFILL_BATCH=1` | `--qwen4-prefill-batch` | off | Batched Qwen4 prefill (T-022, Qwen4 only): forward prompt/suffix chunks of 8 tokens with GEMM. ~50 vs ~30 tok/s prefill; decode unchanged. |
 | `TEZLLM_SYNC=1` | — | off | Synchronize after every kernel launch (debug aid; kernels are async by default). |
 | `TEZLLM_PROFILE=1` | — | off | Per-phase / per-kernel timing (`TEZLLM_PROFILE_CALLS=1` adds a per-call table). |
 | `TEZLLM_DEVICE=<auto\|gpu\|cpu>` | `--device <D>` | `auto` | Backend selection when `--device` is not given. |
@@ -202,6 +203,7 @@ to its `TEZLLM_*` environment variable (see
 | `--hip-graphs` | off | HIP graphs (T-016, Qwen3). `TEZLLM_HIP_GRAPHS=1`. |
 | `--mtp` | off | MTP speculative decoding (T-020, Qwen4 only, greedy only). `TEZLLM_QWEN4_MTP=1`. |
 | `--qwen4-gemm-fast` | off | Fast Qwen4 GEMV/GEMM kernels (T-021, Qwen4 only). `TEZLLM_QWEN4_GEMM_FAST=1`. |
+| `--qwen4-prefill-batch` | off | Batched Qwen4 prefill (T-022, Qwen4 only). `TEZLLM_QWEN4_PREFILL_BATCH=1`. |
 
 `bench` additionally takes `--prompt <TEXT>` (default `The capital of France is`),
 `--prefill-lens <CSV>` (default `32,128`), `--iters <N>` (default `3`),

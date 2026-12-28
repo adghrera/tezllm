@@ -564,3 +564,48 @@ Unless told otherwise, work the highest-priority incomplete task first.
   optimization. Needs batched prefill (T-015) to amortize weight reads across requests.
 - **Feature flag:** `TEZLLM_BATCH=1` env var; **default off**. Single-request latency paths must
   be unaffected when disabled.
+### T-022 · Batched prefill for Qwen4
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Forward Qwen4 prompt/suffix chunks of 8 tokens with GEMM instead of per-token GEMVs.
+- **Description:** Qwen4 prefill used the per-token path (~30 tok/s, tracking decode). Reuse
+  `forward_batch` (already used for MTP verification) for prefill in `generate_streamed`,
+  `generate_streamed_mtp` (draft cache still seeded per token from each batched `h_nextn`) and
+  `Qwen4ChatSession` suffix forwarding. Recurrent state is stepped in position order, so results
+  match per-token forwarding within GEMM rounding. Gufo reaches ~3,500 tok/s prefill with WMMA
+  GEMMs; chunk 8 is the max of the current warp-per-row GEMM templates, so this is a first step.
+- **Feature flag:** `TEZLLM_QWEN4_PREFILL_BATCH=1` env var or `--qwen4-prefill-batch` CLI
+  flag; **default off**. Qwen4 only; disabling restores the exact per-token path.
+- **Note (2026-12-28):** *Landed.* `bench` prefill 29-30 -> 50-51 tok/s at 32 and 128 tokens
+  (1.7x); MTP prefill 27 -> 40 tok/s. Decode unchanged (~30 tok/s). **Remaining:** GEMM
+  templates for B=16/32 (warp-per-row or WMMA) to go further.
+
+### T-023 · Qwen4 prompt-lookup draft (gufo-style copied-text draft)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Draft Qwen4 decode from copies of earlier text, verified in one batched pass.
+- **Description:** Gufo verifies up to 64 copied tokens per step on top of its drafter. Qwen4
+  has no cheap draft: the nextn block costs ~3.5 ms per token. A prompt-lookup draft (n-gram
+  suffix match against prompt + generated tokens, as in Qwen3 T-013) costs no forward at all
+  and is verified with the existing `forward_batch` + snapshot/rollback machinery. Expected to
+  win on repetitive text (code, quotes, lists) and lose on novel prose, where it falls back to
+  one plain token.
+- **Feature flag:** `TEZLLM_QWEN4_LOOKUP=1` env var or `--lookup` CLI flag; **default off**.
+  `TEZLLM_LOOKUP_TOKENS` caps the draft length (default 8). Greedy only; Qwen4 only.
+
+### T-024 · Adaptive MTP draft length
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Grow/shrink the MTP draft chain by recent acceptance instead of a fixed k.
+- **Description:** Gufo's DFlash2 adapts its draft length (up to 7). Fixed-k MTP sweeps show
+  k=2 best on a short prompt (74% acceptance) and k=4+ collapsing; the optimum moves with the
+  text. Track the last rounds' acceptance in `mtp_decode`: grow k when a round is fully
+  accepted, shrink when nothing is accepted, cap at `TEZLLM_DRAFT_TOKENS`.
+- **Feature flag:** `TEZLLM_MTP_ADAPTIVE=1` env var; **default off**. With it off, `mtp_decode`
+  uses the fixed `TEZLLM_DRAFT_TOKENS` exactly as before.

@@ -822,3 +822,12 @@ caps raised to 256 / 262144 with strided descriptor staging in both
 draft dominates). New CLI flag `--qwen4-gemm-fast` for
 `TEZLLM_QWEN4_GEMM_FAST=1` (was env-only); README documents all CLI
 and runtime flags.
+
+## 2026-12-28 — T-022 Qwen4 batched prefill
+
+`TEZLLM_QWEN4_PREFILL_BATCH=1` / `--qwen4-prefill-batch` (default off):
+`bench` prefill 32 tok 30.3 -> 50.8 tok/s, 128 tok 29.1 -> 49.6 tok/s
+(1.7x); `run` 27-tok prompt 30.8 -> 52.7 tok/s. MTP prefill 27 -> 40
+tok/s (draft seeding still per token). Decode unchanged (~30 tok/s).
+Gufo reference: ~3,500 tok/s prefill on the same hardware — the gap is
+GEMM width (chunk 8 vs WMMA), not prefill structure.
