@@ -46,6 +46,33 @@ pub trait Backend: Send {
     /// KV-cache side effects as [`Self::forward`]. This is the embedding of
     /// `token` under last-token pooling.
     fn embed(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<Vec<f32>>;
+
+    /// Forward a batch of tokens at consecutive positions starting at
+    /// `start_pos`, returning the logits for the token after the last one
+    /// when `want_logits` (else `None`). The default implementation runs
+    /// the single-token [`Self::forward`] in sequence; backends with a
+    /// batched (GEMM) path override it and report it via
+    /// [`Self::supports_batch_prefill`].
+    fn forward_batch(
+        &mut self,
+        cfg: &Qwen3Config,
+        tokens: &[i32],
+        start_pos: usize,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let mut logits = None;
+        for (i, &tok) in tokens.iter().enumerate() {
+            logits = self.forward(cfg, tok, start_pos + i, want_logits && i + 1 == tokens.len())?;
+        }
+        Ok(logits)
+    }
+
+    /// Whether this backend has a batched-prefill (GEMM) path worth using
+    /// when `TEZLLM_PREFILL_GEMM` is set. Backends without one keep the
+    /// per-token prefill regardless of the flag.
+    fn supports_batch_prefill(&self) -> bool {
+        false
+    }
 }
 
 /// Which backend the engine runs on.

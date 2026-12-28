@@ -91,6 +91,12 @@ enum Cmd {
         /// `cpu`. Also honoured from the TEZLLM_DEVICE env var when `auto`.
         #[arg(long, default_value = "auto")]
         device: String,
+
+        /// Batched prefill (GEMM, T-015): forward prompt chunks of 8 tokens
+        /// with GEMM kernels instead of per-token GEMVs. Qwen3 GPU only;
+        /// same as TEZLLM_PREFILL_GEMM=1. Off by default.
+        #[arg(long)]
+        prefill_gemm: bool,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -131,6 +137,10 @@ enum Cmd {
         /// Emit machine-readable JSON on stdout instead of a human report.
         #[arg(long)]
         json: bool,
+
+        /// Batched prefill (GEMM, T-015): same as TEZLLM_PREFILL_GEMM=1.
+        #[arg(long)]
+        prefill_gemm: bool,
     },
 }
 
@@ -160,7 +170,12 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             seed,
             ctx,
             device,
-        } => run_model(
+            prefill_gemm,
+        } => {
+            if prefill_gemm {
+                std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+            }
+            run_model(
             model,
             prompt,
             chat,
@@ -176,7 +191,8 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             seed,
             ctx,
             device,
-        ),
+            )
+        }
         Cmd::Bench {
             model,
             device,
@@ -187,9 +203,15 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             iters,
             no_warmup,
             json,
-        } => run_bench(
-            model, device, ctx, prompt, prefill_lens, max_tokens, iters, no_warmup, json,
-        ),
+            prefill_gemm,
+        } => {
+            if prefill_gemm {
+                std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+            }
+            run_bench(
+                model, device, ctx, prompt, prefill_lens, max_tokens, iters, no_warmup, json,
+            )
+        }
     }
 }
 

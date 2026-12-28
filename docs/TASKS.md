@@ -307,7 +307,70 @@ Unless told otherwise, work the highest-priority incomplete task first.
 - **Summary:** Increase throughput without changing output quality.
 - **Description:** Implement speculative decoding (draft model, or n-gram/lookahead decoding) to
   speed up generation. A future optimization; requires a draft source and verification logic in
-  the decode loop.
+  the decode loop. Qwen4 has a built-in draft layer (`blk.40.nextn`, MTP); verification needs
+  batched prefill (T-015).
+- **Feature flag:** `TEZLLM_SPEC_DECODE=1` env var (plus `--draft-tokens N`); **default off**.
+  Greedy verification must reproduce the non-speculative output exactly.
+
+### T-015 · Batched prefill (GEMM) for Qwen3
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-27
+- **Summary:** Process prompt chunks as a GEMM (weight read once per chunk) instead of per-token GEMVs.
+- **Description:** Prefill currently forwards the prompt one token at a time, so prefill tok/s
+  tracks decode tok/s (~45–55 tok/s). A batched prefill forwards chunks of 8 tokens through
+  the model with GEMM kernels (warp-per-row, B accumulators — the weight block is dequantized
+  once and reused across the chunk), while attention/norm/residual stay per-token. This is the
+  biggest remaining structural win and the prerequisite for batched speculative-decode
+  verification (T-013) and continuous batching (T-014).
+- **Feature flag:** `TEZLLM_PREFILL_GEMM=1` env var or `--prefill-gemm` CLI flag; **default
+  off**. Qwen3 GPU backend only — the Qwen4 path is untouched, so disabling the flag restores
+  the exact per-token behaviour on every model. Prefill chunks are padded to 8 rows (only real
+  tokens write KV / run attention); correctness is checked against the per-token path.
+- **Note (2026-12-27):** *Landed.* Warp-per-row GEMM kernels (Q4_K/Q6_K/Q8_0 fast paths,
+  generic fallback) + `GpuBackend::step_batch` + chunked prefill in `generate_streamed`.
+  Prefill 51 → 153 tok/s (128) and 49 → 145 tok/s (512); output identical to the per-token
+  path. **Remaining:** larger chunks (B=16/32) and batched attention for prefill; Qwen4
+  prefill still uses the per-token path.
+
+### T-016 · HIP graphs for the decode step
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-27
+- **Summary:** Capture the decode step as one HIP graph replay instead of ~579 launches.
+- **Description:** Per-launch host overhead (~15–20 µs) dominates Qwen4 decode and is visible in
+  Qwen3 too; in-sequence GEMV runs at ~130 GB/s vs the 240–246 GB/s roofline. Capture one decode
+  step with device-side token/position indirection (the graph is re-parameterized by writing
+  the token/pos into device memory, not by re-capturing). Fall back to the launch-per-kernel
+  path when capture fails.
+- **Feature flag:** `TEZLLM_HIP_GRAPHS=1` env var; **default off**. Per-backend only — a capture
+  failure must degrade to the plain launch path, never fail the run.
+
+### T-017 · fp16 KV cache
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-27
+- **Summary:** Store K/V in fp16 instead of fp32 to halve attention memory traffic.
+- **Description:** Attention is the only decode cost that grows with context; Qwen3 chat decode
+  still drifts 43.9 → 38.3 tok/s over 15 turns. fp16 KV halves the KV bytes read per token
+  (cache write converts, attention kernels read half2), flattening long-context decode. Watch
+  the per-head QK-norm/softmax precision: keep scores/accumulation in fp32.
+- **Feature flag:** `TEZLLM_KV_FP16=1` env var; **default off**. All attention kernels must
+  keep an fp32 path; the flag selects the cache dtype at allocation time.
+
+### T-018 · Qwen4 sparse lightning-indexer attention
+
+- **Priority:** Low
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-27
+- **Summary:** Use the lightning indexer (top-k 2048) instead of dense attention for Qwen4.
+- **Description:** The current Qwen4 forward does dense attention on all full-attention layers
+  (top-k 2048 deferred, since it exceeds short prompts). Implement indexer scoring + top-k
+  gather so long-context Qwen4 attention only touches the selected positions.
+- **Feature flag:** `TEZLLM_QWEN4_SPARSE_ATTN=1` env var; **default off** (dense path kept).
 
 ### T-014 · Continuous batching for serving throughput
 
@@ -316,4 +379,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
 - **Summary:** Serve many concurrent requests efficiently.
 - **Description:** Implement continuous/dynamic batching in the serving layer (T-001/T-004) so many
   concurrent requests share batches, improving throughput under load. A future serving
-  optimization.
+  optimization. Needs batched prefill (T-015) to amortize weight reads across requests.
+- **Feature flag:** `TEZLLM_BATCH=1` env var; **default off**. Single-request latency paths must
+  be unaffected when disabled.

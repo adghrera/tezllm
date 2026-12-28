@@ -67,7 +67,22 @@ pub struct GpuBackend {
     act: Buffer,      // [n_ffn]             swiglu output
     down: Buffer,     // [n_embd]            ffn down output
     logits: Buffer,   // [vocab]
+    // Batched-prefill scratch (T-015): [MAX_BATCH][...] row-major matrices.
+    // Only used when TEZLLM_PREFILL_GEMM is set; the single-token path never
+    // touches them, so disabling the flag restores the old behaviour exactly.
+    xb: Buffer,       // [MAX_BATCH][n_embd]
+    hb: Buffer,       // [MAX_BATCH][n_embd]
+    qkvb: Buffer,     // [MAX_BATCH][qdim + 2*kvdim]
+    gub: Buffer,      // [MAX_BATCH][2*n_ffn]
+    attn_out_b: Buffer, // [MAX_BATCH][qdim]
+    ob: Buffer,       // [MAX_BATCH][n_embd]
+    actb: Buffer,     // [MAX_BATCH][n_ffn]
+    downb: Buffer,    // [MAX_BATCH][n_embd]
 }
+
+/// Prefill chunk size for the batched (GEMM) path. Chunks are padded to
+/// this many rows; only real tokens write KV / run attention.
+pub const MAX_BATCH: usize = 8;
 
 impl GpuBackend {
     /// Upload every tensor and allocate all device state for the model.
@@ -101,6 +116,14 @@ impl GpuBackend {
             act: Buffer::alloc(ffn * 4)?,
             down: Buffer::alloc(e * 4)?,
             logits: Buffer::alloc(vocab * 4)?,
+            xb: Buffer::alloc(MAX_BATCH * e * 4)?,
+            hb: Buffer::alloc(MAX_BATCH * e * 4)?,
+            qkvb: Buffer::alloc(MAX_BATCH * (qdim + 2 * kvdim) * 4)?,
+            gub: Buffer::alloc(MAX_BATCH * 2 * ffn * 4)?,
+            attn_out_b: Buffer::alloc(MAX_BATCH * qdim * 4)?,
+            ob: Buffer::alloc(MAX_BATCH * e * 4)?,
+            actb: Buffer::alloc(MAX_BATCH * ffn * 4)?,
+            downb: Buffer::alloc(MAX_BATCH * e * 4)?,
         })
     }
 }
@@ -214,6 +237,143 @@ impl GpuBackend {
         }
         Ok(())
     }
+
+    /// Batched forward for `tokens` at positions `start_pos..`, leaving the
+    /// final hidden state of the *last* token in `self.x`. The chunk is
+    /// padded to MAX_BATCH rows (padding rows are embedded with the last
+    /// token but never write KV / run attention, so they cannot affect the
+    /// real tokens). Projections use GEMM; norms, rope, cache writes,
+    /// attention, SwiGLU and residuals run per real token.
+    fn step_batch(&mut self, cfg: &Qwen3Config, tokens: &[i32], start_pos: usize) -> Result<()> {
+        debug_assert!(!tokens.is_empty() && tokens.len() <= MAX_BATCH);
+        if start_pos + tokens.len() - 1 >= self.kv.max_seq {
+            return Err(CoreError::CtxOverflow {
+                pos: start_pos + tokens.len() - 1,
+                max: self.kv.max_seq,
+            });
+        }
+        let c = cfg;
+        let (n_embd, n_head, n_kv, head_dim, n_ffn) =
+            (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ffn);
+        let qdim = n_head * head_dim;
+        let kvdim = n_kv * head_dim;
+        let kv_stride = self.kv.row_stride;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let n = tokens.len();
+        let pad = tokens.last().copied().unwrap_or(0);
+
+        // Embedding gather for all rows (padded rows reuse the last token).
+        unsafe {
+            for r in 0..MAX_BATCH {
+                let tok = if r < n { tokens[r] } else { pad };
+                hip::embed(
+                    self.weights.token_embd.ptr(),
+                    self.weights.token_embd.dtype,
+                    tok as u32,
+                    n_embd,
+                    fp(&self.xb).add(r * n_embd),
+                )?;
+            }
+        }
+
+        for (l, lw) in self.weights.layers.iter().enumerate() {
+            // Attention pre-norm, batched over rows.
+            unsafe {
+                hip::rmsnorm(
+                    fp(&self.xb), lw.attn_norm.f32_ptr(), fp(&self.hb),
+                    MAX_BATCH, n_embd, n_embd, n_embd, c.rms_eps,
+                )?;
+            }
+            // QKV projections as GEMM into three [MAX_BATCH][rows] blocks:
+            // all Q rows, then all K rows, then all V rows (GEMM writes each
+            // projection contiguously, not interleaved per token).
+            let (q, k, v) = unsafe {
+                let q = fp(&self.qkvb);
+                (q, q.add(MAX_BATCH * qdim), q.add(MAX_BATCH * (qdim + kvdim)))
+            };
+            unsafe {
+                hip::gemm(lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.hb), q, MAX_BATCH)?;
+                hip::gemm(lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.hb), k, MAX_BATCH)?;
+                hip::gemm(lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.hb), v, MAX_BATCH)?;
+                // Per-head QK RMSNorm, batched over rows x heads.
+                hip::rmsnorm(q, lw.attn_q_norm.f32_ptr(), q, MAX_BATCH * n_head, head_dim, head_dim, head_dim, c.rms_eps)?;
+                hip::rmsnorm(k, lw.attn_k_norm.f32_ptr(), k, MAX_BATCH * n_kv, head_dim, head_dim, head_dim, c.rms_eps)?;
+            }
+            // RoPE, KV-cache write and attention, per real token.
+            let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+            for t in 0..n {
+                let pos = start_pos + t;
+                let (qr, kr, vr) = unsafe { (q.add(t * qdim), k.add(t * kvdim), v.add(t * kvdim)) };
+                unsafe {
+                    hip::rope(qr, n_head, head_dim, pos, c.rope_theta)?;
+                    hip::rope(kr, n_kv, head_dim, pos, c.rope_theta)?;
+                    hip::cache_write(k_base, kr, pos, kvdim, kv_stride)?;
+                    hip::cache_write(v_base, vr, pos, kvdim, kv_stride)?;
+                    hip::attn(
+                        qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
+                        fp(&self.attn_partial), fp(&self.attn_ml),
+                        n_head, n_kv, head_dim, pos, scale, kv_stride,
+                    )?;
+                }
+            }
+            // Output projection as GEMM, then residual per row.
+            unsafe {
+                hip::gemm(
+                    lw.attn_output.ptr(), lw.attn_output.dtype, n_embd, qdim,
+                    fp(&self.attn_out_b), fp(&self.ob), MAX_BATCH,
+                )?;
+                for t in 0..MAX_BATCH {
+                    hip::add(
+                        fp(&self.xb).add(t * n_embd), fp(&self.ob).add(t * n_embd),
+                        fp(&self.xb).add(t * n_embd), n_embd,
+                    )?;
+                }
+            }
+            // FFN pre-norm, batched.
+            unsafe {
+                hip::rmsnorm(
+                    fp(&self.xb), lw.ffn_norm.f32_ptr(), fp(&self.hb),
+                    MAX_BATCH, n_embd, n_embd, n_embd, c.rms_eps,
+                )?;
+            }
+            // Gate / up as GEMM (two [MAX_BATCH][n_ffn] blocks), SwiGLU
+            // per row, down as GEMM, residual.
+            let (gate, up) = unsafe {
+                let gate = fp(&self.gub);
+                (gate, gate.add(MAX_BATCH * n_ffn))
+            };
+            unsafe {
+                hip::gemm(lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.hb), gate, MAX_BATCH)?;
+                hip::gemm(lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.hb), up, MAX_BATCH)?;
+                for t in 0..MAX_BATCH {
+                    hip::swiglu(
+                        gate.add(t * n_ffn), up.add(t * n_ffn),
+                        fp(&self.actb).add(t * n_ffn), n_ffn,
+                    )?;
+                }
+                hip::gemm(
+                    lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn,
+                    fp(&self.actb), fp(&self.downb), MAX_BATCH,
+                )?;
+                for t in 0..MAX_BATCH {
+                    hip::add(
+                        fp(&self.xb).add(t * n_embd), fp(&self.downb).add(t * n_embd),
+                        fp(&self.xb).add(t * n_embd), n_embd,
+                    )?;
+                }
+            }
+        }
+
+        // Final norm, batched, then copy the last real row into self.x.
+        unsafe {
+            hip::rmsnorm(
+                fp(&self.xb), self.weights.output_norm.f32_ptr(), fp(&self.xb),
+                MAX_BATCH, n_embd, n_embd, n_embd, c.rms_eps,
+            )?;
+            hip::copy(fp(&self.xb).add((n - 1) * n_embd), fp(&self.x), n_embd)?;
+        }
+        Ok(())
+    }
 }
 
 impl Backend for GpuBackend {
@@ -254,6 +414,41 @@ impl Backend for GpuBackend {
         Device::synchronize()?;
         let bytes = self.x.download()?;
         Ok(bytes_to_f32s(&bytes))
+    }
+
+    fn forward_batch(
+        &mut self,
+        cfg: &Qwen3Config,
+        tokens: &[i32],
+        start_pos: usize,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        if tokens.is_empty() || tokens.len() > MAX_BATCH {
+            // Out of range for the batched path: fall back to single-token.
+            let mut logits = None;
+            for (i, &tok) in tokens.iter().enumerate() {
+                logits = self.forward(cfg, tok, start_pos + i, want_logits && i + 1 == tokens.len())?;
+            }
+            return Ok(logits);
+        }
+        self.step_batch(cfg, tokens, start_pos)?;
+        if want_logits {
+            unsafe {
+                hip::gemv(
+                    self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
+                    cfg.vocab_size, cfg.n_embd, fp(&self.x), fp(&self.logits),
+                )?;
+            }
+            Device::synchronize()?;
+            let bytes = self.logits.download()?;
+            Ok(Some(bytes_to_f32s(&bytes)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn supports_batch_prefill(&self) -> bool {
+        true
     }
 }
 
@@ -402,8 +597,28 @@ impl Engine {
         let n = prompt.len();
         let mut logits = None;
         let t_prefill = Instant::now();
-        for (i, &tok) in prompt.iter().enumerate() {
-            logits = self.forward(tok, i, i + 1 == n)?;
+        // Batched prefill (T-015): when TEZLLM_PREFILL_GEMM is set and the
+        // backend has a GEMM path, forward the prompt in chunks of MAX_BATCH
+        // (weight read once per chunk). Default off — the per-token loop
+        // below is the behaviour on every model.
+        let use_batch = std::env::var("TEZLLM_PREFILL_GEMM").is_ok()
+            && self.backend.supports_batch_prefill();
+        if use_batch {
+            let mut start = 0;
+            while start < n {
+                let end = (start + MAX_BATCH).min(n);
+                logits = self.backend.forward_batch(
+                    &self.config,
+                    &prompt[start..end],
+                    start,
+                    end == n,
+                )?;
+                start = end;
+            }
+        } else {
+            for (i, &tok) in prompt.iter().enumerate() {
+                logits = self.forward(tok, i, i + 1 == n)?;
+            }
         }
         let prefill_secs = t_prefill.elapsed().as_secs_f64();
 
@@ -705,5 +920,49 @@ impl ChatSession {
                 decode_secs,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs the Qwen3 GGUF in models/ and a GPU; run with --ignored"]
+    fn batched_prefill_matches_single_token() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let root = std::path::Path::new(root)
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .to_path_buf();
+        let p = root.join("models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf");
+        if !p.exists() {
+            eprintln!("skipping: Qwen3 model not present");
+            return;
+        }
+        // 25-token prompt: 3 full chunks + a padded partial chunk.
+        let prompt = "The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is";
+        let params = GenParams {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 0x5EED,
+            max_tokens: 4,
+            ..Default::default()
+        };
+        let mut engine = Engine::load(&[p.clone()], 512).expect("load gpu");
+        let ids = engine.tokenizer.encode(prompt).expect("encode");
+        let plain = engine.generate(&ids, &params, &[]).expect("generate plain");
+        // Same generation with the batched (GEMM) prefill enabled.
+        std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+        let batched = engine.generate(&ids, &params, &[]).expect("generate batched");
+        std::env::remove_var("TEZLLM_PREFILL_GEMM");
+        assert_eq!(
+            plain.tokens, batched.tokens,
+            "batched prefill must reproduce the per-token generation: {plain:?} vs {batched:?}"
+        );
+        let text = engine.tokenizer.decode(&batched.tokens);
+        assert!(text.contains("Rome"), "expected 'Rome', got {text:?}");
     }
 }

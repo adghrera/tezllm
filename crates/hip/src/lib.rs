@@ -157,6 +157,11 @@ extern "C" {
     fn tezllm_gemv_multi(
         descs: *const GemvMultiDesc, row_cum: *const i32, n_groups: i32, total_rows: i32,
     ) -> i32;
+    fn tezllm_gemm(
+        w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
+        n_tokens: i32,
+    ) -> i32;
+    fn tezllm_copy(src: *const f32, dst: *mut f32, n: i32) -> i32;
     fn tezllm_embed(
         table: *const c_void, dtype: i32, token: i32, cols: i32, out: *mut f32,
     ) -> i32;
@@ -502,6 +507,22 @@ pub unsafe fn gemv_multi(
     descs: *const GemvMultiDesc, row_cum: *const i32, n_groups: usize, total_rows: usize,
 ) -> Result<()> {
     finish(tezllm_gemv_multi(descs, row_cum, n_groups as i32, total_rows as i32))
+}
+
+/// Batched GEMM: Y[t] = W · X[t] for t in [0, n_tokens). `x` is
+/// `[n_tokens][cols]` row-major, `y` is `[n_tokens][rows]` row-major.
+/// `n_tokens` must be 1, 2, 4 or 8 (callers pad to a power of two).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm(
+    w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
+    n_tokens: usize,
+) -> Result<()> {
+    finish(tezllm_gemm(w, dtype, rows as i32, cols as i32, x, y, n_tokens as i32))
+}
+
+/// dst[0..n) = src[0..n).
+pub unsafe fn copy(src: *const f32, dst: *mut f32, n: usize) -> Result<()> {
+    finish(tezllm_copy(src, dst, n as i32))
 }
 
 /// out[0..cols) = dequant(table[token, :]).
@@ -2096,6 +2117,52 @@ mod tests {
                     "attn capped seq={seq} {i}: {} vs {}",
                     got[i], expected[i]
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemm_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols, n_tokens) = (64usize, 512usize, 8usize);
+        let mut seed = 0x0123_4567_89AB_CDEF_u64;
+        let xs: Vec<Vec<f32>> = (0..n_tokens).map(|_| random_f32s(cols, &mut seed)).collect();
+        for dtype in [
+            refcpu::F32, refcpu::F16, refcpu::BF16,
+            refcpu::Q4_0, refcpu::Q8_0, refcpu::Q4_K, refcpu::Q6_K,
+            refcpu::IQ4_NL, refcpu::Q5_K,
+        ] {
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            let mut x_flat = Vec::with_capacity(n_tokens * cols);
+            for x in &xs {
+                x_flat.extend_from_slice(x);
+            }
+            let wbuf = Buffer::upload(&bytes).unwrap();
+            let xbuf = Buffer::upload(&f32s_to_bytes(&x_flat)).unwrap();
+            let ybuf = Buffer::alloc(n_tokens * rows * 4).unwrap();
+            unsafe {
+                gemm(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast(), n_tokens)
+            }
+            .unwrap();
+            Device::synchronize().unwrap();
+            let got = bytes_to_f32s(&ybuf.download().unwrap());
+            for (t, x) in xs.iter().enumerate() {
+                let expected = refcpu::gemv(&bytes, dtype, rows, cols, x);
+                for (i, (g, e)) in got[t * rows..(t + 1) * rows]
+                    .iter()
+                    .zip(expected.iter())
+                    .enumerate()
+                {
+                    if !e.is_finite() {
+                        continue;
+                    }
+                    let scale = e.abs().max(1.0);
+                    assert!(
+                        (g - e).abs() < 2e-3 * scale,
+                        "dtype {dtype} token {t} output {i}: gpu {g} vs cpu {e}"
+                    );
+                }
             }
         }
     }

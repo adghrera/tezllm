@@ -614,6 +614,211 @@ __global__ void gemv_q8_0_warp_kernel(const uint8_t* __restrict__ W,
 }
 
 // ---------------------------------------------------------------------------
+// Batched GEMM: Y[t][o] = sum_i W[o,i] * X[t,i] for t in [0, B).
+// Same warp-per-row layout as the GEMV warp kernels, but each lane keeps B
+// accumulators and loads the dequantized weight once, reusing it across all
+// B activation rows — the weight traffic (the decode bottleneck) drops by
+// ~B. X is [B][cols] row-major, Y is [B][rows] row-major. Fast paths need
+// cols % 256 == 0 (Q4_K/Q6_K) or % 128 == 0 (Q8_0) for aligned vector
+// loads; other shapes take the generic warp kernel below, which strides
+// over cols with dequant_at and handles every dtype.
+// ---------------------------------------------------------------------------
+template <int B>
+__global__ void gemm_q4k_warp_kernel(const uint8_t* __restrict__ W,
+                                     const float* __restrict__ X,
+                                     float* __restrict__ Y,
+                                     int rows, long long row_bytes,
+                                     int n_blocks, int cols) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    int m = lane;
+    int g = m >> 3;
+    int b4 = (m & 7) << 2;
+    float acc[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.f;
+    for (int sb = 0; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 144;
+        uint32_t u  = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
+        uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+        uint32_t s0 = *reinterpret_cast<const uint32_t*>(blk + 4);
+        uint32_t s1 = *reinterpret_cast<const uint32_t*>(blk + 8);
+        uint32_t s2 = *reinterpret_cast<const uint32_t*>(blk + 12);
+        float d = fp16_to_fp32((uint16_t)(hd & 0xFFFF));
+        float dmin = fp16_to_fp32((uint16_t)(hd >> 16));
+        int j0 = g << 1;
+        auto byteat = [&](int j) -> uint8_t {
+            uint32_t w = j < 4 ? s0 : (j < 8 ? s1 : s2);
+            return (uint8_t)(w >> (8 * (j & 3)));
+        };
+        uint8_t sj0 = byteat(j0), sj1 = byteat(j0 + 1);
+        uint8_t sm0 = byteat(j0 + 4), sm1 = byteat(j0 + 5);
+        float A0, B0, A1, B1;
+        if (j0 < 4) {
+            A0 = d * (float)(sj0 & 63);  B0 = dmin * (float)(sm0 & 63);
+            A1 = d * (float)(sj1 & 63);  B1 = dmin * (float)(sm1 & 63);
+        } else {
+            A0 = d * (float)((sm0 & 0xF) | ((byteat(j0 - 4) >> 6) << 4));
+            B0 = dmin * (float)((sm0 >> 4) | ((sj0 >> 6) << 4));
+            A1 = d * (float)((sm1 & 0xF) | ((byteat(j0 - 3) >> 6) << 4));
+            B1 = dmin * (float)((sm1 >> 4) | ((sj1 >> 6) << 4));
+        }
+        int r = sb * 256 + (g << 6) + b4;
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float* xt = X + (long long)t * cols + r;
+            float4 xl = *reinterpret_cast<const float4*>(xt);
+            float4 xh = *reinterpret_cast<const float4*>(xt + 32);
+            acc[t] = fmaf(fmaf(A0, (float)(u & 0xFu),         -B0), xl.x, acc[t]);
+            acc[t] = fmaf(fmaf(A0, (float)((u >> 8)  & 0xFu), -B0), xl.y, acc[t]);
+            acc[t] = fmaf(fmaf(A0, (float)((u >> 16) & 0xFu), -B0), xl.z, acc[t]);
+            acc[t] = fmaf(fmaf(A0, (float)((u >> 24) & 0xFu), -B0), xl.w, acc[t]);
+            acc[t] = fmaf(fmaf(A1, (float)((u >> 4)  & 0xFu), -B1), xh.x, acc[t]);
+            acc[t] = fmaf(fmaf(A1, (float)((u >> 12) & 0xFu), -B1), xh.y, acc[t]);
+            acc[t] = fmaf(fmaf(A1, (float)((u >> 20) & 0xFu), -B1), xh.z, acc[t]);
+            acc[t] = fmaf(fmaf(A1, (float)(u >> 28),          -B1), xh.w, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc[t] += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc[t], off);
+        if (lane == 0) Y[(long long)t * rows + warp] = acc[t];
+    }
+}
+
+template <int B>
+__global__ void gemm_q6k_warp_kernel(const uint8_t* __restrict__ W,
+                                     const float* __restrict__ X,
+                                     float* __restrict__ Y,
+                                     int rows, long long row_bytes,
+                                     int n_blocks, int cols) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    float acc[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.f;
+    for (int sb = 0; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 210;
+        uint16_t sc[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) sc[i] = *(const uint16_t*)(blk + 192 + i);
+        float d = fp16_to_fp32(*(const uint16_t*)(blk + 208));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int c = lane + 32 * k;
+            int n = c >> 6, g = (c >> 4) & 3, m = c & 15, l = m << 1;
+            uint16_t ql = *(const uint16_t*)(blk + n*64 + l + ((g & 1) ? 32 : 0));
+            uint16_t qh = *(const uint16_t*)(blk + 128 + n*32 + l);
+            int v_off = n*128 + (g << 5) + l;
+            int p_idx = n*8 + (m >> 3) + (g << 1);
+            float P = d * (float)(int8_t)(sc[p_idx] & 0xFF);
+            int sh = 2 * g;
+            bool low = g < 2;
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float* xt = X + (long long)t * cols + sb * 256 + v_off;
+                float2 xv = *reinterpret_cast<const float2*>(xt);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    uint32_t qb = (ql >> (8*j)) & 0xFF;
+                    uint32_t hb = (qh >> (8*j + sh)) & 3;
+                    int q6 = (int)((low ? (qb & 0xF) : (qb >> 4)) | (hb << 4)) - 32;
+                    acc[t] = fmaf(P * (float)q6, j == 0 ? xv.x : xv.y, acc[t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc[t] += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc[t], off);
+        if (lane == 0) Y[(long long)t * rows + warp] = acc[t];
+    }
+}
+
+template <int B>
+__global__ void gemm_q8_0_warp_kernel(const uint8_t* __restrict__ W,
+                                      const float* __restrict__ X,
+                                      float* __restrict__ Y,
+                                      int rows, long long row_bytes,
+                                      int cols) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    float acc[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.f;
+    int n_iter = cols >> 7;
+    for (int it = 0; it < n_iter; ++it) {
+        int v0 = (it << 7) + (lane << 2);
+        int b = v0 >> 5;
+        int r0 = v0 & 31;
+        const uint8_t* blk = wrow + (long long)b * 34;
+        float d = fp16_to_fp32(*(const uint16_t*)blk);
+        uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
+        uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float* xt = X + (long long)t * cols + v0;
+            float4 xv = *reinterpret_cast<const float4*>(xt);
+            acc[t] = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc[t]);
+            acc[t] = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc[t]);
+            acc[t] = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc[t]);
+            acc[t] = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc[t] += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc[t], off);
+        if (lane == 0) Y[(long long)t * rows + warp] = acc[t];
+    }
+}
+
+// Generic batched GEMM for every other dtype (and misaligned shapes): one
+// warp per row, lanes stride over cols, dequant_at once per element reused
+// across all B rows. Slower than the fast paths but correct everywhere.
+template <int MODE, int B>
+__global__ void gemm_kernel(const uint8_t* __restrict__ W,
+                            const float* __restrict__ X,
+                            float* __restrict__ Y,
+                            int rows, int cols, long long row_bytes) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    float acc[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) acc[t] = 0.f;
+    for (int i = lane; i < cols; i += 32) {
+        float w = dequant_at<MODE>(wrow, i);
+#pragma unroll
+        for (int t = 0; t < B; ++t) acc[t] = fmaf(w, X[(long long)t * cols + i], acc[t]);
+    }
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc[t] += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc[t], off);
+        if (lane == 0) Y[(long long)t * rows + warp] = acc[t];
+    }
+}
+
+__global__ void copy_kernel(const float* __restrict__ src, float* __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+// ---------------------------------------------------------------------------
 // Multi-GEMV: many independent row-blocks that SHARE one input vector x, in a
 // single launch. Each warp still owns one output row; a small device array of
 // per-group descriptors (weight base, per-group x, output base, rows/cols/
@@ -1855,6 +2060,62 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
         case MODE_Q5_K: gemv_kernel<MODE_Q5_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
         case MODE_IQ4_NL: gemv_kernel<MODE_IQ4_NL><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
     }
+    return launch_ok();
+}
+
+// Batched GEMM: Y[t][o] = sum_i W[o,i] * X[t,i] for t in [0, n_tokens).
+// X is [n_tokens][cols] row-major, Y is [n_tokens][rows] row-major.
+// n_tokens must be 1, 2, 4 or 8 (callers pad to a power of two). The
+// warp-per-row fast paths reuse each dequantized weight across all tokens;
+// other dtypes/shapes take the generic kernel (still one dequant per
+// element, reused across tokens).
+int32_t tezllm_gemm(const void* w, int32_t dtype, int32_t rows, int32_t cols,
+                    const float* x, float* y, int32_t n_tokens) {
+    long long rb = row_bytes_of(dtype, cols);
+    if (rb < 0) return -(int32_t)dtype;
+    int mode;
+    if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
+    if (n_tokens != 1 && n_tokens != 2 && n_tokens != 4 && n_tokens != 8) return -1;
+    dim3 grid((unsigned)((rows + 7) / 8)), block(256);
+    if (mode == MODE_Q4_K && (cols % 256) == 0) {
+        int n_blocks = cols / 256;
+        if (n_tokens == 1) { gemm_q4k_warp_kernel<1><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok(); }
+        if (n_tokens == 2) { gemm_q4k_warp_kernel<2><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok(); }
+        if (n_tokens == 4) { gemm_q4k_warp_kernel<4><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok(); }
+        gemm_q4k_warp_kernel<8><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok();
+    }
+    if (mode == MODE_Q6_K && (cols % 256) == 0) {
+        int n_blocks = cols / 256;
+        if (n_tokens == 1) { gemm_q6k_warp_kernel<1><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok(); }
+        if (n_tokens == 2) { gemm_q6k_warp_kernel<2><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok(); }
+        if (n_tokens == 4) { gemm_q6k_warp_kernel<4><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok(); }
+        gemm_q6k_warp_kernel<8><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, n_blocks, cols); return launch_ok();
+    }
+    if (mode == MODE_Q8_0 && (cols % 128) == 0) {
+        if (n_tokens == 1) { gemm_q8_0_warp_kernel<1><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, cols); return launch_ok(); }
+        if (n_tokens == 2) { gemm_q8_0_warp_kernel<2><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, cols); return launch_ok(); }
+        if (n_tokens == 4) { gemm_q8_0_warp_kernel<4><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, cols); return launch_ok(); }
+        gemm_q8_0_warp_kernel<8><<<grid, block>>>((const uint8_t*)w, x, y, rows, rb, cols); return launch_ok();
+    }
+    // Generic path: template on MODE and B.
+    switch (mode) {
+        case MODE_F32:  if (n_tokens == 1) { gemm_kernel<MODE_F32, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_F32, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_F32, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_F32, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_F16:  if (n_tokens == 1) { gemm_kernel<MODE_F16, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_F16, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_F16, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_F16, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_BF16: if (n_tokens == 1) { gemm_kernel<MODE_BF16, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_BF16, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_BF16, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_BF16, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_Q4_0: if (n_tokens == 1) { gemm_kernel<MODE_Q4_0, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_Q4_0, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_Q4_0, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_Q4_0, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_Q8_0: if (n_tokens == 1) { gemm_kernel<MODE_Q8_0, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_Q8_0, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_Q8_0, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_Q8_0, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_Q4_K: if (n_tokens == 1) { gemm_kernel<MODE_Q4_K, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_Q4_K, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_Q4_K, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_Q4_K, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_Q5_K: if (n_tokens == 1) { gemm_kernel<MODE_Q5_K, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_Q5_K, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_Q5_K, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_Q5_K, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_Q6_K: if (n_tokens == 1) { gemm_kernel<MODE_Q6_K, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_Q6_K, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_Q6_K, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_Q6_K, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        case MODE_IQ4_NL: if (n_tokens == 1) { gemm_kernel<MODE_IQ4_NL, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 2) { gemm_kernel<MODE_IQ4_NL, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else if (n_tokens == 4) { gemm_kernel<MODE_IQ4_NL, 4><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } else { gemm_kernel<MODE_IQ4_NL, 8><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb); } break;
+        default: return -(int32_t)dtype;
+    }
+    return launch_ok();
+}
+
+int32_t tezllm_copy(const float* src, float* dst, int32_t n) {
+    dim3 grid((unsigned)((n + 255) / 256)), block(256);
+    copy_kernel<<<grid, block>>>(src, dst, n);
     return launch_ok();
 }
 

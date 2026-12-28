@@ -566,6 +566,19 @@ turn 11). The sampler also no longer panics on NaN logits: NaNs are demoted
 to `-inf` and comparisons use `total_cmp`. Regression coverage:
 `attention_split_k_capped_tiles` (seq 513–4096, Qwen3 geometry).
 
+## Batched prefill (GEMM, T-015)
+
+`TEZLLM_PREFILL_GEMM=1` / `--prefill-gemm` (default off, Qwen3 GPU only)
+forwards the prompt in chunks of 8 with GEMM kernels: warp-per-row with B
+accumulators, so each dequantized weight is reused across the chunk
+(weight traffic ÷8). Norms, rope, KV writes, attention and SwiGLU stay
+per-token; chunks are padded to 8 rows (padding never writes KV). Prefill
+jumps 51 → 153 tok/s at 128 tokens and 49 → 145 tok/s at 512 tokens
+(bench, `--max-tokens 8`, Qwen3-4B Q4_K_M); decode is unchanged. The
+batched path reproduces per-token generation exactly (ignored test
+`batched_prefill_matches_single_token`, plus `gemm_matches_cpu_reference`
+in tezllm-hip for all 9 dtypes).
+
 ## Status
 
 - [x] Baseline benchmark harness (`tezllm bench`) — **done**.
