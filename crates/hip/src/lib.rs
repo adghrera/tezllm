@@ -1406,6 +1406,7 @@ mod tests {
     #[ignore]
     fn qk_norm_rope_cache_matches_separate() {
         let Some(_dev) = gpu_or_skip() else { return };
+        Device::synchronize().unwrap();
         let (n_head, n_kv, head_dim) = (4usize, 2usize, 128usize);
         let pos = 7i32;
         let kv_stride = n_kv * head_dim;
@@ -1423,42 +1424,47 @@ mod tests {
         let q_a = up(&q);
         let k_a = up(&k);
         let v_a = up(&v);
-        let kc_a = Buffer::alloc(kv_stride * 4).unwrap();
-        let vc_a = Buffer::alloc(kv_stride * 4).unwrap();
+        // Cache buffers must cover position `pos` (pos * kv_stride + kv_dim).
+        let kc_a = Buffer::alloc((pos as usize + 1) * kv_stride * 4).unwrap();
+        let vc_a = Buffer::alloc((pos as usize + 1) * kv_stride * 4).unwrap();
+        let wq_a = up(&wq);
+        let wk_a = up(&wk);
         unsafe {
-            rmsnorm(q_a.ptr().cast(), up(&wq).ptr().cast(), q_a.ptr().cast(), n_head, head_dim, head_dim, head_dim, eps).unwrap();
-            rmsnorm(k_a.ptr().cast(), up(&wk).ptr().cast(), k_a.ptr().cast(), n_kv, head_dim, head_dim, head_dim, eps).unwrap();
+            rmsnorm(q_a.ptr().cast(), wq_a.ptr().cast(), q_a.ptr().cast(), n_head, head_dim, head_dim, head_dim, eps).unwrap();
+            rmsnorm(k_a.ptr().cast(), wk_a.ptr().cast(), k_a.ptr().cast(), n_kv, head_dim, head_dim, head_dim, eps).unwrap();
             rope(q_a.ptr().cast(), n_head, head_dim, pos_buf.ptr().cast(), theta).unwrap();
             rope(k_a.ptr().cast(), n_kv, head_dim, pos_buf.ptr().cast(), theta).unwrap();
             cache_write(kc_a.ptr().cast(), k_a.ptr().cast(), pos_buf.ptr().cast(), n_kv * head_dim, kv_stride).unwrap();
             cache_write(vc_a.ptr().cast(), v_a.ptr().cast(), pos_buf.ptr().cast(), n_kv * head_dim, kv_stride).unwrap();
+            Device::synchronize().unwrap();
         }
         // Fused path.
         let q_b = up(&q);
         let k_b = up(&k);
         let v_b = up(&v);
-        let kc_b = Buffer::alloc(kv_stride * 4).unwrap();
-        let vc_b = Buffer::alloc(kv_stride * 4).unwrap();
+        let kc_b = Buffer::alloc((pos as usize + 1) * kv_stride * 4).unwrap();
+        let vc_b = Buffer::alloc((pos as usize + 1) * kv_stride * 4).unwrap();
+        let wq_b = up(&wq);
+        let wk_b = up(&wk);
         unsafe {
             qk_norm_rope_cache(
-                q_b.ptr().cast(), up(&wq).ptr().cast(), k_b.ptr().cast(), up(&wk).ptr().cast(),
+                q_b.ptr().cast(), wq_b.ptr().cast(), k_b.ptr().cast(), wk_b.ptr().cast(),
                 v_b.ptr().cast(), kc_b.ptr().cast(), vc_b.ptr().cast(), pos_buf.ptr().cast(),
                 n_head, n_kv, head_dim, kv_stride, eps, theta,
             )
             .unwrap();
         }
         Device::synchronize().unwrap();
-        for (name, a, b) in [
-            ("q", q_a, q_b),
-            ("k_cache", kc_a, kc_b),
-            ("v_cache", vc_a, vc_b),
-        ] {
+        let check = |name: &str, a: Buffer, b: Buffer, off: usize, n: usize| {
             let ga = bytes_to_f32s(&a.download().unwrap());
             let gb = bytes_to_f32s(&b.download().unwrap());
-            for (i, (x, y)) in ga.iter().zip(gb.iter()).enumerate() {
+            for (i, (x, y)) in ga[off..off + n].iter().zip(gb[off..off + n].iter()).enumerate() {
                 assert!((x - y).abs() < 2e-4 * x.abs().max(1.0), "{name}[{i}]: separate {x} vs fused {y}");
             }
-        }
+        };
+        check("q", q_a, q_b, 0, n_head * head_dim);
+        check("k_cache", kc_a, kc_b, pos as usize * kv_stride, n_kv * head_dim);
+        check("v_cache", vc_a, vc_b, pos as usize * kv_stride, n_kv * head_dim);
     }
 
     #[test]

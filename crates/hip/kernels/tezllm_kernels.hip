@@ -2578,6 +2578,7 @@ __global__ void qk_norm_rope_cache_kernel(float* __restrict__ q,
         float scale = rsqrtf(wave_block_sum2<256>(acc, red) / (float)head_dim + eps);
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
             row[i] = row[i] * scale * wq[i];
+        __syncthreads();  // rope reads pairs written by other threads
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             float freq = pos * __powf(theta, -2.0f * (float)i / (float)head_dim);
             float s, c;
@@ -2598,6 +2599,7 @@ __global__ void qk_norm_rope_cache_kernel(float* __restrict__ q,
         float scale = rsqrtf(wave_block_sum2<256>(acc, red) / (float)head_dim + eps);
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
             row[i] = row[i] * scale * wk[i];
+        __syncthreads();  // rope reads pairs written by other threads
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             float freq = pos * __powf(theta, -2.0f * (float)i / (float)head_dim);
             float s, c;
@@ -2606,6 +2608,7 @@ __global__ void qk_norm_rope_cache_kernel(float* __restrict__ q,
             row[i] = x0 * c - x1 * s;
             row[i + half] = x0 * s + x1 * c;
         }
+        __syncthreads();  // cache write reads rotated rows written by other threads
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
             if (FP16) {
                 k_cache_f16[(long long)pos * kv_stride + (long long)hkv * head_dim + i] =
