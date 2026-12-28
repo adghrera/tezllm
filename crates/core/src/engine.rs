@@ -63,7 +63,9 @@ fn gemv(
     x: *const f32,
     y: *mut f32,
 ) -> Result<()> {
-    if mmvq_enabled() && (dtype == 12 || dtype == 14) && cols % 256 == 0 {
+    if mmvq_enabled()
+        && ((dtype == 12 || dtype == 14) && cols % 256 == 0 || dtype == 8 && cols % 128 == 0)
+    {
         // SAFETY: same pointer validity requirements as hip::gemv.
         if unsafe { hip::gemv_mmvq(w, dtype, rows, cols, x, y) }.is_ok() {
             return Ok(());
@@ -85,8 +87,8 @@ fn gemv_mmvq_group(
     jobs: &[(*const std::ffi::c_void, i32, usize, *mut f32)],
 ) -> Result<()> {
     if mmvq_enabled()
-        && cols % 256 == 0
-        && jobs.iter().all(|(_, d, _, _)| *d == 12 || *d == 14)
+        && ((cols % 256 == 0 && jobs.iter().all(|(_, d, _, _)| *d == 12 || *d == 14))
+            || (cols % 128 == 0 && jobs.iter().all(|(_, d, _, _)| *d == 8)))
         && unsafe { hip::quantize_x8(x, qx.ptr().cast(), xs.ptr().cast(), cols) }.is_ok()
     {
         for &(w, d, rows, y) in jobs {

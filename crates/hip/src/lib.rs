@@ -2981,7 +2981,7 @@ mod tests {
         let cols = 512usize;
         let mut seed = 0x0123_4567_89AB_CDEF_u64;
         let x = random_f32s(cols, &mut seed);
-        for dtype in [refcpu::Q4_K, refcpu::Q6_K] {
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K, refcpu::Q8_0] {
             let bytes = make_matrix(dtype, rows, cols, &mut seed);
             let expected = refcpu::gemv(&bytes, dtype, rows, cols, &x);
             let wbuf = Buffer::upload(&bytes).unwrap();
@@ -3028,6 +3028,10 @@ mod tests {
             (refcpu::Q4_K, 2560, 4096, "o Q4_K"),
             (refcpu::Q6_K, 2560, 9728, "down Q6_K"),
             (refcpu::Q6_K, 151936, 2560, "lm_head Q6_K"),
+            // Q8_0 shapes (no Q8_0 tensors in the Qwen3-4B Q4_K_M file;
+            // these cover other quant files): gate-sized and down-sized.
+            (refcpu::Q8_0, 9728, 2560, "gate-as-Q8_0"),
+            (refcpu::Q8_0, 2560, 9728, "down-as-Q8_0"),
         ];
         for (dtype, rows, cols, label) in shapes {
             let x = random_f32s(cols, &mut seed);

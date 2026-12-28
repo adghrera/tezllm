@@ -780,3 +780,16 @@ L2-resident either way), so `sudot4` cannot beat the plain kernel
 batched — Q4_K stays B=1-only. MTP k=4 with the flag on is 19.0
 tok/s vs 30.3 plain; draft forwards dominate. T-021 stays open;
 the remaining lever for MTP is cheaper drafts, not GEMM kernels.
+
+## 2026-12-28 — T-019 Q8_0 MMVQ landed
+
+`gemv_q8_0_mmvq_kernel` (128-value chunks, signed int8 weights dotted
+directly via `sudot4`, no bias term, no shared byte-sum staging),
+dispatched for `cols % 128 == 0` behind `TEZLLM_GEMV_MMVQ=1` /
+`--gemv-mmvq` (default off). Correctness verified by
+`gemv_mmvq_matches_cpu_reference` (RMS vs `refcpu`); async-cold
+bandwidth 212–215 GB/s on gate/down shapes (near the 240 roofline).
+The Qwen3-4B Q4_K_M file has no Q8_0 tensors, so Qwen3 decode is
+unchanged (53.5 vs 46.6 tok/s with the flag); Q8_0 coverage matters
+for Q8_0 GGUF files. The remaining T-019 item is the llama.cpp-style
+K-split rewrite (8 warps/block, shared-memory partials).

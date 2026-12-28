@@ -698,6 +698,69 @@ __global__ void gemv_q4k_mmvq_kernel(const uint8_t* __restrict__ W,
 }
 
 // ---------------------------------------------------------------------------
+// MMVQ-style Q8_0 GEMV (T-019, third dtype): same warp-per-row layout and
+// shared-memory x staging as the Q4_K/Q6_K MMVQ kernels. Q8_0 weights are
+// signed int8 directly (no nibble packing, no bias term), one fp16 scale
+// per 32 values, so each lane dots one uint32 of weights against one uint32
+// of staged quantized x. 128-value chunks (4 sub-blocks of 34 bytes).
+// ---------------------------------------------------------------------------
+__global__ void gemv_q8_0_mmvq_kernel(const uint8_t* __restrict__ W,
+                                      const int8_t* __restrict__ qx,
+                                      const float* __restrict__ xs,
+                                      float* __restrict__ y,
+                                      int rows, long long row_bytes,
+                                      int n_blocks) {
+    extern __shared__ unsigned char mmvq_q8_0_smem[];
+    int8_t* sqx = (int8_t*)mmvq_q8_0_smem;
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    int cols = n_blocks * 128;
+    float* sxs = (float*)(mmvq_q8_0_smem + cols);
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    __syncthreads();
+    const uint8_t* wrow = W + (long long)warp * row_bytes;
+    int v = lane << 2;
+    int sub = v >> 5;   // sub-block (32 values) within the 128-value chunk
+    int off = v & 31;   // byte offset of the lane's 4 values in the sub-block
+    float acc0 = 0.f, acc1 = 0.f;
+    // Pipelined pair loop: load both chunks' data first, then compute.
+    int sb = 0;
+    for (; sb + 1 < n_blocks; sb += 2) {
+        const uint8_t* b0 = wrow + ((long long)sb * 4 + sub) * 34;
+        const uint8_t* b1 = wrow + ((long long)(sb + 1) * 4 + sub) * 34;
+        float d0 = fp16_to_fp32(*(const uint16_t*)b0);
+        float d1 = fp16_to_fp32(*(const uint16_t*)b1);
+        uint32_t q0 = (uint32_t)(*(const uint16_t*)(b0 + 2 + off)) |
+                      ((uint32_t)(*(const uint16_t*)(b0 + 4 + off)) << 16);
+        uint32_t q1 = (uint32_t)(*(const uint16_t*)(b1 + 2 + off)) |
+                      ((uint32_t)(*(const uint16_t*)(b1 + 4 + off)) << 16);
+        uint32_t xq0 = *(const uint32_t*)(sqx + sb * 128 + v);
+        uint32_t xq1 = *(const uint32_t*)(sqx + (sb + 1) * 128 + v);
+        acc0 = fmaf((float)mmvq_sudot4((int)q0, (int)xq0), d0 * sxs[(sb * 128 + v) >> 5], acc0);
+        acc1 = fmaf((float)mmvq_sudot4((int)q1, (int)xq1), d1 * sxs[((sb + 1) * 128 + v) >> 5], acc1);
+    }
+    for (; sb < n_blocks; ++sb) {
+        const uint8_t* b = wrow + ((long long)sb * 4 + sub) * 34;
+        float d = fp16_to_fp32(*(const uint16_t*)b);
+        uint32_t q = (uint32_t)(*(const uint16_t*)(b + 2 + off)) |
+                     ((uint32_t)(*(const uint16_t*)(b + 4 + off)) << 16);
+        uint32_t xq = *(const uint32_t*)(sqx + sb * 128 + v);
+        acc0 = fmaf((float)mmvq_sudot4((int)q, (int)xq), d * sxs[(sb * 128 + v) >> 5], acc0);
+    }
+#pragma unroll
+    for (int off2 = 16; off2 > 0; off2 >>= 1) {
+        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off2);
+        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off2);
+    }
+    if (lane == 0) y[warp] = acc0 + acc1;
+}
+
+
+// ---------------------------------------------------------------------------
 // MMVQ-style Q6_K GEMV (T-019, second dtype): same 256-thread warp-per-row
 // layout and shared-memory x staging as the Q4_K MMVQ kernel, but the 6-bit
 // values are packed into bytes (low 4 bits from ql, high 2 bits from qh)
@@ -2715,12 +2778,15 @@ int32_t tezllm_gemv_mmvq_preq(const void* w, int32_t dtype, int32_t rows, int32_
                               const int8_t* qx, const float* xs, float* y,
                               hipStream_t stream) {
     int mode;
-    if (mode_of(dtype, &mode) < 0 || (mode != MODE_Q4_K && mode != MODE_Q6_K)) return -1;
-    if ((cols & 255) != 0 || rows <= 0) return -1;
+    if (mode_of(dtype, &mode) < 0 ||
+        (mode != MODE_Q4_K && mode != MODE_Q6_K && mode != MODE_Q8_0)) return -1;
+    // Q4_K/Q6_K work in 256-value superblocks; Q8_0 in 128-value chunks.
+    if ((mode == MODE_Q8_0 ? (cols & 127) : (cols & 255)) != 0 || rows <= 0) return -1;
     long long rb = row_bytes_of(dtype, cols);
     if (rb < 0) return -1;
+    // Q8_0 has no bias term, so it needs no shared byte-sum staging.
     size_t smem_bytes = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
-                        (size_t)(cols >> 2) * sizeof(int32_t);
+                        (mode == MODE_Q8_0 ? 0 : (size_t)(cols >> 2) * sizeof(int32_t));
     // Block size is a tuning knob (TEZLLM_MMVQ_BLOCK, default 512):
     // one warp per row, so grid = ceil(rows / warps_per_block).
     static int threads = 0;
@@ -2734,6 +2800,9 @@ int32_t tezllm_gemv_mmvq_preq(const void* w, int32_t dtype, int32_t rows, int32_
     if (mode == MODE_Q6_K) {
         gemv_q6k_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
             (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+    } else if (mode == MODE_Q8_0) {
+        gemv_q8_0_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
+            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 7);
     } else {
         gemv_q4k_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
             (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
@@ -2744,8 +2813,9 @@ int32_t tezllm_gemv_mmvq_preq(const void* w, int32_t dtype, int32_t rows, int32_
 int32_t tezllm_gemv_mmvq(const void* w, int32_t dtype, int32_t rows, int32_t cols,
                          const float* x, float* y, hipStream_t stream) {
     int mode;
-    if (mode_of(dtype, &mode) < 0 || (mode != MODE_Q4_K && mode != MODE_Q6_K)) return -1;
-    if ((cols & 255) != 0 || rows <= 0) return -1;
+    if (mode_of(dtype, &mode) < 0 ||
+        (mode != MODE_Q4_K && mode != MODE_Q6_K && mode != MODE_Q8_0)) return -1;
+    if ((mode == MODE_Q8_0 ? (cols & 127) : (cols & 255)) != 0 || rows <= 0) return -1;
     long long rb = row_bytes_of(dtype, cols);
     if (rb < 0) return -1;
     if (cols > mmvq_cap) {

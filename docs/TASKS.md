@@ -462,7 +462,17 @@ Unless told otherwise, work the highest-priority incomplete task first.
 - **Note (2026-12-27):** *Landed for Q4_K + Q6_K* (warp-per-row, 512-thread blocks,
   shared-memory x staging, pipelined pair loop, sudot4 dots; bias via shared-memory
   byte sums; shared quantization across q/k/v and gate/up groups). Q8_0 still
-  pending. Measured async-cold (back-to-back, clocks boosted): gate Q4_K 185 GB/s,
+  pending.
+- **Update 2026-12-28 (Q8_0 landed):** `gemv_q8_0_mmvq_kernel` (128-value
+  chunks, signed int8 weights dotted directly, no bias term, no shared
+  byte-sum staging), dispatched for `cols % 128 == 0` in `gemv()` and
+  `gemv_mmvq_group`. Correctness verified by `gemv_mmvq_matches_cpu_reference`
+  (RMS vs `refcpu`); async-cold bandwidth 212–215 GB/s on gate/down
+  shapes (near the 240 roofline). The Qwen3-4B Q4_K_M file has no Q8_0
+  tensors, so Qwen3 decode is unchanged (53.5 vs 46.6 tok/s with the
+  flag); Q8_0 coverage matters for Q8_0 GGUF files. The remaining T-019
+  item is the llama.cpp-style K-split rewrite (8 warps/block,
+  shared-memory partials). Measured async-cold (back-to-back, clocks boosted): gate Q4_K 185 GB/s,
   down Q6_K 203, lm_head Q6_K 232 (roofline ~240); 96-token decode 52–55 tok/s
   with `--gemv-mmvq` vs 42–47 baseline. Short of the 60 tok/s bar: Q4_K gate/up
   caps ~190 GB/s (tried block 128–1024, quad unroll, branchless scales, shuffle
