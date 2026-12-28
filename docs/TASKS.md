@@ -397,8 +397,10 @@ Unless told otherwise, work the highest-priority incomplete task first.
   down Q6_K 203, lm_head Q6_K 232 (roofline ~240); 96-token decode 52–55 tok/s
   with `--gemv-mmvq` vs 42–47 baseline. Short of the 60 tok/s bar: Q4_K gate/up
   caps ~190 GB/s (tried block 128–1024, quad unroll, branchless scales, shuffle
-  broadcast — all neutral/regressed); the remaining gap is GEMV DRAM bandwidth,
-  not launch overhead (HIP graphs, T-016, are neutral).
+  broadcast, 2-rows-per-warp interleaved loads — all neutral/regressed); the
+  remaining gap is GEMV DRAM bandwidth, not launch overhead (HIP graphs, T-016,
+  are neutral). A true llama.cpp-style K-split (8 warps/block, shared-memory
+  partials) remains untried but is a rewrite, not a tweak.
 
 ### T-014 · Continuous batching for serving throughput
 

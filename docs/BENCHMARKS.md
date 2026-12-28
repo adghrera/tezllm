@@ -697,3 +697,11 @@ city"). `rmsnorm_kernel` now folds `x + addend` back into `x` in place
 unit test asserting the in-place stream update. Verified: "The capital of
 France is Paris.", chat answers correctly, 96-token decode 53–54 tok/s
 with `--gemv-mmvq`. All workspace + GPU test suites pass.
+
+## 2026-12-28 — 2-rows-per-warp MMVQ experiment (T-019): neutral, reverted
+
+Warp computing two rows with both rows' loads issued before either computes:
+gate Q4_K async-cold 194 vs 187 GB/s (within noise), 96-token decode 53.7–54.0
+vs 52.3–54.6 tok/s. Q4_K gate/up is instruction/latency-bound at ~190 GB/s in
+this layout, not outstanding-load-bound. Kernel reverted; remaining untried
+direction for Qwen3 GEMV is a full K-split rewrite (8 warps/block).
