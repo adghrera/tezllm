@@ -609,16 +609,16 @@ TEZLLM_DEV __forceinline__ int mmvq_bytesum(uint32_t w) {
 // Per-row dot bodies shared by the single-tensor MMVQ kernels and the
 // descriptor-based group kernel (T-026). The caller has staged qx/xs/sqsum
 // in shared memory; these compute one output row's dot for one warp.
-TEZLLM_DEV float mmvq_q4k_row(const uint8_t* wrow, const int8_t* sqx,
+TEZLLM_DEV float mmvq_q4k_row_range(const uint8_t* wrow, const int8_t* sqx,
                               const float* sxs, const int32_t* sqsum, int lane,
-                              int n_blocks) {
+                              int sb0, int n_blocks) {
     int m = lane;
     int g = m >> 3;
     int b4 = (m & 7) << 2;
     int j0 = g << 1;
     float acc0 = 0.f, acc1 = 0.f;
-    int sb = 0;
-    for (; sb + 1 < n_blocks; sb += 2) {
+    int sb = sb0;
+    for (; sb + 1 < sb0 + n_blocks; sb += 2) {
         const uint8_t* blk0 = wrow + (long long)sb * 144;
         const uint8_t* blk1 = blk0 + 144;
         uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk0 + 16 + (m << 2));
@@ -652,7 +652,7 @@ TEZLLM_DEV float mmvq_q4k_row(const uint8_t* wrow, const int8_t* sqx,
         acc1 = fmaf((float)sqsum[r1 >> 2], -B10 * sxs[r1 >> 5], acc1);
         acc1 = fmaf((float)sqsum[(r1 + 32) >> 2], -B11 * sxs[(r1 + 32) >> 5], acc1);
     }
-    for (; sb < n_blocks; ++sb) {
+    for (; sb < sb0 + n_blocks; ++sb) {
         const uint8_t* blk = wrow + (long long)sb * 144;
         uint32_t u = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
         uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
@@ -677,6 +677,12 @@ TEZLLM_DEV float mmvq_q4k_row(const uint8_t* wrow, const int8_t* sqx,
         acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
     }
     return acc0 + acc1;
+}
+
+TEZLLM_DEV float mmvq_q4k_row(const uint8_t* wrow, const int8_t* sqx,
+                              const float* sxs, const int32_t* sqsum, int lane,
+                              int n_blocks) {
+    return mmvq_q4k_row_range(wrow, sqx, sxs, sqsum, lane, 0, n_blocks);
 }
 
 TEZLLM_DEV float mmvq_q6k_row(const uint8_t* wrow, const int8_t* sqx,
@@ -1091,6 +1097,43 @@ __global__ void gemv_mmvq_group_kernel(const MmvqGroupDesc* __restrict__ descs,
         : mmvq_q6k_row(wrow, sqx, sxs, sqsum, lane, d.n_blocks);
     if (lane == 0) d.y[local_row] = acc;
 }
+// Q4_K MMVQ with 2 warps per row (T-027): a warp pair splits the row's
+// superblocks in half, then reduces via shared memory. 8 rows per
+// 256-thread block; x staged once per block as in the warp-per-row kernel.
+__global__ void gemv_q4k_mmvq_2warp_kernel(const uint8_t* __restrict__ W,
+                                           const int8_t* __restrict__ qx,
+                                           const float* __restrict__ xs,
+                                           float* __restrict__ y,
+                                           int rows, long long row_bytes,
+                                           int n_blocks) {
+    extern __shared__ unsigned char mmvq_2warp_smem[];
+    int8_t* sqx = (int8_t*)mmvq_2warp_smem;
+    int cols = n_blocks * 256;
+    float* sxs = (float*)(mmvq_2warp_smem + cols);
+    int32_t* sqsum = (int32_t*)(mmvq_2warp_smem + cols + (size_t)(cols >> 5) * sizeof(float));
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int row = warp >> 1;
+    int half = warp & 1;
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    for (int i = threadIdx.x; i < (cols >> 2); i += blockDim.x)
+        sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
+    __syncthreads();
+    if (row >= rows) return;
+    int half_blocks = (n_blocks + 1) >> 1;
+    int sb0 = half * half_blocks;
+    int cnt = min(half_blocks, n_blocks - sb0);
+    float acc = mmvq_q4k_row_range(W + (long long)row * row_bytes, sqx, sxs, sqsum,
+                                   lane, sb0, cnt);
+    __shared__ float pair_acc[16];
+    if (lane == 0) pair_acc[warp] = acc;
+    __syncthreads();
+    if (half == 0 && lane == 0) y[row] = pair_acc[warp] + pair_acc[warp + 1];
+}
+
 
 // ---------------------------------------------------------------------------
 // Fast Qwen4 GEMM/GEMV (T-021): same warp-per-row layout as the GEMM kernels
@@ -3142,6 +3185,21 @@ int32_t tezllm_gemv_mmvq_group(const MmvqGroupDesc* descs, const int32_t* row_cu
         descs, row_cum, n_groups, total_rows, qx, xs, cols);
     return launch_ok();
 }
+// 2-warp-per-row Q4_K MMVQ (T-027), over an already-quantized x.
+int32_t tezllm_gemv_q4k_mmvq_2warp(const void* w, int32_t rows, int32_t cols,
+                                   const int8_t* qx, const float* xs, float* y,
+                                   hipStream_t stream) {
+    if (rows <= 0 || (cols & 255) != 0) return -1;
+    long long rb = row_bytes_of(12, cols);
+    if (rb < 0) return -1;
+    size_t smem_bytes = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
+                        (size_t)(cols >> 2) * sizeof(int32_t);
+    dim3 grid((unsigned)((rows + 7) / 8)), block(256);
+    gemv_q4k_mmvq_2warp_kernel<<<grid, block, smem_bytes, stream>>>(
+        (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+    return launch_ok();
+}
+
 int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
                     const float* x, float* y, hipStream_t stream) {
     long long rb = row_bytes_of(dtype, cols);

@@ -276,6 +276,10 @@ extern "C" {
         w: *const c_void, dtype: i32, rows: i32, cols: i32,
         qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
     ) -> i32;
+    fn tezllm_gemv_q4k_mmvq_2warp(
+        w: *const c_void, rows: i32, cols: i32,
+        qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
+    ) -> i32;
     fn tezllm_gemv_mmvq_group(
         descs: *const MmvqGroupDesc, row_cum: *const i32,
         n_groups: i32, total_rows: i32,
@@ -684,6 +688,13 @@ pub unsafe fn gemv_mmvq_preq(
     qx: *const i8, xs: *const f32, y: *mut f32,
 ) -> Result<()> {
     finish(tezllm_gemv_mmvq_preq(w, dtype, rows as i32, cols as i32, qx, xs, y, current_stream()))
+}
+
+/// Q4_K MMVQ with 2 warps per row (T-027), over an already-quantized x.
+pub unsafe fn gemv_q4k_mmvq_2warp(
+    w: *const c_void, rows: usize, cols: usize, qx: *const i8, xs: *const f32, y: *mut f32,
+) -> Result<()> {
+    finish(tezllm_gemv_q4k_mmvq_2warp(w, rows as i32, cols as i32, qx, xs, y, current_stream()))
 }
 
 /// One MMVQ launch for several GEMV jobs over one shared quantized input.
@@ -1529,6 +1540,39 @@ mod tests {
             }
         }
         eprintln!("QKV group {:.1} GB/s | preq {:.1} GB/s", run_group(), run_preq());
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_q4k_2warp_bandwidth() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (9728usize, 2560usize);
+        let mut seed = 0x2_0001_0002_0003_u64;
+        let x = random_f32s(cols, &mut seed);
+        let wbytes = make_matrix(refcpu::Q4_K, rows, cols, &mut seed);
+        let wbuf = Buffer::upload(&wbytes).unwrap();
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let qx = Buffer::alloc(cols).unwrap();
+        let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+        let ybuf = Buffer::alloc(rows * 4).unwrap();
+        unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+        let wb = (rows * refcpu::row_bytes(refcpu::Q4_K, cols).unwrap()) as f64;
+        let bench = |f: &dyn Fn() -> Result<()>| -> f64 {
+            for _ in 0..10 { f().unwrap(); }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..100 { f().unwrap(); }
+            Device::synchronize().unwrap();
+            wb * 100.0 / t0.elapsed().as_secs_f64() / 1e9
+        };
+        let warp = bench(&|| unsafe {
+            gemv_mmvq_preq(wbuf.ptr(), refcpu::Q4_K, rows, cols, qx.ptr().cast(), xs.ptr().cast(), ybuf.ptr().cast())
+        });
+        let two = bench(&|| unsafe {
+            gemv_q4k_mmvq_2warp(wbuf.ptr(), rows, cols, qx.ptr().cast(), xs.ptr().cast(), ybuf.ptr().cast())
+        });
+        eprintln!("Q4_K gate warp-per-row {warp:.1} GB/s | 2-warp {two:.1} GB/s");
+        assert!((two - warp).abs() < 1e9, "sanity");
     }
 
     #[test]

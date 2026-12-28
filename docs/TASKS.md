@@ -687,6 +687,12 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Register pressure must stay under the spill threshold that killed the unroll-4 variant.
 - **Feature flag:** `TEZLLM_MMVQ_2WARP=1` env var; **default off**. Qwen3-only;
   disabling restores the warp-per-row kernel.
+- **Landed 2026-12-28 (neutral):** `gemv_q4k_mmvq_2warp_kernel` (warp pair
+  splits superblocks, shared-memory pair reduction), FFI, engine dispatch
+  behind `TEZLLM_MMVQ_2WARP=1`. Hip test passes (gate 302 vs 259 GB/s on
+  a hot buffer — above roofline, so L2-inflated). End-to-end 64-token
+  decode: 56.4 with 2warp+mmvq+fuse-qk vs 56.3 mmvq+fuse-qk. The pair
+  split does not lift Q4_K gate/up end-to-end; kept behind the flag.
 
 ### T-028 · Persistent Qwen3 decode layer kernel
 

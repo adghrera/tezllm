@@ -869,3 +869,12 @@ functions), behind `--gemv-group` / `TEZLLM_GEMV_GROUP=1`, default off.
 Hip test: correctness vs per-tensor preq passes; QKV async-cold 240 vs
 237 GB/s. End-to-end 64-token decode within noise of per-tensor (53–55
 tok/s both ways). Launch reduction alone is not the wall; T-027 next.
+
+
+## 2026-12-28 — T-027 2 warps per row for Q4_K (neutral)
+
+`gemv_q4k_mmvq_2warp_kernel`, behind `TEZLLM_MMVQ_2WARP=1`, default off.
+Hip test passes; isolated gate 302 vs 259 GB/s is L2-inflated (same
+buffer, above the 240 roofline). End-to-end 64-token decode 56.4 vs
+56.3 tok/s (with --gemv-mmvq --fuse-qk). No end-to-end gain; T-028
+(persistent kernel) is the remaining lever.
