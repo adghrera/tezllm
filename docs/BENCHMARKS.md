@@ -841,3 +841,13 @@ Prompt-lookup (`TEZLLM_QWEN4_LOOKUP=1`, >=4-token match, default draft
 k=4 18.0 / k=2 20.6; capital prompt cap 4 = 19.1, cap 8 = 20.1 vs
 fixed k=2 19.7. Both stay off by default; neither beats plain Qwen4
 decode (~30 tok/s).
+
+## 2026-12-28 — MoE-shape kernel bandwidth (plain wins)
+
+New `gemv_multi_moe_shape_bandwidth` hip test, async-cold, real Qwen4
+shapes: gate/up 18x512 Q4_K cols 2048 (shared input) plain 232 vs
+fast 181 GB/s; down 9x2048 Q5_K cols 512 plain 169; Q6_K down plain
+144 vs fast 111. Plain `gemv_multi` wins every MoE shape. Per-phase
+profile: MoE wall ~12 ms/token vs ~4.4 ms of kernel time at these
+rates — decode is serialization-bound by per-layer D2H round trips,
+not kernel bandwidth.

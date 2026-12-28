@@ -538,6 +538,15 @@ Unless told otherwise, work the highest-priority incomplete task first.
   (draft attn/ffn ~0.46/0.40 ms, head 2.3 ms dominates). MTP still
   loses to plain; the draft head GEMV (~2.3 ms of ~3.5 ms) is the
   remaining draft cost.
+- **Update 2026-12-28 (MoE shapes measured):** new `gemv_multi_moe_shape_bandwidth`
+  hip test (real shapes, async-cold): gate/up 18x512 Q4_K cols 2048 shared
+  input plain 232 vs fast 181 GB/s; down 9x2048 Q5_K cols 512 plain 169,
+  Q6_K plain 144 vs fast 111. Plain `gemv_multi` already wins every MoE
+  shape; the fast path only helps small batches. Qwen4 decode is
+  serialization-bound by per-layer D2H round trips (~160 syncs/token),
+  not MoE kernel bandwidth, so `TEZLLM_QWEN4_GEMM_FAST` stays ~30 tok/s
+  either way. Device-resident `res_hc` (hc_combine on device) is the
+  structural next step.
 - **Batched verification (2026-12-28):** `forward_batch` forwards k tokens
   in one pass (GEMM projections + one `gemv_batch` per MoE stage across
   positions; recurrent state stepped position-by-position), and

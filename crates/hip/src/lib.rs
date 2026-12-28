@@ -1671,6 +1671,83 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn gemv_multi_moe_shape_bandwidth() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // Real MoE shapes (Qwen4): gate/up = 18 groups x 512 rows, Q4_K,
+        // cols 2048, all sharing one input; down = 9 groups x 2048 rows,
+        // Q6_K, cols 512, one distinct input per group. Async-cold:
+        // back-to-back launches, sync once.
+        let run = |dtype: i32, groups: usize, rows: usize, cols: usize, shared: bool, fast: bool| -> f64 {
+            let mut seed = 0xCAFE_0000_0000_u64.wrapping_add(dtype as u64 * 97 + groups as u64);
+            let rb = refcpu::row_bytes(dtype, cols).unwrap() as i64;
+            let wbufs: Vec<Buffer> = (0..groups)
+                .map(|_| Buffer::upload(&make_matrix(dtype, rows, cols, &mut seed)).unwrap())
+                .collect();
+            let xs: Vec<Vec<f32>> = if shared {
+                vec![random_f32s(cols, &mut seed)]
+            } else {
+                (0..groups).map(|_| random_f32s(cols, &mut seed)).collect()
+            };
+            let xbufs: Vec<Buffer> = xs.iter().map(|x| Buffer::upload(&f32s_to_bytes(x)).unwrap()).collect();
+            let ybuf = Buffer::alloc(groups * rows * 4).unwrap();
+            let qxbufs: Vec<Buffer> = xbufs.iter().map(|_| Buffer::alloc(cols).unwrap()).collect();
+            let qxsbufs: Vec<Buffer> = xbufs.iter().map(|_| Buffer::alloc(cols / 32 * 4).unwrap()).collect();
+            for (i, xb) in xbufs.iter().enumerate() {
+                unsafe { quantize_x8_rows(xb.ptr().cast(), qxbufs[i].ptr().cast(), qxsbufs[i].ptr().cast(), 1, cols) }.unwrap();
+            }
+            let mut desc_bytes = Vec::new();
+            let mut cum: Vec<i32> = vec![0];
+            for (gi, wb) in wbufs.iter().enumerate() {
+                let xi = if shared { 0 } else { gi };
+                let y = unsafe { (ybuf.ptr().cast::<f32>()).add(gi * rows) };
+                if fast {
+                    desc_bytes.extend_from_slice(&(wb.ptr() as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(qxbufs[xi].ptr().cast::<i8>() as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(qxsbufs[xi].ptr().cast::<f32>() as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(y as usize).to_le_bytes());
+                } else {
+                    desc_bytes.extend_from_slice(&(wb.ptr() as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(xbufs[xi].ptr().cast::<f32>() as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(y as usize).to_le_bytes());
+                }
+                desc_bytes.extend_from_slice(&rb.to_le_bytes());
+                desc_bytes.extend_from_slice(&(rows as i32).to_le_bytes());
+                desc_bytes.extend_from_slice(&(cols as i32).to_le_bytes());
+                desc_bytes.extend_from_slice(&gemv_mode_of(dtype).unwrap().to_le_bytes());
+                desc_bytes.extend_from_slice(&(if cols % 256 == 0 { (cols / 256) as i32 } else { 0 }).to_le_bytes());
+                cum.push(cum.last().unwrap() + rows as i32);
+            }
+            let desc_buf = Buffer::upload(&desc_bytes).unwrap();
+            let cum_buf = Buffer::upload(&cum.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            let total_rows = groups * rows;
+            let wbytes = (groups * rows * rb as usize) as f64;
+            let launch = |desc_buf: &Buffer| {
+                if fast {
+                    unsafe { gemv_multi_fast(desc_buf.ptr() as *const GemvMultiDescQ, cum_buf.ptr() as *const i32, groups, total_rows) }
+                } else {
+                    unsafe { gemv_multi(desc_buf.ptr() as *const GemvMultiDesc, cum_buf.ptr() as *const i32, groups, total_rows) }
+                }
+            };
+            for _ in 0..10 { launch(&desc_buf).unwrap(); }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..100 { launch(&desc_buf).unwrap(); }
+            Device::synchronize().unwrap();
+            wbytes * 100.0 / t0.elapsed().as_secs_f64() / 1e9
+        };
+        eprintln!("gate/up 18x512 Q4_K cols2048 shared: plain {:.1} GB/s | fast {:.1} GB/s",
+            run(refcpu::Q4_K, 18, 512, 2048, true, false),
+            run(refcpu::Q4_K, 18, 512, 2048, true, true));
+        eprintln!("down 9x2048 Q6_K cols512 distinct: plain {:.1} GB/s | fast {:.1} GB/s",
+            run(refcpu::Q6_K, 9, 2048, 512, false, false),
+            run(refcpu::Q6_K, 9, 2048, 512, false, true));
+        // Real down-expert dtype is Q5_K (fast path does not cover it).
+        eprintln!("down 9x2048 Q5_K cols512 distinct: plain {:.1} GB/s",
+            run(refcpu::Q5_K, 9, 2048, 512, false, false));
+    }
+
+    #[test]
+    #[ignore]
     fn gemv_multi_fast_q4k_cols4096_debug() {
         let Some(_dev) = gpu_or_skip() else { return };
         for rows in [8usize, 37, 40] {
