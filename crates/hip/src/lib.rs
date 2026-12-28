@@ -253,7 +253,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
     fn tezllm_rmsnorm(
-        x: *const f32, addend: *const f32, w: *const f32, y: *mut f32,
+        x: *mut f32, addend: *const f32, w: *const f32, y: *mut f32,
         n_rows: i32, n_cols: i32, x_stride: i64, y_stride: i64, eps: f32,
         stream: *mut c_void,
     ) -> i32;
@@ -720,9 +720,11 @@ pub unsafe fn rmsnorm(
     x: *const f32, w: *const f32, y: *mut f32,
     n_rows: usize, n_cols: usize, x_stride: usize, y_stride: usize, eps: f32,
 ) -> Result<()> {
+    // SAFETY: kernel only writes through `x` when an addend is given;
+    // the plain path passes a null addend, so `x` is read-only here.
     finish(tezllm_rmsnorm(
-        x, std::ptr::null(), w, y, n_rows as i32, n_cols as i32, x_stride as i64,
-        y_stride as i64, eps, current_stream(),
+        x.cast_mut(), std::ptr::null(), w, y, n_rows as i32, n_cols as i32,
+        x_stride as i64, y_stride as i64, eps, current_stream(),
     ))
 }
 
@@ -733,8 +735,10 @@ pub unsafe fn rmsnorm_add(
     x: *const f32, addend: *const f32, w: *const f32, y: *mut f32,
     n_rows: usize, n_cols: usize, x_stride: usize, y_stride: usize, eps: f32,
 ) -> Result<()> {
+    // SAFETY: the fused path writes `x + addend` back into `x` in place;
+    // callers pass a mutable residual-stream buffer.
     finish(tezllm_rmsnorm(
-        x, addend, w, y, n_rows as i32, n_cols as i32, x_stride as i64,
+        x.cast_mut(), addend, w, y, n_rows as i32, n_cols as i32, x_stride as i64,
         y_stride as i64, eps, current_stream(),
     ))
 }
@@ -2136,6 +2140,46 @@ mod tests {
                 (got[i] - expected[i]).abs() < 1e-4,
                 "rmsnorm {i}: {} vs {}",
                 got[i], expected[i]
+            );
+        }
+
+        // rmsnorm_add: y = (x + addend) * rsqrt(mean((x+addend)^2)+eps) * w
+        let a = random_f32s(n, &mut seed);
+        let summed: Vec<f32> = x.iter().zip(&a).map(|(v, av)| v + av).collect();
+        let mean_sq = summed.iter().map(|v| v * v).sum::<f32>() / n as f32;
+        let scale = 1.0 / (mean_sq + 1e-6).sqrt();
+        let expected: Vec<f32> = summed.iter().zip(&w).map(|(v, wi)| v * scale * wi).collect();
+        let abuf = Buffer::upload(&f32s_to_bytes(&a)).unwrap();
+        unsafe {
+            rmsnorm_add(
+                xbuf.ptr().cast(),
+                abuf.ptr().cast(),
+                wbuf.ptr().cast(),
+                ybuf.ptr().cast(),
+                1,
+                n,
+                n,
+                n,
+                1e-6,
+            )
+        }
+        .unwrap();
+        Device::synchronize().unwrap();
+        let got = bytes_to_f32s(&ybuf.download().unwrap());
+        for i in 0..n {
+            assert!(
+                (got[i] - expected[i]).abs() < 1e-4,
+                "rmsnorm_add {i}: {} vs {}",
+                got[i], expected[i]
+            );
+        }
+        // The fused add folds the residual into `x` in place.
+        let got_x = bytes_to_f32s(&xbuf.download().unwrap());
+        for i in 0..n {
+            assert!(
+                (got_x[i] - summed[i]).abs() < 1e-5,
+                "rmsnorm_add stream {i}: {} vs {}",
+                got_x[i], summed[i]
             );
         }
 

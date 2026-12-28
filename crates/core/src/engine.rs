@@ -445,7 +445,7 @@ impl GpuBackend {
                     lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn, fp(&self.act), fp(&self.down),
                 )?;
                 // Residual add fused into the next layer's attention
-                // rmsnorm (see `residual_addend` below).
+                // pre-norm (`hip::rmsnorm_add` at the top of the loop).
             }
         }
 

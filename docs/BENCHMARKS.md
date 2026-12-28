@@ -684,3 +684,16 @@ Per-shape async-cold bandwidth (back-to-back launches, clocks boosted;
 remaining gap; tried block 128–1024, quad-superblock unroll, branchless scale
 decoding, shuffle header broadcast, `__ldcs` — all neutral or regressed.
 Residual adds fused into RMSNorm (`rmsnorm_add`) on the decode path.
+
+## 2026-12-28 — RMSNorm residual fusion fix (Qwen3 chat gibberish)
+
+The `rmsnorm_add` fusion landed in db32f73 computed `(x + addend)` into the
+norm output but never folded the addend back into the residual stream, so
+from layer 1 on, every pre-norm saw the bare embedding instead of the
+accumulated stream — coherent-looking stats, gibberish text (chat printed
+blank/whitespace; plain prompt produced "France does not have a capital
+city"). `rmsnorm_kernel` now folds `x + addend` back into `x` in place
+(plain `rmsnorm` passes a null addend, so its `x` stays read-only), with a
+unit test asserting the in-place stream update. Verified: "The capital of
+France is Paris.", chat answers correctly, 96-token decode 53–54 tok/s
+with `--gemv-mmvq`. All workspace + GPU test suites pass.

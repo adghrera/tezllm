@@ -1639,14 +1639,14 @@ __global__ void embed_kernel(const uint8_t* __restrict__ table,
 // ---------------------------------------------------------------------------
 // RMSNorm over rows: y[r, 0..n) = x[r, 0..n) * rsqrt(mean(x^2)+eps) * w
 // ---------------------------------------------------------------------------
-__global__ void rmsnorm_kernel(const float* __restrict__ x,
+__global__ void rmsnorm_kernel(float* __restrict__ x,
                                const float* __restrict__ addend,
                                const float* __restrict__ w,
                                float* __restrict__ y,
                                int n_cols, long long x_stride, long long y_stride,
                                float eps) {
     int row = blockIdx.x;
-    const float* xr = x + (long long)row * x_stride;
+    float* xr = x + (long long)row * x_stride;
     const float* ar = addend ? addend + (long long)row * x_stride : nullptr;
     float* yr = y + (long long)row * y_stride;
     float acc = 0.f;
@@ -1658,7 +1658,11 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x,
     float ss = wave_block_sum<256>(acc, red);
     float scale = rsqrtf(ss / (float)n_cols + eps);
     for (int i = threadIdx.x; i < n_cols; i += blockDim.x) {
-        yr[i] = (xr[i] + (ar ? ar[i] : 0.f)) * scale * w[i];
+        float v = xr[i] + (ar ? ar[i] : 0.f);
+        // Fold the residual into the stream in place, so the fused add
+        // accumulates exactly like a separate `add` launch would.
+        if (ar) xr[i] = v;
+        yr[i] = v * scale * w[i];
     }
 }
 
@@ -2698,7 +2702,7 @@ int32_t tezllm_embed(const void* table, int32_t dtype, const uint32_t* token_ptr
     return launch_ok();
 }
 
-int32_t tezllm_rmsnorm(const float* x, const float* addend, const float* w, float* y,
+int32_t tezllm_rmsnorm(float* x, const float* addend, const float* w, float* y,
                        int32_t n_rows, int32_t n_cols,
                        int64_t x_stride, int64_t y_stride, float eps,
                        hipStream_t stream) {
@@ -2789,10 +2793,6 @@ int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
                     int32_t n_heads_q, int32_t n_heads_kv,
                     int32_t head_dim, const int* pos_ptr, float scale,
                     int64_t kv_row_stride, hipStream_t stream) {
-    // head_dim > 256: the partial kernel's generic path is not worth it;
-    // the block kernel handles any head_dim. Everything else uses the
-    // fixed-32-tile split-K path (chunk derives from pos in-kernel), so
-    // one HIP graph serves every position.
     if (head_dim > 256) {
         dim3 grid((unsigned)n_heads_q), block(256);
         attn_kernel<<<grid, block, 0, stream>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
@@ -2814,7 +2814,6 @@ int32_t tezllm_attn_fp16(const float* q, const uint16_t* k_cache,
                          float* ml, int32_t n_heads_q, int32_t n_heads_kv,
                          int32_t head_dim, const int* pos_ptr, float scale,
                          int64_t kv_row_stride, hipStream_t stream) {
-    // Same dispatch as tezllm_attn, with fp16 K/V loads.
     if (head_dim > 256) {
         dim3 grid((unsigned)n_heads_q), block(256);
         attn_kernel_fp16<<<grid, block, 0, stream>>>(q, k_cache, v_cache, out, n_heads_q,
