@@ -465,11 +465,13 @@ impl HostTensor {
         g.xb_pin.borrow_mut().store(&f32_slice_to_bytes(&flat))?;
         g.xb.copy_from_pinned(&g.xb_pin.borrow(), flat.len() * 4)?;
         let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * rb) } as *const c_void;
-        if padded == 1 && gemm_fast_enabled(self.dtype, self.cols) {
-            // Fast sudot4 path (T-021), single token only: the staged
-            // kernel loses to the plain warp GEMM at B >= 2 (measured
-            // async-cold). Fall back to the plain GEMM on any error so
-            // a kernel regression can never corrupt output.
+        if gemm_fast_enabled(self.dtype, self.cols) && (padded == 1 || self.dtype == 14) {
+            // Fast sudot4 path (T-021): Q4_K only at B == 1 (its direct
+            // int8 loads win single-token, lose batched — the plain warp
+            // GEMM reads x from L2 just as cheaply); Q6_K at every B
+            // (staged kernel wins async-cold at B=1/4/8). Fall back to
+            // the plain GEMM on any error so a kernel regression can
+            // never corrupt output.
             let fast = unsafe {
                 tezllm_hip::gemm_fast(
                     w_base, self.dtype, rows, self.cols,

@@ -767,3 +767,16 @@ Q4_K 512×2048 87 vs 49 GB/s, Q6_K 2048×512 96 vs 48, Q8_0 512×2048
 30.1–30.2 tok/s with the flag vs 28.6–29.1 without (repeated runs).
 Still open: a B≥2 GEMM tiling that does not re-stage per token, and
 re-measuring T-020 MTP with the flag on.
+
+Follow-up (same day): fast GEMM kernels rewritten with 2048-col
+tiles, no `sqsum` pass (constant-vector bias dots), dual
+accumulators. Q6_K 2048×2048 now wins at every B (219/128/77 vs
+125/110/45 GB/s), so `gemm_rows` uses the fast path for Q6_K at all
+B; Q4_K B=1 switched to direct L2 int8 loads (218 vs 210 GB/s).
+Q4_K fast still loses at B≥2 (76 vs 98 GB/s at B=8): disassembly
+shows the fast kernel is instruction-equivalent to the plain warp
+GEMM (4 `v_dot4` + 4 FMAs per token per superblock vs 8 FMAs; x is
+L2-resident either way), so `sudot4` cannot beat the plain kernel
+batched — Q4_K stays B=1-only. MTP k=4 with the flag on is 19.0
+tok/s vs 30.3 plain; draft forwards dominate. T-021 stays open;
+the remaining lever for MTP is cheaper drafts, not GEMM kernels.

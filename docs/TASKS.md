@@ -401,6 +401,19 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Q8_0 512×2048: 152 vs 91) and loses at B≥2 (Q4_K 4096×2048 B=8: 61 vs
   101) and on Q6_K 2048×512 (95 vs 106). End-to-end Qwen4 decode was
   initially 27.8–28.0 tok/s with the flag vs 29.5 without.
+- **Update 2026-12-28 (B≥2 GEMM tiling attempt, Q6_K lifted):** the
+  Q4_K/Q6_K/Q8_0 fast GEMM kernels were rewritten with 2048-col tiles,
+  no `sqsum` pass (constant-vector bias dots), dual accumulators.
+  Async-cold: Q6_K 2048×2048 now wins at every B (219/128/77 vs
+  125/110/45 GB/s), so `gemm_rows` uses the fast path for Q6_K at
+  all B. Q4_K fast still loses at B≥2 (76 vs 98 GB/s at B=8): the
+  compiled kernels are instruction-equivalent (4 `v_dot4` + 4 FMAs
+  per token per superblock vs the plain kernel's 8 FMAs; x is
+  L2-resident either way), so `sudot4` cannot beat the plain warp
+  GEMM batched — Q4_K stays B=1-only. Q4_K B=1 now uses direct L2
+  int8 loads (no staging): 218 vs 210 GB/s. MTP k=4 with the flag
+  on is 19.0 tok/s vs 30.3 plain (draft forwards dominate); MTP
+  stays slower than plain.
 - **Update 2026-12-28 (block-cooperative staging, flag now wins):**
   `gemv_multi_fast_kernel` now stages the quantized input once per
   block when all warps share it (the common MoE/qkv case), with a

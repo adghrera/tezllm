@@ -860,7 +860,10 @@ __global__ void gemm_q4k_fast_kernel(const uint8_t* __restrict__ W,
                                      float* __restrict__ Y,
                                      int rows, long long row_bytes,
                                      int n_blocks, int cols) {
-    extern __shared__ unsigned char fast_gemm_smem[];
+    // Direct global int8 loads (L2-resident for B <= 8: the quantized
+    // inputs are B * cols bytes, <= 64 KB) instead of shared-memory
+    // staging: staging + __syncthreads cost more than the L2 loads
+    // they replace at B >= 2, where every warp reads the same inputs.
     int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     bool valid = warp < rows;
@@ -869,58 +872,37 @@ __global__ void gemm_q4k_fast_kernel(const uint8_t* __restrict__ W,
     float acc[B];
 #pragma unroll
     for (int t = 0; t < B; ++t) acc[t] = 0.f;
-    for (int sb0 = 0; sb0 < n_blocks; sb0 += 4) {
-        int nsb = min(4, n_blocks - sb0);
-        int tcols = nsb * 256;
-        int8_t* sqx = (int8_t*)fast_gemm_smem;
-        float* sxs = (float*)(fast_gemm_smem + B * tcols);
-        int32_t* sqsum = (int32_t*)(fast_gemm_smem + B * tcols + B * (tcols >> 5) * sizeof(float));
-        for (int i = threadIdx.x; i < B * (tcols >> 4); i += blockDim.x) {
-            int t = i / (tcols >> 4);
-            int j = i % (tcols >> 4);
-            reinterpret_cast<uint4*>(sqx)[i] =
-                reinterpret_cast<const uint4*>(QX + (long long)t * cols + sb0 * 256)[j];
-        }
-        for (int i = threadIdx.x; i < B * (tcols >> 5); i += blockDim.x) {
-            int t = i / (tcols >> 5);
-            int j = i % (tcols >> 5);
-            sxs[i] = XS[(long long)t * (cols >> 5) + (sb0 << 3) + j];
-        }
-        __syncthreads();
-        for (int i = threadIdx.x; i < B * (tcols >> 2); i += blockDim.x)
-            sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(sqx)[i]);
-        __syncthreads();
-        for (int tsb = 0; tsb < nsb; ++tsb) {
-            const uint8_t* blk = wrow + (long long)(sb0 + tsb) * 144;
-            uint32_t u = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
-            uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
-            uint32_t s[3] = { *reinterpret_cast<const uint32_t*>(blk + 4),
-                              *reinterpret_cast<const uint32_t*>(blk + 8),
-                              *reinterpret_cast<const uint32_t*>(blk + 12) };
-            float A0, B0, A1, B1;
-            mmvq_q4k_scales_from(s, j0, fp16_to_fp32((uint16_t)(hd & 0xFFFF)),
-                                 fp16_to_fp32((uint16_t)(hd >> 16)), A0, B0, A1, B1);
-            int r = tsb * 256 + (g << 6) + b4;
+    for (int sb = 0; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 144;
+        uint32_t u = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
+        uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+        uint32_t s[3] = { *reinterpret_cast<const uint32_t*>(blk + 4),
+                          *reinterpret_cast<const uint32_t*>(blk + 8),
+                          *reinterpret_cast<const uint32_t*>(blk + 12) };
+        float A0, B0, A1, B1;
+        mmvq_q4k_scales_from(s, j0, fp16_to_fp32((uint16_t)(hd & 0xFFFF)),
+                             fp16_to_fp32((uint16_t)(hd >> 16)), A0, B0, A1, B1);
+        int r = (g << 6) + b4;
 #pragma unroll
-            for (int t = 0; t < B; ++t) {
-                uint32_t xq0 = *(const uint32_t*)(sqx + t * tcols + r);
-                uint32_t xq1 = *(const uint32_t*)(sqx + t * tcols + r + 32);
-                float sc0 = sxs[t * (tcols >> 5) + (r >> 5)];
-                float sc1 = sxs[t * (tcols >> 5) + ((r + 32) >> 5)];
-                acc[t] = fmaf((float)mmvq_sudot4((int)(u & 0x0F0F0F0Fu), (int)xq0), A0 * sc0, acc[t]);
-                acc[t] = fmaf((float)mmvq_sudot4((int)((u >> 4) & 0x0F0F0F0Fu), (int)xq1), A1 * sc1, acc[t]);
-                acc[t] = fmaf((float)sqsum[t * (tcols >> 2) + (r >> 2)], -B0 * sc0, acc[t]);
-                acc[t] = fmaf((float)sqsum[t * (tcols >> 2) + ((r + 32) >> 2)], -B1 * sc1, acc[t]);
-            }
+        for (int t = 0; t < B; ++t) {
+            const int8_t* qrow = QX + (long long)t * cols + sb * 256;
+            uint32_t xq0 = *(const uint32_t*)(qrow + r);
+            uint32_t xq1 = *(const uint32_t*)(qrow + r + 32);
+            float sc0 = XS[(long long)t * (cols >> 5) + (sb << 3) + (r >> 5)];
+            float sc1 = XS[(long long)t * (cols >> 5) + (sb << 3) + ((r + 32) >> 5)];
+            acc[t] = fmaf((float)mmvq_sudot4((int)(u & 0x0F0F0F0Fu), (int)xq0), A0 * sc0, acc[t]);
+            acc[t] = fmaf((float)mmvq_sudot4((int)((u >> 4) & 0x0F0F0F0Fu), (int)xq1), A1 * sc1, acc[t]);
+            acc[t] = fmaf((float)mmvq_sudot4(0x01010101, (int)xq0), -B0 * sc0, acc[t]);
+            acc[t] = fmaf((float)mmvq_sudot4(0x01010101, (int)xq1), -B1 * sc1, acc[t]);
         }
-        __syncthreads();
     }
 #pragma unroll
     for (int t = 0; t < B; ++t) {
+        float accv = acc[t];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
-            acc[t] += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc[t], off);
-        if (valid && lane == 0) Y[(long long)t * rows + warp] = acc[t];
+            accv += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, accv, off);
+        if (valid && lane == 0) Y[(long long)t * rows + warp] = accv;
     }
 }
 
@@ -936,15 +918,14 @@ __global__ void gemm_q6k_fast_kernel(const uint8_t* __restrict__ W,
     int lane = threadIdx.x & 31;
     bool valid = warp < rows;
     const uint8_t* wrow = W + (long long)min(warp, rows - 1) * row_bytes;
-    float acc[B];
+    float acc0[B], acc1[B];
 #pragma unroll
-    for (int t = 0; t < B; ++t) acc[t] = 0.f;
-    for (int sb0 = 0; sb0 < n_blocks; sb0 += 4) {
-        int nsb = min(4, n_blocks - sb0);
+    for (int t = 0; t < B; ++t) { acc0[t] = 0.f; acc1[t] = 0.f; }
+    for (int sb0 = 0; sb0 < n_blocks; sb0 += 8) {
+        int nsb = min(8, n_blocks - sb0);
         int tcols = nsb * 256;
         int8_t* sqx = (int8_t*)fast_gemm_smem;
         float* sxs = (float*)(fast_gemm_smem + B * tcols);
-        int32_t* sqsum = (int32_t*)(fast_gemm_smem + B * tcols + B * (tcols >> 5) * sizeof(float));
         for (int i = threadIdx.x; i < B * (tcols >> 4); i += blockDim.x) {
             int t = i / (tcols >> 4);
             int j = i % (tcols >> 4);
@@ -956,9 +937,6 @@ __global__ void gemm_q6k_fast_kernel(const uint8_t* __restrict__ W,
             int j = i % (tcols >> 5);
             sxs[i] = XS[(long long)t * (cols >> 5) + (sb0 << 3) + j];
         }
-        __syncthreads();
-        for (int i = threadIdx.x; i < B * (tcols >> 2); i += blockDim.x)
-            sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(sqx)[i]);
         __syncthreads();
         for (int tsb = 0; tsb < nsb; ++tsb) {
             const uint8_t* blk = wrow + (long long)(sb0 + tsb) * 210;
@@ -984,8 +962,9 @@ __global__ void gemm_q6k_fast_kernel(const uint8_t* __restrict__ W,
                 for (int t = 0; t < B; ++t) {
                     uint32_t xq = *(const uint32_t*)(sqx + t * tcols + r);
                     float P = d * (float)(int8_t)sc * sxs[t * (tcols >> 5) + (r >> 5)];
-                    acc[t] = fmaf((float)mmvq_sudot4((int)packed, (int)xq), P, acc[t]);
-                    acc[t] = fmaf((float)sqsum[t * (tcols >> 2) + (r >> 2)], -32.f * P, acc[t]);
+                    float& acc = (tsb & 1) ? acc1[t] : acc0[t];
+                    acc = fmaf((float)mmvq_sudot4((int)packed, (int)xq), P, acc);
+                    acc = fmaf((float)mmvq_sudot4(0x01010101, (int)xq), -32.f * P, acc);
                 }
             }
         }
@@ -993,10 +972,11 @@ __global__ void gemm_q6k_fast_kernel(const uint8_t* __restrict__ W,
     }
 #pragma unroll
     for (int t = 0; t < B; ++t) {
+        float acc = acc0[t] + acc1[t];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
-            acc[t] += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc[t], off);
-        if (valid && lane == 0) Y[(long long)t * rows + warp] = acc[t];
+            acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+        if (valid && lane == 0) Y[(long long)t * rows + warp] = acc;
     }
 }
 
@@ -1012,16 +992,15 @@ __global__ void gemm_q8_0_fast_kernel(const uint8_t* __restrict__ W,
     int lane = threadIdx.x & 31;
     bool valid = warp < rows;
     const uint8_t* wrow = W + (long long)min(warp, rows - 1) * row_bytes;
-    float acc[B];
+    float acc0[B], acc1[B];
 #pragma unroll
-    for (int t = 0; t < B; ++t) acc[t] = 0.f;
+    for (int t = 0; t < B; ++t) { acc0[t] = 0.f; acc1[t] = 0.f; }
     int n_chunks = cols >> 7;
-    for (int c0 = 0; c0 < n_chunks; c0 += 8) {
-        int nch = min(8, n_chunks - c0);
+    for (int c0 = 0; c0 < n_chunks; c0 += 16) {
+        int nch = min(16, n_chunks - c0);
         int tcols = nch * 128;
         int8_t* sqx = (int8_t*)fast_gemm_smem;
         float* sxs = (float*)(fast_gemm_smem + B * tcols);
-        int32_t* sqsum = (int32_t*)(fast_gemm_smem + B * tcols + B * (tcols >> 5) * sizeof(float));
         for (int i = threadIdx.x; i < B * (tcols >> 4); i += blockDim.x) {
             int t = i / (tcols >> 4);
             int j = i % (tcols >> 4);
@@ -1033,9 +1012,6 @@ __global__ void gemm_q8_0_fast_kernel(const uint8_t* __restrict__ W,
             int j = i % (tcols >> 5);
             sxs[i] = XS[(long long)t * (cols >> 5) + (c0 << 2) + j];
         }
-        __syncthreads();
-        for (int i = threadIdx.x; i < B * (tcols >> 2); i += blockDim.x)
-            sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(sqx)[i]);
         __syncthreads();
         for (int tc = 0; tc < nch; ++tc) {
             int v0 = (c0 + tc) * 128 + (lane << 2);
@@ -1049,30 +1025,22 @@ __global__ void gemm_q8_0_fast_kernel(const uint8_t* __restrict__ W,
             for (int t = 0; t < B; ++t) {
                 uint32_t xq = *(const uint32_t*)(sqx + t * tcols + r);
                 float P = d * sxs[t * (tcols >> 5) + (r >> 5)];
-                acc[t] = fmaf((float)mmvq_sudot4((int)q, (int)xq), P, acc[t]);
+                float& acc = (tc & 1) ? acc1[t] : acc0[t];
+                acc = fmaf((float)mmvq_sudot4((int)q, (int)xq), P, acc);
             }
         }
         __syncthreads();
     }
 #pragma unroll
     for (int t = 0; t < B; ++t) {
+        float acc = acc0[t] + acc1[t];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
-            acc[t] += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc[t], off);
-        if (valid && lane == 0) Y[(long long)t * rows + warp] = acc[t];
+            acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+        if (valid && lane == 0) Y[(long long)t * rows + warp] = acc;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Batched GEMM: Y[t][o] = sum_i W[o,i] * X[t,i] for t in [0, B).
-// Same warp-per-row layout as the GEMV warp kernels, but each lane keeps B
-// accumulators and loads the dequantized weight once, reusing it across all
-// B activation rows — the weight traffic (the decode bottleneck) drops by
-// ~B. X is [B][cols] row-major, Y is [B][rows] row-major. Fast paths need
-// cols % 256 == 0 (Q4_K/Q6_K) or % 128 == 0 (Q8_0) for aligned vector
-// loads; other shapes take the generic warp kernel below, which strides
-// over cols with dequant_at and handles every dtype.
-// ---------------------------------------------------------------------------
 template <int B>
 __global__ void gemm_q4k_warp_kernel(const uint8_t* __restrict__ W,
                                      const float* __restrict__ X,
@@ -2929,9 +2897,9 @@ int32_t tezllm_gemm_fast(const void* w, int32_t dtype, int32_t rows, int32_t col
     if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
     if (n_tokens != 1 && n_tokens != 2 && n_tokens != 4 && n_tokens != 8) return -1;
     dim3 grid((unsigned)((rows + 7) / 8)), block(256);
-    // Shared-memory budget for the largest tile (1024 cols): B * (1024
-    // int8 + 32 fp32 scales + 256 int32 byte sums).
-    size_t smem = (size_t)n_tokens * (1024 + 128 + 1024);
+    // Shared-memory budget for the largest tile (2048 cols): B * (2048
+    // int8 + 256 fp32 scales); bias terms use constant-vector dots.
+    size_t smem = (size_t)n_tokens * (2048 + 1024);
     if (mode == MODE_Q4_K && (cols % 256) == 0) {
         int n_blocks = cols / 256;
         if (n_tokens == 1) { gemm_q4k_fast_kernel<1><<<grid, block, smem, 0>>>((const uint8_t*)w, qx, xs, y, rows, rb, n_blocks, cols); }
