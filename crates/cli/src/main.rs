@@ -124,6 +124,11 @@ enum Cmd {
         #[arg(long)]
         fuse_qk: bool,
 
+        /// Single MMVQ launch per QKV / gate-up group (T-026, Qwen3
+        /// only). Same as TEZLLM_GEMV_GROUP=1. Off by default.
+        #[arg(long)]
+        gemv_group: bool,
+
         /// HIP graphs (T-016): capture one decode step and replay it per
         /// token. Same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
@@ -221,6 +226,11 @@ enum Cmd {
         #[arg(long)]
         fuse_qk: bool,
 
+        /// Single MMVQ launch per QKV / gate-up group (T-026, Qwen3
+        /// only). Same as TEZLLM_GEMV_GROUP=1. Off by default.
+        #[arg(long)]
+        gemv_group: bool,
+
         /// HIP graphs (T-016): same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
         hip_graphs: bool,
@@ -281,6 +291,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             kv_fp16,
             gemv_mmvq,
             fuse_qk,
+            gemv_group,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -298,6 +309,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if fuse_qk {
                 std::env::set_var("TEZLLM_FUSE_QK", "1");
+            }
+            if gemv_group {
+                std::env::set_var("TEZLLM_GEMV_GROUP", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
@@ -362,6 +376,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             kv_fp16,
             gemv_mmvq,
             fuse_qk,
+            gemv_group,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -379,6 +394,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if fuse_qk {
                 std::env::set_var("TEZLLM_FUSE_QK", "1");
+            }
+            if gemv_group {
+                std::env::set_var("TEZLLM_GEMV_GROUP", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");

@@ -605,6 +605,172 @@ TEZLLM_DEV __forceinline__ int mmvq_bytesum(uint32_t w) {
            (int)(int8_t)(w >> 24);
 }
 
+
+// Per-row dot bodies shared by the single-tensor MMVQ kernels and the
+// descriptor-based group kernel (T-026). The caller has staged qx/xs/sqsum
+// in shared memory; these compute one output row's dot for one warp.
+TEZLLM_DEV float mmvq_q4k_row(const uint8_t* wrow, const int8_t* sqx,
+                              const float* sxs, const int32_t* sqsum, int lane,
+                              int n_blocks) {
+    int m = lane;
+    int g = m >> 3;
+    int b4 = (m & 7) << 2;
+    int j0 = g << 1;
+    float acc0 = 0.f, acc1 = 0.f;
+    int sb = 0;
+    for (; sb + 1 < n_blocks; sb += 2) {
+        const uint8_t* blk0 = wrow + (long long)sb * 144;
+        const uint8_t* blk1 = blk0 + 144;
+        uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk0 + 16 + (m << 2));
+        uint32_t u1 = *reinterpret_cast<const uint32_t*>(blk1 + 16 + (m << 2));
+        uint32_t hd0 = *reinterpret_cast<const uint32_t*>(blk0);
+        uint32_t hd1 = *reinterpret_cast<const uint32_t*>(blk1);
+        uint32_t s0[3], s1[3];
+        s0[0] = *reinterpret_cast<const uint32_t*>(blk0 + 4);
+        s0[1] = *reinterpret_cast<const uint32_t*>(blk0 + 8);
+        s0[2] = *reinterpret_cast<const uint32_t*>(blk0 + 12);
+        s1[0] = *reinterpret_cast<const uint32_t*>(blk1 + 4);
+        s1[1] = *reinterpret_cast<const uint32_t*>(blk1 + 8);
+        s1[2] = *reinterpret_cast<const uint32_t*>(blk1 + 12);
+        int r0 = sb * 256 + (g << 6) + b4;
+        int r1 = r0 + 256;
+        uint32_t xq00 = *(const uint32_t*)(sqx + r0);
+        uint32_t xq01 = *(const uint32_t*)(sqx + r0 + 32);
+        uint32_t xq10 = *(const uint32_t*)(sqx + r1);
+        uint32_t xq11 = *(const uint32_t*)(sqx + r1 + 32);
+        float A00, B00, A01, B01, A10, B10, A11, B11;
+        mmvq_q4k_scales_from(s0, j0, fp16_to_fp32((uint16_t)(hd0 & 0xFFFF)),
+                             fp16_to_fp32((uint16_t)(hd0 >> 16)), A00, B00, A01, B01);
+        mmvq_q4k_scales_from(s1, j0, fp16_to_fp32((uint16_t)(hd1 & 0xFFFF)),
+                             fp16_to_fp32((uint16_t)(hd1 >> 16)), A10, B10, A11, B11);
+        acc0 = fmaf((float)mmvq_sudot4((int)(u0 & 0x0F0F0F0Fu), (int)xq00), A00 * sxs[r0 >> 5], acc0);
+        acc0 = fmaf((float)mmvq_sudot4((int)((u0 >> 4) & 0x0F0F0F0Fu), (int)xq01), A01 * sxs[(r0 + 32) >> 5], acc0);
+        acc0 = fmaf((float)sqsum[r0 >> 2], -B00 * sxs[r0 >> 5], acc0);
+        acc0 = fmaf((float)sqsum[(r0 + 32) >> 2], -B01 * sxs[(r0 + 32) >> 5], acc0);
+        acc1 = fmaf((float)mmvq_sudot4((int)(u1 & 0x0F0F0F0Fu), (int)xq10), A10 * sxs[r1 >> 5], acc1);
+        acc1 = fmaf((float)mmvq_sudot4((int)((u1 >> 4) & 0x0F0F0F0Fu), (int)xq11), A11 * sxs[(r1 + 32) >> 5], acc1);
+        acc1 = fmaf((float)sqsum[r1 >> 2], -B10 * sxs[r1 >> 5], acc1);
+        acc1 = fmaf((float)sqsum[(r1 + 32) >> 2], -B11 * sxs[(r1 + 32) >> 5], acc1);
+    }
+    for (; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 144;
+        uint32_t u = *reinterpret_cast<const uint32_t*>(blk + 16 + (m << 2));
+        uint32_t hd = *reinterpret_cast<const uint32_t*>(blk);
+        uint32_t s[3];
+        s[0] = *reinterpret_cast<const uint32_t*>(blk + 4);
+        s[1] = *reinterpret_cast<const uint32_t*>(blk + 8);
+        s[2] = *reinterpret_cast<const uint32_t*>(blk + 12);
+        float A0, B0, A1, B1;
+        mmvq_q4k_scales_from(s, j0, fp16_to_fp32((uint16_t)(hd & 0xFFFF)),
+                             fp16_to_fp32((uint16_t)(hd >> 16)), A0, B0, A1, B1);
+        int r = sb * 256 + (g << 6) + b4;
+        uint32_t xq0 = *(const uint32_t*)(sqx + r);
+        uint32_t xq1 = *(const uint32_t*)(sqx + r + 32);
+        acc0 = fmaf((float)mmvq_sudot4((int)(u & 0x0F0F0F0Fu), (int)xq0), A0 * sxs[r >> 5], acc0);
+        acc0 = fmaf((float)mmvq_sudot4((int)((u >> 4) & 0x0F0F0F0Fu), (int)xq1), A1 * sxs[(r + 32) >> 5], acc0);
+        acc0 = fmaf((float)sqsum[r >> 2], -B0 * sxs[r >> 5], acc0);
+        acc0 = fmaf((float)sqsum[(r + 32) >> 2], -B1 * sxs[(r + 32) >> 5], acc0);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
+        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
+    }
+    return acc0 + acc1;
+}
+
+TEZLLM_DEV float mmvq_q6k_row(const uint8_t* wrow, const int8_t* sqx,
+                              const float* sxs, const int32_t* sqsum, int lane,
+                              int n_blocks) {
+    float acc0 = 0.f, acc1 = 0.f;
+    int sb = 0;
+    for (; sb + 1 < n_blocks; sb += 2) {
+        const uint8_t* blk0 = wrow + (long long)sb * 210;
+        const uint8_t* blk1 = blk0 + 210;
+        float d0 = fp16_to_fp32(*(const uint16_t*)(blk0 + 208));
+        float d1 = fp16_to_fp32(*(const uint16_t*)(blk1 + 208));
+        uint32_t qlb0[2], qlb1[2];
+        uint32_t qhb0[2], qhb1[2];
+        uint8_t sc0[2], sc1[2];
+        uint32_t xq0[2], xq1[2];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int s = p * 8 + (lane >> 2);
+            int v = s * 16 + (lane & 3) * 4;
+            qlb0[p] = *(const uint32_t*)(blk0 + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
+            qhb0[p] = *(const uint32_t*)(blk0 + 128 + (v >> 7) * 32 + (v & 31));
+            sc0[p] = *(const uint8_t*)(blk0 + 192 + s);
+            xq0[p] = *(const uint32_t*)(sqx + sb * 256 + v);
+            qlb1[p] = *(const uint32_t*)(blk1 + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
+            qhb1[p] = *(const uint32_t*)(blk1 + 128 + (v >> 7) * 32 + (v & 31));
+            sc1[p] = *(const uint8_t*)(blk1 + 192 + s);
+            xq1[p] = *(const uint32_t*)(sqx + (sb + 1) * 256 + v);
+        }
+        float& acc_lo = acc0;
+        float& acc_hi = acc1;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int s = p * 8 + (lane >> 2);
+            int v = s * 16 + (lane & 3) * 4;
+            uint32_t packed = 0;
+            int sh = 2 * ((v >> 5) & 3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t qlb = (qlb0[p] >> (8 * j)) & 0xFFu;
+                uint32_t low = ((v >> 5) & 3) < 2 ? (qlb & 0xFu) : (qlb >> 4);
+                uint32_t high = ((qhb0[p] >> (8 * j)) >> sh) & 3u;
+                packed |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
+            }
+            float P0 = d0 * (float)(int8_t)sc0[p] * sxs[(sb * 256 + v) >> 5];
+            acc_lo = fmaf((float)mmvq_sudot4((int)packed, (int)xq0[p]), P0, acc_lo);
+            acc_lo = fmaf((float)sqsum[(sb * 256 + v) >> 2], -32.f * P0, acc_lo);
+            uint32_t packed1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t qlb = (qlb1[p] >> (8 * j)) & 0xFFu;
+                uint32_t low = ((v >> 5) & 3) < 2 ? (qlb & 0xFu) : (qlb >> 4);
+                uint32_t high = ((qhb1[p] >> (8 * j)) >> sh) & 3u;
+                packed1 |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
+            }
+            float P1 = d1 * (float)(int8_t)sc1[p] * sxs[((sb + 1) * 256 + v) >> 5];
+            acc_hi = fmaf((float)mmvq_sudot4((int)packed1, (int)xq1[p]), P1, acc_hi);
+            acc_hi = fmaf((float)sqsum[((sb + 1) * 256 + v) >> 2], -32.f * P1, acc_hi);
+        }
+    }
+    for (; sb < n_blocks; ++sb) {
+        const uint8_t* blk = wrow + (long long)sb * 210;
+        float d = fp16_to_fp32(*(const uint16_t*)(blk + 208));
+        float acc = 0.f;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int s = p * 8 + (lane >> 2);
+            int v = s * 16 + (lane & 3) * 4;
+            uint32_t qlb0 = *(const uint32_t*)(blk + ((v >> 7) * 64 + (v & 31) + (((v >> 5) & 3) & 1) * 32));
+            uint32_t qhb = *(const uint32_t*)(blk + 128 + (v >> 7) * 32 + (v & 31));
+            uint8_t sc = *(const uint8_t*)(blk + 192 + s);
+            uint32_t xq = *(const uint32_t*)(sqx + sb * 256 + v);
+            uint32_t packed = 0;
+            int sh = 2 * ((v >> 5) & 3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t qlb = (qlb0 >> (8 * j)) & 0xFFu;
+                uint32_t low = ((v >> 5) & 3) < 2 ? (qlb & 0xFu) : (qlb >> 4);
+                uint32_t high = ((qhb >> (8 * j)) >> sh) & 3u;
+                packed |= ((low | (high << 4)) & 0x3Fu) << (8 * j);
+            }
+            float P = d * (float)(int8_t)sc * sxs[(sb * 256 + v) >> 5];
+            acc = fmaf((float)mmvq_sudot4((int)packed, (int)xq), P, acc);
+            acc = fmaf((float)sqsum[(sb * 256 + v) >> 2], -32.f * P, acc);
+        }
+        acc0 += acc;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
+        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
+    }
+    return acc0 + acc1;
+}
 __global__ void gemv_q4k_mmvq_kernel(const uint8_t* __restrict__ W,
                                      const int8_t* __restrict__ qx,
                                      const float* __restrict__ xs,
@@ -879,6 +1045,51 @@ __global__ void gemv_q6k_mmvq_kernel(const uint8_t* __restrict__ W,
         acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
     }
     if (lane == 0) y[warp] = acc0 + acc1;
+}
+
+// Descriptor-based MMVQ group kernel (T-026): several GEMV jobs over one
+// shared input in a single launch. Each warp computes one output row of
+// one descriptor; the quantized activation is staged once per block.
+// mode: 0 = Q4_K, 1 = Q6_K. row_cum is the prefix sum of descriptor rows.
+struct MmvqGroupDesc {
+    const uint8_t* w;
+    float* y;
+    long long row_bytes;
+    int32_t rows;
+    int32_t cols;
+    int32_t mode;
+    int32_t n_blocks;
+};
+
+__global__ void gemv_mmvq_group_kernel(const MmvqGroupDesc* __restrict__ descs,
+                                       const int32_t* __restrict__ row_cum,
+                                       int32_t n_groups, int32_t total_rows,
+                                       const int8_t* __restrict__ qx,
+                                       const float* __restrict__ xs,
+                                       int32_t cols) {
+    extern __shared__ unsigned char mmvq_group_smem[];
+    int8_t* sqx = (int8_t*)mmvq_group_smem;
+    float* sxs = (float*)(mmvq_group_smem + cols);
+    int32_t* sqsum = (int32_t*)(mmvq_group_smem + cols + (size_t)(cols >> 5) * sizeof(float));
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    for (int i = threadIdx.x; i < (cols >> 2); i += blockDim.x)
+        sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
+    __syncthreads();
+    if (warp >= total_rows) return;
+    int gi = 0;
+    while (gi + 1 < n_groups && warp >= row_cum[gi + 1]) ++gi;
+    const MmvqGroupDesc& d = descs[gi];
+    int local_row = warp - row_cum[gi];
+    const uint8_t* wrow = d.w + (long long)local_row * d.row_bytes;
+    float acc = (d.mode == 0)
+        ? mmvq_q4k_row(wrow, sqx, sxs, sqsum, lane, d.n_blocks)
+        : mmvq_q6k_row(wrow, sqx, sxs, sqsum, lane, d.n_blocks);
+    if (lane == 0) d.y[local_row] = acc;
 }
 
 // ---------------------------------------------------------------------------
@@ -2916,6 +3127,21 @@ int32_t tezllm_gemv_mmvq(const void* w, int32_t dtype, int32_t rows, int32_t col
     return tezllm_gemv_mmvq_preq(w, dtype, rows, cols, mmvq_qx_buf, mmvq_xs_buf, y, stream);
 }
 
+
+// MMVQ group launch (T-026): one launch for several GEMV jobs over one
+// shared quantized input. Descriptors are uploaded by the caller.
+int32_t tezllm_gemv_mmvq_group(const MmvqGroupDesc* descs, const int32_t* row_cum,
+                                int32_t n_groups, int32_t total_rows,
+                                const int8_t* qx, const float* xs, int32_t cols,
+                                hipStream_t stream) {
+    if (n_groups <= 0 || total_rows <= 0 || (cols & 255) != 0) return -1;
+    size_t smem_bytes = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
+                        (size_t)(cols >> 2) * sizeof(int32_t);
+    dim3 grid((unsigned)((total_rows + 15) / 16)), block(512);
+    gemv_mmvq_group_kernel<<<grid, block, smem_bytes, stream>>>(
+        descs, row_cum, n_groups, total_rows, qx, xs, cols);
+    return launch_ok();
+}
 int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
                     const float* x, float* y, hipStream_t stream) {
     long long rb = row_bytes_of(dtype, cols);

@@ -62,6 +62,12 @@ fn fuse_qk_enabled() -> bool {
     *ONCE.get_or_init(|| std::env::var("TEZLLM_FUSE_QK").is_ok())
 }
 
+/// Single MMVQ launch per QKV / gate-up group (T-026). Default off.
+fn gemv_group_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("TEZLLM_GEMV_GROUP").is_ok())
+}
+
 fn gemv(
     w: *const std::ffi::c_void,
     dtype: i32,
@@ -89,10 +95,69 @@ fn gemv(
 fn gemv_mmvq_group(
     qx: &Buffer,
     xs: &Buffer,
+    desc_buf: &mut Buffer,
+    cum_buf: &mut Buffer,
+    desc_cache: &mut Vec<u8>,
+    cum_cache: &mut Vec<i32>,
     x: *const f32,
     cols: usize,
     jobs: &[(*const std::ffi::c_void, i32, usize, *mut f32)],
 ) -> Result<()> {
+    if mmvq_enabled() && gemv_group_enabled() && cols % 256 == 0
+        && !jobs.is_empty()
+        && jobs.iter().all(|(_, d, _, _)| *d == 12 || *d == 14)
+        && unsafe { hip::quantize_x8(x, qx.ptr().cast(), xs.ptr().cast(), cols) }.is_ok()
+    {
+        // One descriptor launch for the whole group (T-026).
+        let mut descs: Vec<tezllm_hip::MmvqGroupDesc> = Vec::with_capacity(jobs.len());
+        let mut cum: Vec<i32> = vec![0];
+        for &(w, d, rows, y) in jobs {
+            let rb = tezllm_hip::refcpu::row_bytes(d, cols).ok_or_else(|| CoreError::Config(format!("gemv_mmvq_group: row_bytes dtype {d}")))?;
+            descs.push(tezllm_hip::MmvqGroupDesc {
+                w,
+                y,
+                row_bytes: rb as i64,
+                rows: rows as i32,
+                cols: cols as i32,
+                mode: if d == 12 { 0 } else { 1 },
+                n_blocks: (cols / 256) as i32,
+            });
+            cum.push(cum.last().unwrap() + rows as i32);
+        }
+        // Descriptor bytes repeat every token; skip the sync upload when
+        // the bytes are unchanged (T-026 cache).
+        let desc_bytes = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr().cast::<u8>(),
+                std::mem::size_of::<tezllm_hip::MmvqGroupDesc>() * descs.len(),
+            )
+            .to_vec()
+        };
+        let need_upload = *desc_cache != desc_bytes || *cum_cache != cum;
+        let ok = unsafe {
+            (need_upload
+                && hip::memcpy_h2d(desc_buf.ptr(), desc_bytes.as_ptr().cast(), desc_bytes.len()).is_ok()
+                && hip::memcpy_h2d(cum_buf.ptr(), cum.as_ptr().cast(), cum.len() * 4).is_ok())
+                || !need_upload
+        } && unsafe {
+            hip::gemv_mmvq_group(
+                desc_buf.ptr().cast(),
+                cum_buf.ptr().cast(),
+                jobs.len(),
+                *cum.last().unwrap() as usize,
+                qx.ptr().cast(),
+                xs.ptr().cast(),
+                cols,
+            )
+            .is_ok()
+        };
+        if ok {
+            *desc_cache = desc_bytes;
+            *cum_cache = cum;
+            return Ok(());
+        }
+        // Fall through to the per-tensor launches below.
+    }
     if mmvq_enabled()
         && ((cols % 256 == 0 && jobs.iter().all(|(_, d, _, _)| *d == 12 || *d == 14))
             || (cols % 128 == 0 && jobs.iter().all(|(_, d, _, _)| *d == 8)))
@@ -142,6 +207,13 @@ pub struct GpuBackend {
     // the q/k/v or gate/up group over the same input vector.
     qx: Buffer,       // [max(n_embd, n_ffn)] int8
     xs: Buffer,       // [max(n_embd, n_ffn) / 32] fp32 scales
+    /// MMVQ group descriptors (T-026): up to 4 jobs, prefix sums.
+    mmvq_desc: Buffer, // [4] MmvqGroupDesc
+    mmvq_cum: Buffer,  // [5] i32
+    /// Last uploaded descriptor bytes (T-026): descriptors repeat every
+    /// token, so re-uploading them per group costs a sync copy each time.
+    mmvq_desc_cache: Vec<u8>,
+    mmvq_cum_cache: Vec<i32>,
     // Batched-prefill scratch (T-015): [MAX_BATCH][...] row-major matrices.
     // Only used when TEZLLM_PREFILL_GEMM is set; the single-token path never
     // touches them, so disabling the flag restores the old behaviour exactly.
@@ -209,6 +281,10 @@ impl GpuBackend {
             logits: Buffer::alloc(vocab * 4)?,
             qx: Buffer::alloc(e.max(ffn))?,
             xs: Buffer::alloc(e.max(ffn) / 32 * 4)?,
+            mmvq_desc: Buffer::alloc(std::mem::size_of::<tezllm_hip::MmvqGroupDesc>() * 4)?,
+            mmvq_cum: Buffer::alloc(5 * 4)?,
+            mmvq_desc_cache: Vec::new(),
+            mmvq_cum_cache: Vec::new(),
             xb: Buffer::alloc(MAX_BATCH * e * 4)?,
             hb: Buffer::alloc(MAX_BATCH * e * 4)?,
             qkvb: Buffer::alloc(MAX_BATCH * (qdim + 2 * kvdim) * 4)?,
@@ -373,7 +449,8 @@ impl GpuBackend {
                 (qkv, qkv.add(qdim), qkv.add(qdim + kvdim))
             };
             gemv_mmvq_group(
-                &self.qx, &self.xs,
+                &self.qx, &self.xs, &mut self.mmvq_desc, &mut self.mmvq_cum,
+                &mut self.mmvq_desc_cache, &mut self.mmvq_cum_cache,
                 fp(&self.h),
                 n_embd,
                 &[
@@ -473,7 +550,8 @@ impl GpuBackend {
             let gate = gu;
             let up = unsafe { gu.add(n_ffn) };
             gemv_mmvq_group(
-                &self.qx, &self.xs,
+                &self.qx, &self.xs, &mut self.mmvq_desc, &mut self.mmvq_cum,
+                &mut self.mmvq_desc_cache, &mut self.mmvq_cum_cache,
                 fp(&self.h),
                 n_embd,
                 &[

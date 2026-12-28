@@ -664,6 +664,14 @@ Unless told otherwise, work the highest-priority incomplete task first.
   launches/token. Per-error fallback to the current per-tensor launches.
 - **Feature flag:** `TEZLLM_GEMV_GROUP=1` env var (plus `--gemv-group` CLI flag);
   **default off**. Qwen3-only; disabling restores the exact current behaviour.
+- **Landed 2026-12-28 (neutral):** descriptor-based `gemv_mmvq_group_kernel`
+  (Q4_K/Q6_K via shared `mmvq_q4k_row`/`mmvq_q6k_row` device functions),
+  FFI, engine dispatch with a descriptor-upload cache, `--gemv-group`.
+  Hip test `gemv_mmvq_group_bandwidth` passes correctness and measures
+  240 vs 237 GB/s (group vs per-tensor) on the QKV shape. End-to-end
+  64-token decode is within noise of the per-tensor path (53–55 tok/s
+  both ways), so it stays off by default; the launch reduction alone is
+  not the wall.
 
 ### T-027 · Q4_K gate/up MMVQ with 2 warps per row
 

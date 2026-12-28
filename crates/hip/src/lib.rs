@@ -57,6 +57,20 @@ fn check(code: i32) -> Result<()> {
     Err(Error { code, message })
 }
 
+/// One GEMV job for the MMVQ group kernel (T-026): `w` is the weight
+/// matrix start, `y` the output start, `mode` 0 = Q4_K, 1 = Q6_K.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MmvqGroupDesc {
+    pub w: *const c_void,
+    pub y: *mut f32,
+    pub row_bytes: i64,
+    pub rows: i32,
+    pub cols: i32,
+    pub mode: i32,
+    pub n_blocks: i32,
+}
+
 extern "C" {
     fn hipStreamCreate(stream: *mut *mut c_void) -> i32;
     fn hipStreamDestroy(stream: *mut c_void) -> i32;
@@ -261,6 +275,11 @@ extern "C" {
     fn tezllm_gemv_mmvq_preq(
         w: *const c_void, dtype: i32, rows: i32, cols: i32,
         qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_gemv_mmvq_group(
+        descs: *const MmvqGroupDesc, row_cum: *const i32,
+        n_groups: i32, total_rows: i32,
+        qx: *const i8, xs: *const f32, cols: i32, stream: *mut c_void,
     ) -> i32;
     fn tezllm_prealloc(max_cols: i32, max_rows: i32) -> i32;
     fn tezllm_gemv_q8_0_silu(
@@ -665,6 +684,19 @@ pub unsafe fn gemv_mmvq_preq(
     qx: *const i8, xs: *const f32, y: *mut f32,
 ) -> Result<()> {
     finish(tezllm_gemv_mmvq_preq(w, dtype, rows as i32, cols as i32, qx, xs, y, current_stream()))
+}
+
+/// One MMVQ launch for several GEMV jobs over one shared quantized input.
+/// `descs`/`row_cum` must be device buffers; `row_cum` has `n_groups + 1`
+/// entries (prefix sums of `descs[i].rows`).
+pub unsafe fn gemv_mmvq_group(
+    descs: *const MmvqGroupDesc, row_cum: *const i32, n_groups: usize, total_rows: usize,
+    qx: *const i8, xs: *const f32, cols: usize,
+) -> Result<()> {
+    finish(tezllm_gemv_mmvq_group(
+        descs, row_cum, n_groups as i32, total_rows as i32, qx, xs, cols as i32,
+        current_stream(),
+    ))
 }
 
 /// Allocate the lazily-grown GEMV scratch buffers up front, so HIP graph
@@ -1405,6 +1437,98 @@ mod tests {
                 assert!((x - y).abs() < 2e-4 * x.abs().max(1.0), "{name}[{i}]: separate {x} vs fused {y}");
             }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_mmvq_group_bandwidth() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // QKV shape: q 4096 Q4_K, k 1024 Q4_K, v 1024 Q6_K, cols 2560.
+        let cols = 2560usize;
+        let mut seed = 0x600D_0001_0002_0003_u64;
+        let x = random_f32s(cols, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let qx = Buffer::alloc(cols).unwrap();
+        let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+        unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+        let specs: Vec<(i32, usize)> = vec![(refcpu::Q4_K, 4096), (refcpu::Q4_K, 1024), (refcpu::Q6_K, 1024)];
+        let mut wbufs = Vec::new();
+        let mut ybufs = Vec::new();
+        let mut cum = vec![0i32];
+        for (dtype, rows) in &specs {
+            let rb = refcpu::row_bytes(*dtype, cols).unwrap() as i64;
+            let wb = Buffer::upload(&make_matrix(*dtype, *rows, cols, &mut seed)).unwrap();
+            let yb = Buffer::alloc(rows * 4).unwrap();
+            wbufs.push(wb);
+            ybufs.push(yb);
+            cum.push(cum.last().unwrap() + *rows as i32);
+        }
+        let total = *cum.last().unwrap() as usize;
+        let make_descs = |wbufs: &[Buffer], ybufs: &[Buffer]| {
+            let mut d = Vec::new();
+            for (((dtype, rows), wb), yb) in specs.iter().zip(wbufs.iter()).zip(ybufs.iter()) {
+                d.push(MmvqGroupDesc {
+                    w: wb.ptr() as *const std::ffi::c_void,
+                    y: yb.ptr().cast::<f32>(),
+                    row_bytes: refcpu::row_bytes(*dtype, cols).unwrap() as i64,
+                    rows: *rows as i32,
+                    cols: cols as i32,
+                    mode: if *dtype == refcpu::Q4_K { 0 } else { 1 },
+                    n_blocks: (cols / 256) as i32,
+                });
+            }
+            d
+        };
+        let desc_buf = Buffer::alloc(std::mem::size_of::<MmvqGroupDesc>() * 3).unwrap();
+        let cum_buf = Buffer::alloc(cum.len() * 4).unwrap();
+        unsafe {
+            memcpy_h2d(desc_buf.ptr(), make_descs(&wbufs, &ybufs).as_ptr().cast(), std::mem::size_of::<MmvqGroupDesc>() * 3).unwrap();
+            memcpy_h2d(cum_buf.ptr(), cum.as_ptr().cast(), cum.len() * 4).unwrap();
+        }
+        let wbytes: f64 = specs.iter().map(|(d, r)| *r as f64 * refcpu::row_bytes(*d, cols).unwrap() as f64).sum();
+        let run_group = || {
+            for _ in 0..10 {
+                unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..100 {
+                unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+            }
+            Device::synchronize().unwrap();
+            wbytes * 100.0 / t0.elapsed().as_secs_f64() / 1e9
+        };
+        let run_preq = || {
+            for _ in 0..10 {
+                for (((dtype, rows), wb), yb) in specs.iter().zip(wbufs.iter()).zip(ybufs.iter()) {
+                    unsafe { gemv_mmvq_preq(wb.ptr(), *dtype, *rows, cols, qx.ptr().cast(), xs.ptr().cast(), yb.ptr().cast()) }.unwrap();
+                }
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..100 {
+                for (((dtype, rows), wb), yb) in specs.iter().zip(wbufs.iter()).zip(ybufs.iter()) {
+                    unsafe { gemv_mmvq_preq(wb.ptr(), *dtype, *rows, cols, qx.ptr().cast(), xs.ptr().cast(), yb.ptr().cast()) }.unwrap();
+                }
+            }
+            Device::synchronize().unwrap();
+            wbytes * 100.0 / t0.elapsed().as_secs_f64() / 1e9
+        };
+        // Correctness: group output must match per-tensor preq output.
+        unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+        Device::synchronize().unwrap();
+        let group_out: Vec<Vec<f32>> = ybufs.iter().map(|b| bytes_to_f32s(&b.download().unwrap())).collect();
+        for ((dtype, rows), wb) in specs.iter().zip(wbufs.iter()) {
+            let yb = Buffer::alloc(rows * 4).unwrap();
+            unsafe { gemv_mmvq_preq(wb.ptr(), *dtype, *rows, cols, qx.ptr().cast(), xs.ptr().cast(), yb.ptr().cast()) }.unwrap();
+            Device::synchronize().unwrap();
+            let got = bytes_to_f32s(&yb.download().unwrap());
+            let want = &group_out[specs.iter().position(|s| s.0 == *dtype && s.1 == *rows).unwrap()];
+            for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
+                assert!((a - b).abs() < 1e-3 * a.abs().max(1.0), "dtype {dtype} row {i}: preq {a} vs group {b}");
+            }
+        }
+        eprintln!("QKV group {:.1} GB/s | preq {:.1} GB/s", run_group(), run_preq());
     }
 
     #[test]

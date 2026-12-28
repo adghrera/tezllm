@@ -860,3 +860,12 @@ not kernel bandwidth.
 `TEZLLM_FUSE_QK=1`, default off. Hip test vs separate launches passes.
 Qwen3-4B, `--gemv-mmvq`: 64-token decode 57.7 vs 55.2 tok/s (flag on vs
 off). First measurable win from launch reduction; Phase 2 (T-026) next.
+
+
+## 2026-12-28 — T-026 single MMVQ launch per group (neutral)
+
+Descriptor-based `gemv_mmvq_group_kernel` (Q4_K/Q6_K, shared device row
+functions), behind `--gemv-group` / `TEZLLM_GEMV_GROUP=1`, default off.
+Hip test: correctness vs per-tensor preq passes; QKV async-cold 240 vs
+237 GB/s. End-to-end 64-token decode within noise of per-tensor (53–55
+tok/s both ways). Launch reduction alone is not the wall; T-027 next.
