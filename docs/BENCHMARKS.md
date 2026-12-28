@@ -793,3 +793,16 @@ The Qwen3-4B Q4_K_M file has no Q8_0 tensors, so Qwen3 decode is
 unchanged (53.5 vs 46.6 tok/s with the flag); Q8_0 coverage matters
 for Q8_0 GGUF files. The remaining T-019 item is the llama.cpp-style
 K-split rewrite (8 warps/block, shared-memory partials).
+
+## 2026-12-28 — T-019 K-split tried and reverted
+
+A llama.cpp-style K-split Q4_K MMVQ kernel (1 row/block, 8 warps
+split K round-robin, shared-memory partials) measured 86–131 GB/s
+async-cold vs 97–269 GB/s for the warp-per-row kernel on the same
+shapes (gate Q4_K 86 vs 183, q 97 vs 240, o 131 vs 269). One row
+per block stages the full x for a single row of work, so staging
+amortization is 16× worse than warp-per-row (16 rows/block). The
+warp-per-row design stands; per-shape async-cold bandwidth already
+matches llama.cpp's effective ~178 GB/s, so the remaining decode
+gap (53.5 vs 71.6 tok/s) is not a GEMV-layout problem on this
+hardware.

@@ -463,6 +463,16 @@ Unless told otherwise, work the highest-priority incomplete task first.
   shared-memory x staging, pipelined pair loop, sudot4 dots; bias via shared-memory
   byte sums; shared quantization across q/k/v and gate/up groups). Q8_0 still
   pending.
+- **Update 2026-12-28 (K-split tried and reverted):** a llama.cpp-style
+  K-split Q4_K kernel (1 row/block, 8 warps split K round-robin,
+  shared-memory partials) measured 86–131 GB/s async-cold vs
+  97–269 GB/s for the warp-per-row kernel on the same shapes. One
+  row per block stages the full x for a single row of work, so the
+  staging cost is amortized 16× worse than warp-per-row. Reverted
+  cleanly; the warp-per-row design stands. Closing the remaining
+  gap to llama.cpp (53.5 vs 71.6 tok/s) is not a GEMV-layout problem
+  on this hardware — per-shape async-cold bandwidth already matches
+  llama.cpp's effective ~178 GB/s.
 - **Update 2026-12-28 (Q8_0 landed):** `gemv_q8_0_mmvq_kernel` (128-value
   chunks, signed int8 weights dotted directly, no bias term, no shared
   byte-sum staging), dispatched for `cols % 128 == 0` in `gemv()` and
