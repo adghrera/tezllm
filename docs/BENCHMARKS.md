@@ -705,3 +705,15 @@ gate Q4_K async-cold 194 vs 187 GB/s (within noise), 96-token decode 53.7–54.0
 vs 52.3–54.6 tok/s. Q4_K gate/up is instruction/latency-bound at ~190 GB/s in
 this layout, not outstanding-load-bound. Kernel reverted; remaining untried
 direction for Qwen3 GEMV is a full K-split rewrite (8 warps/block).
+
+## 2026-12-28 — Qwen4 MTP draft (T-020): correct, draft quality good, per-token verification slower
+
+`blk.40.nextn` draft block implemented (`Q4Nextn`, `forward_nextn`, own KV
+cache, `mtp_decode` shared by `generate` and chat). Greedy output identical
+to plain. Acceptance: 72% at k=1, 57% at k=4, 26% at k=8. Draft forward
+~4.7 ms (head 2.8 ms incl. the 319 MB output GEMV, eh_proj 0.9 ms, attn
+0.5 ms, ffn 0.5 ms) vs trunk ~34 ms. Per-token verification forwards every
+token through the trunk once — same count as plain decode — plus the draft
+overhead, so decode is 18.7–25.1 tok/s vs 29.8 plain at every k. Speedup
+requires batched verification (GEMVs batched across the k drafted positions,
+recurrent state stepped per position) — the next step for T-020.

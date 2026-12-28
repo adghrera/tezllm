@@ -28,6 +28,19 @@ use crate::sampler::{
 };
 use crate::{ChatReply, CoreError, GenOutput, GenStats, Result};
 
+/// Index of the largest logit (ties: lowest index).
+fn argmax(logits: &[f32]) -> i32 {
+    let mut best = 0usize;
+    let mut bv = logits[0];
+    for (i, &v) in logits.iter().enumerate().skip(1) {
+        if v > bv {
+            bv = v;
+            best = i;
+        }
+    }
+    best as i32
+}
+
 /// A loaded Qwen4 model ready to generate.
 pub struct Qwen4Engine {
     fwd: Qwen4Forward,
@@ -112,6 +125,12 @@ impl Qwen4Engine {
 
     /// Run one token through the model, returning the next-token logits.
     fn forward_token(&mut self, token: i32) -> Result<Vec<f32>> {
+        Ok(self.forward_token_h(token)?.0)
+    }
+
+    /// Like [`Self::forward_token`], but also returns the trunk's hc
+    /// residual state (the `h_nextn` input for the MTP draft block).
+    fn forward_token_h(&mut self, token: i32) -> Result<(Vec<f32>, Vec<f32>)> {
         if self.state.n_tok >= self.ctx_len {
             return Err(CoreError::CtxOverflow {
                 pos: self.state.n_tok,
@@ -119,7 +138,29 @@ impl Qwen4Engine {
             });
         }
         let mut dump = DumpSink::new();
-        self.fwd.forward_token(token as usize, &mut self.state, &mut dump)
+        self.fwd
+            .forward_token_h(token as usize, &mut self.state, &mut dump)
+    }
+
+    /// MTP speculative decoding is available when the flag is set, the
+    /// nextn weights loaded, and sampling is greedy (acceptance is exact
+    /// only under greedy sampling; temperature sampling would need
+    /// residual-distribution handling).
+    fn mtp_enabled(&self, params: &GenParams) -> bool {
+        std::env::var("TEZLLM_QWEN4_MTP").is_ok()
+            && params.temperature < 1e-6
+            && !params.logprobs
+            && params.top_logprobs == 0
+            && self.fwd.w.nextn.is_some()
+    }
+
+    /// Draft chain length (`--draft-tokens`, default 4).
+    fn draft_tokens(&self) -> usize {
+        std::env::var("TEZLLM_DRAFT_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 8)
     }
 
     /// Generate up to `max_tokens` tokens after `prompt` (prefill from
@@ -137,6 +178,158 @@ impl Qwen4Engine {
     /// Like [`Qwen4Engine::generate`], but calls `on_token` for every
     /// generated token id as it is produced. If `on_token` returns `false`,
     /// generation stops early.
+    /// MTP speculative decoding (`TEZLLM_QWEN4_MTP=1`, greedy only): draft
+    /// with the nextn block, verify with the trunk. Output is identical to
+    /// the plain greedy loop — every emitted token is the trunk's argmax.
+    /// One MTP decode loop over an already-seeded draft state: draft
+    /// chains of `draft_tokens()` nextn forwards, verified against the
+    /// trunk's (penalized) argmax. Every emitted token is the trunk's
+    /// argmax, so output is identical to the plain greedy loop. Returns
+    /// the last forwarded token's `(logits, h_nextn)` for the next turn.
+    fn mtp_decode(
+        &mut self,
+        params: &GenParams,
+        prompt: &[i32],
+        stop: &[i32],
+        draft: &mut crate::qwen4::NextnState,
+        last_token: i32,
+        last_logits: Vec<f32>,
+        last_h: Vec<f32>,
+        out: &mut Vec<i32>,
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let mut last_token = last_token;
+        let mut last_logits = last_logits;
+        let mut last_h = last_h;
+        let k = self.draft_tokens();
+        let mut dbg_rounds = 0usize;
+        let mut dbg_drafted = 0usize;
+        let mut dbg_accepted = 0usize;
+        while out.len() < params.max_tokens {
+            dbg_rounds += 1;
+            // Draft chain: first step from the last accepted token + its
+            // trunk h, then chained on the draft's own h_nextn output.
+            let mut drafts: Vec<i32> = Vec::new();
+            let mut h_cur = last_h.clone();
+            let mut tok_cur = last_token;
+            let mut pos = self.state.n_tok - 1;
+            for _ in 0..k {
+                if out.len() + drafts.len() >= params.max_tokens {
+                    break;
+                }
+                let mut dump = DumpSink::new();
+                let (d_logits, d_h) =
+                    self.fwd.forward_nextn(tok_cur as usize, &h_cur, draft, pos, &mut dump)?;
+                let d = argmax(&d_logits);
+                dbg_drafted += 1;
+                drafts.push(d);
+                h_cur = d_h;
+                tok_cur = d;
+                pos += 1;
+            }
+            // Verify against the trunk's (penalized) argmax, forwarding
+            // every accepted token. On a mismatch the trunk's argmax is
+            // the correction token.
+            let mut broke = false;
+            for &d in &drafts {
+                let mut lg = last_logits.clone();
+                apply_penalties(&mut lg, params, prompt, out);
+                apply_logit_bias(&mut lg, &params.logit_bias);
+                let want = argmax(&lg);
+                if stop.contains(&want) {
+                    broke = true;
+                    break;
+                }
+                if want != d {
+                    // Rejection: emit the correction token, forward it,
+                    // and drop the rest of the draft chain.
+                    out.push(want);
+                    if !on_token(want) {
+                        broke = true;
+                        break;
+                    }
+                    if out.len() >= params.max_tokens {
+                        broke = true;
+                        break;
+                    }
+                    let (logits, h) = self.forward_token_h(want)?;
+                    last_logits = logits;
+                    last_h = h;
+                    last_token = want;
+                    break;
+                }
+                out.push(d);
+                if !on_token(d) {
+                    broke = true;
+                    break;
+                }
+                if out.len() >= params.max_tokens {
+                    broke = true;
+                    break;
+                }
+                let (logits, h) = self.forward_token_h(d)?;
+                last_logits = logits;
+                last_h = h;
+                last_token = d;
+                dbg_accepted += 1;
+            }
+            if broke || out.len() >= params.max_tokens {
+                break;
+            }
+            // Drop draft entries beyond the accepted prefix (the next
+            // round reseeds from the last accepted token).
+            draft.truncate(self.state.n_tok);
+        }
+        if std::env::var("TEZLLM_MTP_DEBUG").is_ok() {
+            eprintln!(
+                "[mtp] rounds={dbg_rounds} drafted={dbg_drafted} accepted={dbg_accepted}                  accept_rate={:.2} tokens={}",
+                dbg_accepted as f64 / dbg_drafted.max(1) as f64,
+                out.len()
+            );
+        }
+        Ok((last_logits, last_h))
+    }
+
+    fn generate_streamed_mtp(
+        &mut self,
+        prompt: &[i32],
+        params: &GenParams,
+        stop: &[i32],
+        on_token: &mut dyn FnMut(i32) -> bool,
+    ) -> Result<GenOutput> {
+        self.reset_state();
+        let mut draft = crate::qwen4::NextnState::new(&self.config, self.ctx_len);
+        let t_prefill = Instant::now();
+        // Prefill, seeding the draft KV cache with one nextn forward per
+        // prompt token (the draft attends over the whole prompt).
+        let mut last_logits = Vec::new();
+        let mut last_h = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            let (logits, h) = self.forward_token_h(tok)?;
+            let mut dump = DumpSink::new();
+            self.fwd.forward_nextn(tok as usize, &h, &mut draft, pos, &mut dump)?;
+            last_logits = logits;
+            last_h = h;
+        }
+        let prefill_secs = t_prefill.elapsed().as_secs_f64();
+        let mut out: Vec<i32> = Vec::new();
+        let t_decode = Instant::now();
+        let last_token = *prompt.last().unwrap();
+        self.mtp_decode(params, prompt, stop, &mut draft, last_token, last_logits, last_h, &mut out, on_token)?;
+        let decode_secs = t_decode.elapsed().as_secs_f64();
+        let completion_tokens = out.len();
+        Ok(GenOutput {
+            tokens: out,
+            stats: GenStats {
+                prompt_tokens: prompt.len(),
+                prefill_secs,
+                completion_tokens,
+                decode_secs,
+            },
+            token_logprobs: None,
+        })
+    }
+
     pub fn generate_streamed(
         &mut self,
         prompt: &[i32],
@@ -146,6 +339,9 @@ impl Qwen4Engine {
     ) -> Result<GenOutput> {
         if prompt.is_empty() {
             return Err(CoreError::EmptyPrompt);
+        }
+        if self.mtp_enabled(params) {
+            return self.generate_streamed_mtp(prompt, params, stop, on_token);
         }
         self.reset_state();
         let t_prefill = Instant::now();
@@ -282,6 +478,12 @@ pub struct Qwen4ChatSession {
     /// Raw logits from forwarding the last token in `fed`; seeds the next
     /// turn when the new encoding adds no tokens.
     last_logits: Option<Vec<f32>>,
+    /// Trunk `h_nextn` from the last forwarded token (MTP draft seed).
+    last_h: Option<Vec<f32>>,
+    /// MTP draft KV cache, seeded per forwarded token when
+    /// `TEZLLM_QWEN4_MTP=1` (greedy only). `None` when MTP is off, so the
+    /// plain path never pays for it.
+    draft: Option<crate::qwen4::NextnState>,
 }
 
 impl Qwen4ChatSession {
@@ -292,6 +494,8 @@ impl Qwen4ChatSession {
             history: Vec::new(),
             fed: Vec::new(),
             last_logits: None,
+            last_h: None,
+            draft: None,
         }
     }
 
@@ -309,6 +513,8 @@ impl Qwen4ChatSession {
         self.history.clear();
         self.fed.clear();
         self.last_logits = None;
+        self.last_h = None;
+        self.draft = None;
     }
 
     /// Append a user message and generate the assistant reply.
@@ -364,16 +570,43 @@ impl Qwen4ChatSession {
             // host state (SSM/conv/PLE) must be cleared here.
             self.engine.reset_state();
             self.last_logits = None;
+            self.last_h = None;
+            self.draft = None;
         } else {
             debug_assert_eq!(self.engine.state_len(), prefix);
         }
         self.fed.truncate(prefix);
 
-        // Forward only the new tokens, keeping the last one's logits.
+        // MTP engages only when greedy + flag + nextn loaded, and the
+        // draft cache can be seeded: fresh from 0, or continued from a
+        // previous MTP turn. Otherwise this turn decodes plainly.
+        let mut use_mtp = self.engine.mtp_enabled(params)
+            && (prefix == 0 || self.draft.is_some());
+        if use_mtp && prefix == 0 {
+            self.draft = Some(crate::qwen4::NextnState::new(
+                &self.engine.config,
+                self.engine.ctx_len(),
+            ));
+        }
+        // Forward only the new tokens, keeping the last one's logits
+        // (and, under MTP, its h_nextn + one draft seed per token).
         let t_prefill = Instant::now();
         let mut logits: Option<Vec<f32>> = None;
-        for &tok in &all[prefix..] {
-            logits = Some(self.engine.forward_token(tok)?);
+        let mut new_h: Option<Vec<f32>> = None;
+        for (i, &tok) in all[prefix..].iter().enumerate() {
+            if use_mtp {
+                let (l, h) = self.engine.forward_token_h(tok)?;
+                if let Some(draft) = self.draft.as_mut() {
+                    let mut dump = DumpSink::new();
+                    self.engine
+                        .fwd
+                        .forward_nextn(tok as usize, &h, draft, prefix + i, &mut dump)?;
+                }
+                logits = Some(l);
+                new_h = Some(h);
+            } else {
+                logits = Some(self.engine.forward_token(tok)?);
+            }
         }
         let prefill_secs = t_prefill.elapsed().as_secs_f64();
         let prefill_tokens = all.len().saturating_sub(prefix);
@@ -382,11 +615,11 @@ impl Qwen4ChatSession {
         // from the last forwarded token instead of re-forwarding it — the
         // recurrent state is not idempotent, so a duplicate forward would
         // advance it twice.
-        let logits = match logits {
-            Some(l) => l,
-            None => match self.last_logits.take() {
-                Some(l) => l,
-                None => {
+        let (logits, last_h) = match (logits, new_h) {
+            (Some(l), h) => (l, h),
+            (None, _) => match (self.last_logits.take(), self.last_h.take()) {
+                (Some(l), h) => (l, h),
+                (None, _) => {
                     // Should not happen (prefix == 0 forwards everything);
                     // fall back to a full re-prefill.
                     self.engine.reset_state();
@@ -396,19 +629,41 @@ impl Qwen4ChatSession {
                         l = self.engine.forward_token(tok)?;
                     }
                     self.fed.extend_from_slice(&all);
-                    l
+                    (l, None)
                 }
             },
         };
+        // MTP needs the last token's h_nextn seed; without one, decode
+        // plainly (the draft cache stays for a later turn if seeded).
+        use_mtp &= last_h.is_some() && self.draft.is_some();
 
         let stop = stop_token_ids(&self.engine.tokenizer);
         let mut out: Vec<i32> = Vec::new();
         let mut lp: Vec<TokenLogprob> = Vec::new();
         let t_decode = Instant::now();
-        self.last_logits = Some(
-            self.engine
-                .decode_until_stop(logits, params, &all, &stop, &mut out, &mut lp)?,
-        );
+        if use_mtp {
+            let last_token = *all.last().unwrap();
+            let draft = self.draft.as_mut().unwrap();
+            let (l, h) = self.engine.mtp_decode(
+                params,
+                &all,
+                &stop,
+                draft,
+                last_token,
+                logits,
+                last_h.unwrap(),
+                &mut out,
+                &mut |_| true,
+            )?;
+            self.last_logits = Some(l);
+            self.last_h = Some(h);
+        } else {
+            self.last_logits = Some(
+                self.engine
+                    .decode_until_stop(logits, params, &all, &stop, &mut out, &mut lp)?,
+            );
+            self.last_h = None;
+        }
         let decode_secs = t_decode.elapsed().as_secs_f64();
         self.fed.extend_from_slice(&out);
 

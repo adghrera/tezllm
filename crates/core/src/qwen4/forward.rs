@@ -20,7 +20,9 @@ use std::collections::HashMap;
 
 use tezllm_hip::{Buffer, Pinned};
 
-use crate::qwen4::weights::{self, bytes_to_f32_slice, f32_slice_to_bytes, GemvReq, HostTensor, Qwen4Weights};
+use crate::qwen4::weights::{
+    self, bytes_to_f32_slice, f32_slice_to_bytes, GemvReq, HostTensor, Q4Layer, Qwen4Weights,
+};
 use crate::qwen4_config::Qwen4Config;
 use crate::{CoreError, Result};
 
@@ -196,6 +198,34 @@ pub struct Qwen4State {
     pub ple_tokens: Vec<i32>,
     /// Number of tokens processed so far (== next position).
     pub n_tok: usize,
+}
+
+/// The MTP draft block's own KV cache (one full-attn layer, layer
+/// `n_trunk`). Positions mirror the main sequence: `draft.n_tok` counts
+/// tokens consumed by the draft, and cache entry `p` holds the K/V of the
+/// token at main position `p`. Reset/truncated alongside the main state
+/// whenever the draft diverges from it.
+pub struct NextnState {
+    pub k_cache: Vec<f32>,
+    pub v_cache: Vec<f32>,
+    pub n_tok: usize,
+}
+
+impl NextnState {
+    pub fn new(cfg: &Qwen4Config, max_seq: usize) -> Self {
+        let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        Self {
+            k_cache: vec![0.0; max_seq * kv_dim],
+            v_cache: vec![0.0; max_seq * kv_dim],
+            n_tok: 0,
+        }
+    }
+
+    /// Drop all draft entries at positions `>= keep` (after a rejected
+    /// draft token, only the accepted prefix stays valid).
+    pub fn truncate(&mut self, keep: usize) {
+        self.n_tok = keep.min(self.n_tok);
+    }
 }
 
 impl Qwen4State {
@@ -968,6 +998,19 @@ impl Qwen4Forward {
                 .run(res_hc, norm_ptr, w_down_inject, w_up, true)
                 .expect("hc_mix device");
         }
+        self.hc_mix_host(res_hc, w_norm, w_up, w_down_inject)
+    }
+
+    /// Host-only `hc_mix` (grouped RMSNorm + low-rank gate + inject split).
+    /// The device path in [`Self::hc_mix`] is indexed by trunk layer, so the
+    /// MTP draft block (which has no device mixer entry) uses this directly.
+    fn hc_mix_host(
+        &self,
+        res_hc: &[f32],
+        w_norm: &[f32],
+        w_up: &HostTensor,
+        w_down_inject: &HostTensor,
+    ) -> (Vec<f32>, Vec<f32>) {
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
         // grouped RMSNorm: per stream (n_embd dims), then * w_norm [hc*e].
@@ -1029,6 +1072,19 @@ impl Qwen4Forward {
                 .expect("hc_mix_head device");
             return mixed;
         }
+        self.hc_mix_head_host(res_hc, w_norm, w_down, w_up)
+    }
+
+    /// Host-only head mixer (the device path above uses the trunk head's
+    /// device-resident norm, so the MTP draft head — whose norm lives in
+    /// the host `nextn` weights — uses this directly).
+    fn hc_mix_head_host(
+        &self,
+        res_hc: &[f32],
+        w_norm: &[f32],
+        w_down: &HostTensor,
+        w_up: &HostTensor,
+    ) -> Vec<f32> {
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
         let mut xn = res_hc.to_vec();
@@ -1177,10 +1233,24 @@ impl Qwen4Forward {
     // --- full-attention layer ------------------------------------------------
 
     /// One full-attention block (GQA + causal + RoPE + per-head sigmoid gate).
-    pub fn attn_layer(&mut self, il: usize, x: &[f32], state: &mut Qwen4State, pos: usize, dump: &mut DumpSink) -> Result<Vec<f32>> {
-        let cfg = &self.cfg;
-        let layer = &self.w.layers[il];
+    pub fn attn_layer(&self, il: usize, x: &[f32], state: &mut Qwen4State, pos: usize, dump: &mut DumpSink) -> Result<Vec<f32>> {
         let slot = self.kv_slot[il];
+        self.attn_layer_cache(il, &self.w.layers[il], x, &mut state.k_cache[slot], &mut state.v_cache[slot], pos, dump)
+    }
+
+    /// Attention for one layer over explicit K/V cache buffers (the trunk
+    /// passes its per-layer slot; the MTP draft passes its own cache).
+    pub fn attn_layer_cache(
+        &self,
+        il: usize,
+        layer: &Q4Layer,
+        x: &[f32],
+        k_cache: &mut Vec<f32>,
+        v_cache: &mut Vec<f32>,
+        pos: usize,
+        dump: &mut DumpSink,
+    ) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
 
         let n_head = cfg.n_head; // 16
         let n_head_kv = cfg.n_head_kv; // 2
@@ -1244,8 +1314,8 @@ impl Qwen4Forward {
         dump.dump(&format!("{il}.v"), &v_cur);
 
         // store k/v in the cache
-        state.k_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_normed);
-        state.v_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_cur);
+        k_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_normed);
+        v_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v_cur);
 
         // Causal GQA attention: q head h uses kv head h / (n_head / n_head_kv).
         // Heads are independent (each writes only its own attn_out row, with
@@ -1259,8 +1329,8 @@ impl Qwen4Forward {
             // heads' rows, so sharing the raw pointers is safe.
             let job = AttnJob {
                 q: q.as_ptr(),
-                k: state.k_cache[slot].as_ptr(),
-                v: state.v_cache[slot].as_ptr(),
+                k: k_cache.as_ptr(),
+                v: v_cache.as_ptr(),
                 out: attn_out.as_mut_ptr(),
                 n_head,
                 head_dim,
@@ -1287,8 +1357,12 @@ impl Qwen4Forward {
 
     /// The MoE + shared-expert FFN for one token. `x` is the mixed [n_embd].
     pub fn moe_ffn(&self, il: usize, x: &[f32], dump: &mut DumpSink) -> Result<Vec<f32>> {
+        self.moe_ffn_layer(il, &self.w.layers[il], x, dump)
+    }
+
+    /// [`Self::moe_ffn`] over an explicit layer (the MTP draft block).
+    pub fn moe_ffn_layer(&self, il: usize, layer: &Q4Layer, x: &[f32], dump: &mut DumpSink) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let layer = &self.w.layers[il];
         let n_expert = cfg.expert_count; // 256
         let n_used = cfg.expert_used; // 8
         let e = cfg.n_embd;
@@ -1571,6 +1645,18 @@ impl Qwen4Forward {
 
     /// Run one token through the whole model. Returns the logits.
     pub fn forward_token(&mut self, token: usize, state: &mut Qwen4State, dump: &mut DumpSink) -> Result<Vec<f32>> {
+        Ok(self.forward_token_h(token, state, dump)?.0)
+    }
+
+    /// Like [`Self::forward_token`], but also returns the trunk's hc
+    /// residual state `res_hc` after the last trunk layer — the `h_nextn`
+    /// input for the MTP draft block.
+    pub fn forward_token_h(
+        &mut self,
+        token: usize,
+        state: &mut Qwen4State,
+        dump: &mut DumpSink,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
 
@@ -1660,7 +1746,112 @@ impl Qwen4Forward {
             self.w.head.output.gemv(&head_out)
         };
         dump.dump("logits", &logits);
-        Ok(logits)
+        Ok((logits, res_hc))
+    }
+
+    // --- MTP (nextn) draft block ---------------------------------------------
+
+    /// Run one MTP draft step: predict the next token from `token`'s
+    /// embedding and the trunk's hc residual state `h` (the `h_nextn`
+    /// input). Returns the draft logits and the draft block's own hc
+    /// residual state (the `h_nextn` input for the next draft step).
+    ///
+    /// The draft block is layer `n_trunk` (full attention + MoE) plus the
+    /// `nextn.*` head tensors; it keeps its own KV cache in `draft`
+    /// (mirroring the main sequence's positions), exactly like llama.cpp's
+    /// separate draft context.
+    pub fn forward_nextn(
+        &self,
+        token: usize,
+        h: &[f32],
+        draft: &mut NextnState,
+        pos: usize,
+        dump: &mut DumpSink,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let t_stage = std::time::Instant::now();
+        let timing = std::env::var("TEZLLM_NEXTN_TIMING").is_ok();
+        let cfg = &self.cfg;
+        let e = cfg.n_embd;
+        let hc = cfg.hc_count;
+        let nextn = self.w.nextn.as_ref().ok_or(CoreError::MissingNextn)?;
+        let layer = self.w.nextn_layer.as_ref().ok_or(CoreError::MissingNextn)?;
+        let il = self.n_trunk;
+
+        // eh_proj input: per-stream hnorm(h) and enorm(tok_embd) repeated
+        // across streams, concatenated per stream as [emb, h].
+        let emb = self.w.token_embd.row(token)?;
+        let mut h_normed = h.to_vec();
+        rms_norm_blocks(&mut h_normed, e, cfg.rms_eps);
+        for i in 0..h_normed.len() {
+            h_normed[i] *= nextn.hnorm[i];
+        }
+        let mut e_normed = rms_norm(&emb, cfg.rms_eps);
+        for (v, &w) in e_normed.iter_mut().zip(nextn.enorm.iter()) {
+            *v *= w;
+        }
+        // Per-stream eh input [2e]: [e_normed, h_normed_c]; eh_proj [e, 2e].
+        let mut res_hc = vec![0.0f32; hc * e];
+        for c in 0..hc {
+            let mut eh_in = Vec::with_capacity(2 * e);
+            eh_in.extend_from_slice(&e_normed);
+            eh_in.extend_from_slice(&h_normed[c * e..(c + 1) * e]);
+            let out = nextn.eh_proj.gemv(&eh_in);
+            res_hc[c * e..(c + 1) * e].copy_from_slice(&out);
+        }
+        dump.dump("nextn.eh_proj", &res_hc);
+        if timing {
+            eprintln!("[nextn] eh_proj {:.2}ms", t_stage.elapsed().as_secs_f64() * 1000.0);
+        }
+        let t_stage = std::time::Instant::now();
+
+        // One full layer: attn then MoE, with hc mixing.
+        let (attn_in, inject_a) = self.hc_mix_host(
+            &res_hc,
+            &layer.hc_attn_norm,
+            &layer.hc_attn_up,
+            &layer.hc_attn_down_inject,
+        );
+        let block_out = self.attn_layer_cache(
+            il,
+            layer,
+            &attn_in,
+            &mut draft.k_cache,
+            &mut draft.v_cache,
+            pos,
+            dump,
+        )?;
+        self.hc_combine(&mut res_hc, &block_out, &inject_a);
+        if timing {
+            eprintln!("[nextn] attn {:.2}ms", t_stage.elapsed().as_secs_f64() * 1000.0);
+        }
+        let t_stage = std::time::Instant::now();
+
+        let (ffn_in, inject_f) = self.hc_mix_host(
+            &res_hc,
+            &layer.hc_ffn_norm,
+            &layer.hc_ffn_up,
+            &layer.hc_ffn_down_inject,
+        );
+        let ffn_out = self.moe_ffn_layer(il, layer, &ffn_in, dump)?;
+        self.hc_combine(&mut res_hc, &ffn_out, &inject_f);
+        draft.n_tok = pos + 1;
+        if timing {
+            eprintln!("[nextn] ffn {:.2}ms", t_stage.elapsed().as_secs_f64() * 1000.0);
+        }
+        let t_stage = std::time::Instant::now();
+
+        // Head mixer + output projection, on the nextn head weights.
+        let head_out = self.hc_mix_head_host(
+            &res_hc,
+            &nextn.hc_head_norm,
+            &nextn.hc_head_down,
+            &nextn.hc_head_up,
+        );
+        let logits = self.w.head.output.gemv(&head_out);
+        if timing {
+            eprintln!("[nextn] head {:.2}ms", t_stage.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok((logits, res_hc))
     }
 }
 

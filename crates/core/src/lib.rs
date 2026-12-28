@@ -54,6 +54,8 @@ pub enum CoreError {
     CtxOverflow { pos: usize, max: usize },
     #[error("empty prompt")]
     EmptyPrompt,
+    #[error("MTP nextn block not loaded (TEZLLM_QWEN4_MTP not set)")]
+    MissingNextn,
     #[error("chat template: {0}")]
     ChatTemplate(String),
     #[error("io: {0}")]

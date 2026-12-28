@@ -7,5 +7,5 @@ pub mod forward;
 pub mod weights;
 
 pub use engine::{Qwen4ChatSession, Qwen4Engine};
-pub use forward::{DumpSink, Qwen4Forward, Qwen4State};
+pub use forward::{DumpSink, NextnState, Qwen4Forward, Qwen4State};
 pub use weights::{HostTensor, Qwen4Weights};

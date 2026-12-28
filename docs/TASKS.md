@@ -402,6 +402,44 @@ Unless told otherwise, work the highest-priority incomplete task first.
   are neutral). A true llama.cpp-style K-split (8 warps/block, shared-memory
   partials) remains untried but is a rewrite, not a tweak.
 
+### T-020 · Qwen4 MTP speculative decoding (blk.40.nextn)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Draft with the built-in MTP block (one layer) and verify with the
+  trunk, to multiply Qwen4 decode (24–26 tok/s) toward its ~55–72 tok/s ceiling.
+- **Description:** The nextn block (`blk.40.*` + `nextn.eh_proj/enorm/hnorm/
+  hc_head_*`) predicts the next token from the trunk's hc residual state plus
+  the current token's embedding, then runs one full-attn + MoE layer. Mirror
+  llama.cpp's separate-draft-context design: the draft keeps its own KV cache,
+  seeded during prefill (one nextn forward per prompt token, using the trunk's
+  `h_nextn`), then chains on its own `h_nextn` output. Verification forwards
+  drafted tokens through the trunk and accepts the matching prefix; on a
+  mismatch the trunk's argmax is the correction, and the draft cache is
+  truncated to the accepted prefix and reseeded from the correction token.
+  Greedy-only first (speculative acceptance is exact under greedy sampling;
+  sampling needs residual-distribution handling). The draft state must never
+  diverge from the main state: after every round, `state.n_tok` counts exactly
+  the accepted tokens, and the chat invariant (`state_len == fed.len()`) is
+  preserved.
+- **Feature flag:** `TEZLLM_QWEN4_MTP=1` env var (plus `--mtp` CLI flag) and
+  `--draft-tokens N` (default 4); **default off**. Qwen4-only: the nextn
+  weights load only when the flag is set, and the non-spec path is untouched,
+  so disabling the flag restores the exact per-token behaviour.
+- **Landed (2026-12-28):** draft block (`Q4Nextn` + `forward_nextn` +
+  `NextnState`), `mtp_decode` verification (shared by `generate_streamed`
+  and `Qwen4ChatSession`), CLI `--mtp`. Output verified identical to plain
+  greedy; acceptance 57% at k=4, 72% at k=1. **But per-token verification
+  cannot beat the baseline**: it forwards every token through the trunk
+  exactly once (same count as plain decode) plus ~4.7 ms draft forwards —
+  decode is 18.7–25.1 tok/s vs 29.8 plain. The required next step is
+  **batched verification**: forward k drafted tokens through the trunk in
+  one pass, batching GEMVs across positions (GEMM, weight bandwidth
+  amortized k×) while stepping recurrent state position-by-position.
+  Draft quality is good enough that batched verification should land
+  40–50 tok/s.
+
 ### T-014 · Continuous batching for serving throughput
 
 - **Priority:** Low

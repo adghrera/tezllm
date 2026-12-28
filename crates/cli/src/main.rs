@@ -122,6 +122,12 @@ enum Cmd {
         /// token. Same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
         hip_graphs: bool,
+
+        /// MTP speculative decoding (T-020, Qwen4 only, greedy only):
+        /// draft with the built-in nextn block, verify with the trunk.
+        /// Same as TEZLLM_QWEN4_MTP=1. Off by default.
+        #[arg(long)]
+        mtp: bool,
     },
 
     /// Benchmark prefill/decode throughput and memory bandwidth (T-011 baseline).
@@ -188,6 +194,11 @@ enum Cmd {
         /// HIP graphs (T-016): same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
         hip_graphs: bool,
+
+        /// MTP speculative decoding (T-020, Qwen4 only): same as
+        /// TEZLLM_QWEN4_MTP=1. Off by default.
+        #[arg(long)]
+        mtp: bool,
     },
 }
 
@@ -223,6 +234,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             kv_fp16,
             gemv_mmvq,
             hip_graphs,
+            mtp,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -239,6 +251,16 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
                 std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+            }
+            if mtp {
+                std::env::set_var("TEZLLM_QWEN4_MTP", "1");
+                // --draft-tokens defaults to 2 (Qwen3 spec); MTP wants 4
+                // unless the user explicitly picked another value.
+                if draft_tokens != 2 {
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+                } else if std::env::var("TEZLLM_DRAFT_TOKENS").is_err() {
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", "4");
+                }
             }
             run_model(
             model,
@@ -274,6 +296,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             kv_fp16,
             gemv_mmvq,
             hip_graphs,
+            mtp,
         } => {
             if prefill_gemm {
                 std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
@@ -290,6 +313,14 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             if spec_decode {
                 std::env::set_var("TEZLLM_SPEC_DECODE", "1");
                 std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+            }
+            if mtp {
+                std::env::set_var("TEZLLM_QWEN4_MTP", "1");
+                if draft_tokens != 2 {
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", draft_tokens.to_string());
+                } else if std::env::var("TEZLLM_DRAFT_TOKENS").is_err() {
+                    std::env::set_var("TEZLLM_DRAFT_TOKENS", "4");
+                }
             }
             run_bench(
                 model, device, ctx, prompt, prefill_lens, max_tokens, iters, no_warmup, json,

@@ -577,6 +577,41 @@ impl Q4Head {
     }
 }
 
+/// The MTP (nextn) head of the last block (`blk.<n_layer-1>.nextn.*`): an
+/// `eh_proj` mixing the current token's embedding with the trunk's hc
+/// residual state, plus its own head mixer. Loaded only when MTP
+/// speculative decoding is enabled (`TEZLLM_QWEN4_MTP=1`).
+pub struct Q4Nextn {
+    pub eh_proj: HostTensor,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub hc_head_norm: Vec<f32>,
+    pub hc_head_down: HostTensor,
+    pub hc_head_up: HostTensor,
+}
+
+impl Q4Nextn {
+    fn load(f: &GgufFile, i: usize) -> Result<Self> {
+        let m = |s: &str| HostTensor::load(f, &format!("blk.{i}.nextn.{s}"));
+        let v = |s: &str| load_f32(f, &format!("blk.{i}.nextn.{s}"));
+        Ok(Self {
+            eh_proj: m("eh_proj.weight")?,
+            enorm: v("enorm.weight")?,
+            hnorm: v("hnorm.weight")?,
+            hc_head_norm: v("hc_head_norm.weight")?,
+            hc_head_down: m("hc_head_down.weight")?,
+            hc_head_up: m("hc_head_up.weight")?,
+        })
+    }
+
+    pub fn upload_gpu(&mut self) -> Result<()> {
+        self.eh_proj.upload_gpu()?;
+        self.hc_head_down.upload_gpu()?;
+        self.hc_head_up.upload_gpu()?;
+        Ok(())
+    }
+}
+
 /// Persistent device buffers for [`Qwen4Weights::gemv_batch`], allocated once
 /// on first use and reused across every batch (contents overwritten per call).
 struct BatchBufs {
@@ -641,6 +676,10 @@ pub struct Qwen4Weights {
     pub head: Q4Head,
     /// Trunk layers (blk.0 .. blk.n_trunk-1). The MTP block (last) is skipped.
     pub layers: Vec<Q4Layer>,
+    /// The MTP draft block (last layer) + its nextn head, loaded only when
+    /// MTP speculative decoding is enabled (`TEZLLM_QWEN4_MTP=1`).
+    pub nextn_layer: Option<Q4Layer>,
+    pub nextn: Option<Q4Nextn>,
     /// Persistent device buffers for batched GEMVs, allocated on first use
     /// (GPU path only). Interior mutability so [`Self::gemv_batch`] stays `&self`.
     batch: RefCell<Option<BatchBufs>>,
@@ -661,11 +700,23 @@ impl Qwen4Weights {
             hc_down: HostTensor::load(f, "output_hc_down.weight")?,
             output: HostTensor::load(f, "output.weight")?,
         };
+        // The MTP draft block loads only when speculative decoding is on;
+        // the default path never touches it (and never pays for it).
+        let (nextn_layer, nextn) = if std::env::var("TEZLLM_QWEN4_MTP").is_ok() {
+            (
+                Some(Q4Layer::load(f, n_trunk)?),
+                Some(Q4Nextn::load(f, n_trunk)?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
             token_embd: HostTensor::load(f, "token_embd.weight")?,
             per_layer_token_embd: HostTensor::load(f, "per_layer_token_embd.weight")?,
             head,
             layers,
+            nextn_layer,
+            nextn,
             batch: RefCell::new(None),
             heartbeat: None,
         })
@@ -680,6 +731,12 @@ impl Qwen4Weights {
         let mut w = Self::load(f, n_trunk)?;
         for layer in w.layers.iter_mut() {
             layer.upload_gpu()?;
+        }
+        if let Some(layer) = w.nextn_layer.as_mut() {
+            layer.upload_gpu()?;
+        }
+        if let Some(nextn) = w.nextn.as_mut() {
+            nextn.upload_gpu()?;
         }
         w.head.upload_gpu()?;
         // Keep the device awake between the many short GEMVs of a token: the
@@ -1099,6 +1156,8 @@ mod tests {
                 output: dummy_tensor(),
             },
             layers: vec![],
+            nextn_layer: None,
+            nextn: None,
             batch: RefCell::new(None),
             heartbeat: None,
         };
