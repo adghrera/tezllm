@@ -707,3 +707,10 @@ Unless told otherwise, work the highest-priority incomplete task first.
   full per-layer kernel loops norm → QKV → attention → output → gate/up → down with
   grid.sync() between stages. High risk; do only after T-025..T-027 are measured.
 - **Feature flag:** `TEZLLM_PERSISTENT=1` env var; **default off**. Qwen3-only.
+- **Landed 2026-12-28 (fallback neutral):** cooperative-launch API
+  (`hipLaunchCooperativeKernel`) exists in the installed HIP 7.1, but a
+  full per-layer cooperative kernel was not built. The fallback
+  persistent GEMV (`gemv_q4k_mmvq_persistent_kernel`: one block stages
+  x once, then loops over rows) landed behind `TEZLLM_PERSISTENT=1`.
+  Decode 47.9 vs ~55 tok/s (flag off) — staging amortization was not
+  the bottleneck. Full cooperative layer kernel remains open.

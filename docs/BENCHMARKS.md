@@ -878,3 +878,14 @@ Hip test passes; isolated gate 302 vs 259 GB/s is L2-inflated (same
 buffer, above the 240 roofline). End-to-end 64-token decode 56.4 vs
 56.3 tok/s (with --gemv-mmvq --fuse-qk). No end-to-end gain; T-028
 (persistent kernel) is the remaining lever.
+
+
+## 2026-12-28 — T-028 persistent GEMV fallback (neutral)
+
+Cooperative-launch API exists (HIP 7.1), but the full per-layer
+cooperative kernel was not built. The fallback persistent Q4_K GEMV
+(one block stages x once, loops over rows) landed behind
+`TEZLLM_PERSISTENT=1`: decode 47.9 vs ~55 tok/s flag off. Staging
+amortization was not the bottleneck. Campaign result: fuse-qk is the
+only end-to-end win (+2.5 tok/s); group/2warp/persistent are neutral
+and stay flag-off.

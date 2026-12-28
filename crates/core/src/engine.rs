@@ -74,6 +74,12 @@ fn mmvq_2warp_enabled() -> bool {
     *ONCE.get_or_init(|| std::env::var("TEZLLM_MMVQ_2WARP").is_ok())
 }
 
+/// Persistent Q4_K GEMV (T-028 fallback). Default off.
+fn persistent_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("TEZLLM_PERSISTENT").is_ok())
+}
+
 fn gemv(
     w: *const std::ffi::c_void,
     dtype: i32,
@@ -82,6 +88,28 @@ fn gemv(
     x: *const f32,
     y: *mut f32,
 ) -> Result<()> {
+    if persistent_enabled() && dtype == 12 && cols % 256 == 0 {
+        // Persistent Q4_K (T-028): stage x once per block, loop over rows.
+        thread_local! {
+            static BUFS: std::cell::RefCell<std::collections::HashMap<usize, (Buffer, Buffer)>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let (qx_ptr, xs_ptr) = BUFS.with(|bufs| {
+            let mut bufs = bufs.borrow_mut();
+            let entry = bufs.entry(cols).or_insert_with(|| {
+                (
+                    Buffer::alloc(cols).expect("persistent qx"),
+                    Buffer::alloc(cols / 32 * 4).expect("persistent xs"),
+                )
+            });
+            (entry.0.ptr().cast::<i8>(), entry.1.ptr().cast::<f32>())
+        });
+        if unsafe { hip::quantize_x8(x, qx_ptr, xs_ptr, cols) }.is_ok()
+            && unsafe { hip::gemv_q4k_mmvq_persistent(w, rows, cols, qx_ptr, xs_ptr, y) }.is_ok()
+        {
+            return Ok(());
+        }
+    }
     if mmvq_2warp_enabled() && dtype == 12 && cols % 256 == 0 {
         // 2-warp-per-row Q4_K (T-027): quantize then dot with the pair kernel.
         // Scratch sized per cols (q/o use different widths); keyed cache.

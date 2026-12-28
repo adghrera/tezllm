@@ -1134,6 +1134,37 @@ __global__ void gemv_q4k_mmvq_2warp_kernel(const uint8_t* __restrict__ W,
     if (half == 0 && lane == 0) y[row] = pair_acc[warp] + pair_acc[warp + 1];
 }
 
+// Persistent Q4_K MMVQ (T-028 fallback): each block stages the quantized
+// activation once, then loops over its rows (stride = warps per block),
+// so the staging cost amortizes across many rows per block instead of
+// one block per row-batch.
+__global__ void gemv_q4k_mmvq_persistent_kernel(const uint8_t* __restrict__ W,
+                                                const int8_t* __restrict__ qx,
+                                                const float* __restrict__ xs,
+                                                float* __restrict__ y,
+                                                int rows, long long row_bytes,
+                                                int n_blocks) {
+    extern __shared__ unsigned char mmvq_persist_smem[];
+    int8_t* sqx = (int8_t*)mmvq_persist_smem;
+    int cols = n_blocks * 256;
+    float* sxs = (float*)(mmvq_persist_smem + cols);
+    int32_t* sqsum = (int32_t*)(mmvq_persist_smem + cols + (size_t)(cols >> 5) * sizeof(float));
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int warps_per_block = blockDim.x >> 5;
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    for (int i = threadIdx.x; i < (cols >> 2); i += blockDim.x)
+        sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
+    __syncthreads();
+    for (int row = warp; row < rows; row += gridDim.x * warps_per_block) {
+        float acc = mmvq_q4k_row(W + (long long)row * row_bytes, sqx, sxs, sqsum, lane, n_blocks);
+        if (lane == 0) y[row] = acc;
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Fast Qwen4 GEMM/GEMV (T-021): same warp-per-row layout as the GEMM kernels
@@ -3199,6 +3230,22 @@ int32_t tezllm_gemv_q4k_mmvq_2warp(const void* w, int32_t rows, int32_t cols,
         (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
     return launch_ok();
 }
+// Persistent Q4_K MMVQ (T-028 fallback), over an already-quantized x.
+// One block per 16 rows (512 threads): stages x once, loops over rows.
+int32_t tezllm_gemv_q4k_mmvq_persistent(const void* w, int32_t rows, int32_t cols,
+                                        const int8_t* qx, const float* xs, float* y,
+                                        hipStream_t stream) {
+    if (rows <= 0 || (cols & 255) != 0) return -1;
+    long long rb = row_bytes_of(12, cols);
+    if (rb < 0) return -1;
+    size_t smem_bytes = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
+                        (size_t)(cols >> 2) * sizeof(int32_t);
+    dim3 grid((unsigned)((rows + 15) / 16)), block(512);
+    gemv_q4k_mmvq_persistent_kernel<<<grid, block, smem_bytes, stream>>>(
+        (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+    return launch_ok();
+}
+
 
 int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
                     const float* x, float* y, hipStream_t stream) {

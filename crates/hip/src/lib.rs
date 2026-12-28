@@ -276,6 +276,10 @@ extern "C" {
         w: *const c_void, dtype: i32, rows: i32, cols: i32,
         qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
     ) -> i32;
+    fn tezllm_gemv_q4k_mmvq_persistent(
+        w: *const c_void, rows: i32, cols: i32,
+        qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
+    ) -> i32;
     fn tezllm_gemv_q4k_mmvq_2warp(
         w: *const c_void, rows: i32, cols: i32,
         qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
@@ -688,6 +692,13 @@ pub unsafe fn gemv_mmvq_preq(
     qx: *const i8, xs: *const f32, y: *mut f32,
 ) -> Result<()> {
     finish(tezllm_gemv_mmvq_preq(w, dtype, rows as i32, cols as i32, qx, xs, y, current_stream()))
+}
+
+/// Persistent Q4_K MMVQ (T-028 fallback), over an already-quantized x.
+pub unsafe fn gemv_q4k_mmvq_persistent(
+    w: *const c_void, rows: usize, cols: usize, qx: *const i8, xs: *const f32, y: *mut f32,
+) -> Result<()> {
+    finish(tezllm_gemv_q4k_mmvq_persistent(w, rows as i32, cols as i32, qx, xs, y, current_stream()))
 }
 
 /// Q4_K MMVQ with 2 warps per row (T-027), over an already-quantized x.
