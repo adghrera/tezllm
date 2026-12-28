@@ -598,6 +598,22 @@ accumulation). Output-identical to the fp32 cache; roughly neutral speed at
 ≤2048 tokens (GEMV dominates), halves KV memory (2.4 GB → 1.2 GB at ctx
 8192).
 
+## Why llama.cpp is faster (diagnosis, 2026-12-27)
+
+Same Qwen3-4B Q4_K_M file on the same GPU: llama.cpp 71.6 tok/s decode vs
+tezllm ~42–47 tok/s. Decode is ~86% GEMV, and every GEMV variant measured
+saturates at ~110–150 GB/s against the 240 GB/s DRAM roofline — the gap is
+effective bandwidth, not launch overhead (TEZLLM_SYNC=1 costs only ~15%) or
+dot arithmetic: tried and reverted were an 8-warp-per-row float kernel
+(28 tok/s), a sudot4 (`v_dot4_i32_i8`) kernel with per-32 int8 activation
+quantization (median 42.1 vs 42.6 tok/s for the float path), and load
+pipelining in the float Q4_K/Q6_K/Q8_0 helpers (neutral; unroll-4 spills).
+llama.cpp's MMVQ differs structurally: 1 row/block, 8 warps split K,
+activation pre-quantized to q8_1 (1 byte/value — 4× less x traffic through
+L1/L2), and `vec_dot` using the `& 0x0F0F0F0F` nibble trick with `dp4a` for
+both the dot and the sum. Closing the gap needs a proper MMVQ-style kernel
+(T-019, flag-gated), not another tweak to the warp-per-row kernels.
+
 ## Status
 
 - [x] Baseline benchmark harness (`tezllm bench`) — **done**.

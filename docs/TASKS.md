@@ -386,6 +386,25 @@ Unless told otherwise, work the highest-priority incomplete task first.
   gather so long-context Qwen4 attention only touches the selected positions.
 - **Feature flag:** `TEZLLM_QWEN4_SPARSE_ATTN=1` env var; **default off** (dense path kept).
 
+### T-019 · MMVQ-style int8 GEMV (match llama.cpp decode)
+
+- **Priority:** High
+- **Added:** 2026-12-27
+- **Summary:** Rewrite the decode GEMV as an 8-warp K-split int8 kernel to close the 47 → 71 tok/s gap vs llama.cpp on Qwen3-4B.
+- **Description:** Measured diagnosis (2026-12-27): decode GEMV saturates at ~110–150 GB/s
+  vs the 240 GB/s DRAM roofline regardless of dot formulation. Tried and reverted: 8-warp
+  per-row float kernel (28 tok/s), sudot4 (`v_dot4_i32_i8`) with per-32 int8 activation
+  quantization (42.1 vs 42.6 tok/s median — neutral), pair/unroll-4 load pipelining in the
+  float Q4_K/Q6_K/Q8_0 helpers (neutral, unroll-4 spills). llama.cpp's MMVQ differs
+  structurally: 1 row/block, 8 warps split K, activation pre-quantized to q8_1 (1 byte/value,
+  4× less x traffic through L1/L2), `vec_dot` with the `& 0x0F0F0F0F` nibble trick and
+  `dp4a` for both dot and sum, multiple superblocks in flight per thread. A proper port
+  (not another tweak) is needed: quantize x once per GEMV, 8 warps/block K-split with
+  shared-memory partials, sudot4 dots for Q4_K/Q6_K/Q8_0, and a benchmark harness that
+  compares per-shape bandwidth against the 240 GB/s roofline before/after.
+- **Feature flag:** `TEZLLM_GEMV_MMVQ=1` env var; **default off** until it beats the
+  warp-per-row path on every major shape (Q4_K/Q6_K/Q8_0, large and small rows).
+
 ### T-014 · Continuous batching for serving throughput
 
 - **Priority:** Low
