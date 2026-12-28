@@ -228,6 +228,22 @@ impl NextnState {
     }
 }
 
+/// Snapshot of the recurrent state that a batched forward advances but a
+/// position-indexed KV cache does not need (KV entries beyond the current
+/// position are simply overwritten on re-forward). Used to roll back a
+/// batched MTP verification to the accepted prefix on rejection.
+pub struct RecurrentSnapshot {
+    pub ssm_state: Vec<Vec<f32>>,
+    pub conv_state: Vec<Vec<f32>>,
+    pub ple_conv_state: Vec<f32>,
+    pub ple_tokens: Vec<i32>,
+    pub n_tok: usize,
+    /// Device SSM state per layer `(conv_state, state)`, when the device
+    /// SSM path is active; `None` on the host path (host state above is
+    /// the whole story then).
+    pub dev_ssm: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
 impl Qwen4State {
     pub fn new(cfg: &Qwen4Config, max_seq: usize, n_trunk: usize) -> Self {
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
@@ -512,6 +528,23 @@ impl DevSsm {
         self.step_ptr(slot, qkvz, ba)?;
         self.normed.download_to_pinned(&mut self.out_pin, self.d_inner * 4)?;
         Ok(bytes_to_f32_slice(&self.out_pin.take(self.d_inner * 4)))
+    }
+
+    /// Download every layer's recurrent (conv + state) buffers.
+    fn snapshot(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.layers
+            .iter()
+            .map(|l| Ok((l.conv_state.download()?, l.state.download()?)))
+            .collect()
+    }
+
+    /// Upload a [`Self::snapshot`] back into the device buffers.
+    fn restore(&self, snap: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        for (l, (conv, state)) in self.layers.iter().zip(snap) {
+            l.conv_state.copy_from_host(conv)?;
+            l.state.copy_from_host(state)?;
+        }
+        Ok(())
     }
 }
 
@@ -1109,6 +1142,86 @@ impl Qwen4Forward {
         mixed
     }
 
+    /// Batched `hc_mix` over several positions (the inputs are independent
+    /// per position, so the down/up GEMVs batch across them). Returns
+    /// `(mixed, inject)` per position, in order.
+    fn hc_mix_batch(
+        &self,
+        res_hcs: &[Vec<f32>],
+        w_norm: &[f32],
+        w_up: &HostTensor,
+        w_down_inject: &HostTensor,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        let mut xns: Vec<Vec<f32>> = Vec::with_capacity(res_hcs.len());
+        for res_hc in res_hcs {
+            let mut xn = res_hc.clone();
+            rms_norm_blocks(&mut xn, e, self.cfg.rms_eps);
+            for i in 0..xn.len() {
+                xn[i] *= w_norm[i];
+            }
+            xns.push(xn);
+        }
+        let inv_hc = 1.0 / hc as f32;
+        let n_lo = self.cfg.hc_low_rank;
+        let lo_injects = w_down_inject.gemm_rows(0, w_down_inject.rows, &xns.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let mut los: Vec<Vec<f32>> = Vec::with_capacity(res_hcs.len());
+        let mut injects: Vec<Vec<f32>> = Vec::with_capacity(res_hcs.len());
+        for lo_inject in &lo_injects {
+            los.push(lo_inject[..n_lo].iter().map(|&v| silu(v * inv_hc)).collect());
+            injects.push(lo_inject[n_lo..].iter().map(|&v| v * inv_hc).collect());
+        }
+        let gates = w_up.gemm_rows(0, w_up.rows, &los.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let mut mixeds = Vec::with_capacity(res_hcs.len());
+        for (xn, gate) in xns.iter().zip(&gates) {
+            let mut mixed = vec![0.0f32; e];
+            for c in 0..hc {
+                for d in 0..e {
+                    mixed[d] += xn[c * e + d] * sigmoid(gate[c * e + d]);
+                }
+            }
+            for v in mixed.iter_mut() {
+                *v *= inv_hc;
+            }
+            mixeds.push(mixed);
+        }
+        Ok((mixeds, injects))
+    }
+
+    /// Batched head mixer (down/up GEMMs across positions).
+    fn hc_mix_head_batch(&self, res_hcs: &[Vec<f32>], w_norm: &[f32], w_down: &HostTensor, w_up: &HostTensor) -> Result<Vec<Vec<f32>>> {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+        let mut xns: Vec<Vec<f32>> = Vec::with_capacity(res_hcs.len());
+        for res_hc in res_hcs {
+            let mut xn = res_hc.clone();
+            rms_norm_blocks(&mut xn, e, self.cfg.rms_eps);
+            for i in 0..xn.len() {
+                xn[i] *= w_norm[i];
+            }
+            xns.push(xn);
+        }
+        let inv_hc = 1.0 / hc as f32;
+        let lo_raws = w_down.gemm_rows(0, w_down.rows, &xns.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let los: Vec<Vec<f32>> = lo_raws.iter().map(|lo_raw| lo_raw.iter().map(|&v| silu(v * inv_hc)).collect()).collect();
+        let gates = w_up.gemm_rows(0, w_up.rows, &los.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let mut mixeds = Vec::with_capacity(res_hcs.len());
+        for (xn, gate) in xns.iter().zip(&gates) {
+            let mut mixed = vec![0.0f32; e];
+            for c in 0..hc {
+                for d in 0..e {
+                    mixed[d] += xn[c * e + d] * sigmoid(gate[c * e + d]);
+                }
+            }
+            for v in mixed.iter_mut() {
+                *v *= inv_hc;
+            }
+            mixeds.push(mixed);
+        }
+        Ok(mixeds)
+    }
+
     // --- SSM (gated-delta) layer --------------------------------------------
 
     /// One gated-delta (linear-attention) block. `x` is the mixed [n_embd].
@@ -1228,6 +1341,107 @@ impl Qwen4Forward {
 
         // ssm_out @ normed → block_out [n_embd]
         Ok(layer.ssm_out.as_ref().unwrap().gemv(&normed))
+    }
+
+    /// Batched SSM step for several positions: projections via GEMM, then
+    /// the conv/recurrence stepped sequentially per position (the state
+    /// carries across positions), then the output GEMM batched.
+    fn ssm_batch(&self, il: usize, xs: &[Vec<f32>], state: &mut Qwen4State, dump: &mut DumpSink) -> Result<Vec<Vec<f32>>> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let slot = self.ssm_slot[il];
+        let qkvz_t = layer.attn_qkv_gate.as_ref().unwrap();
+        let ba_t = layer.ssm_beta_alpha.as_ref().unwrap();
+        let qkvzs = qkvz_t.gemm_rows(0, qkvz_t.rows, &xs.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let bas = ba_t.gemm_rows(0, ba_t.rows, &xs.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let mut normeds: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+        for (qkvz, ba) in qkvzs.iter().zip(&bas) {
+            if self.dev_ssm.borrow().is_some() {
+                let mut dev = self.dev_ssm.borrow_mut();
+                normeds.push(dev.as_mut().unwrap().step(slot, qkvz, ba)?);
+            } else {
+                normeds.push(self.ssm_step_host(il, slot, qkvz, ba, state, dump)?);
+            }
+        }
+        let out_t = layer.ssm_out.as_ref().unwrap();
+        out_t.gemm_rows(0, out_t.rows, &normeds.iter().map(|x| x.as_slice()).collect::<Vec<_>>())
+    }
+
+    /// One host SSM step (conv + gated-delta recurrence + gated norm) for
+    /// precomputed `qkvz`/`ba` projections; returns the normed output.
+    /// Mirrors the host branch of [`Self::ssm_layer`] exactly.
+    fn ssm_step_host(&self, il: usize, slot: usize, qkvz: &[f32], ba: &[f32], state: &mut Qwen4State, _dump: &mut DumpSink) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let d_state = cfg.ssm_state;
+        let n_k_heads = cfg.ssm_groups;
+        let n_v_heads = cfg.ssm_dt_rank;
+        let d_inner = n_v_heads * d_state;
+        let conv_channels = d_state * n_k_heads * 2 + d_inner;
+        let qkv_mixed = &qkvz[..conv_channels];
+        let z = &qkvz[conv_channels..];
+        let mut beta = vec![0.0f32; n_v_heads];
+        let mut gate = vec![0.0f32; n_v_heads];
+        for j in 0..n_v_heads {
+            beta[j] = sigmoid(ba[j]);
+            let alpha_biased = ba[n_v_heads + j] + layer.ssm_dt_bias.as_ref().unwrap()[j];
+            gate[j] = softplus(alpha_biased) * layer.ssm_a.as_ref().unwrap()[j];
+        }
+        let k = cfg.ssm_conv_kernel;
+        let conv_w = layer.ssm_conv1d.as_ref().unwrap();
+        let conv_state = &mut state.conv_state[slot];
+        let mut conv_out = vec![0.0f32; conv_channels];
+        for ch in 0..conv_channels {
+            let mut sum = 0.0f32;
+            for i0 in 0..k {
+                let xv = if i0 < k - 1 {
+                    conv_state[i0 * conv_channels + ch]
+                } else {
+                    qkv_mixed[ch]
+                };
+                sum += xv * conv_w[ch * k + i0];
+            }
+            conv_out[ch] = silu(sum);
+        }
+        for i in 0..k - 2 {
+            conv_state.copy_within((i + 1) * conv_channels..(i + 2) * conv_channels, i * conv_channels);
+        }
+        for ch in 0..conv_channels {
+            conv_state[(k - 2) * conv_channels + ch] = qkv_mixed[ch];
+        }
+        let q_len = d_state * n_k_heads;
+        let mut q = vec![0.0f32; q_len];
+        let mut kk = vec![0.0f32; q_len];
+        let mut v = vec![0.0f32; d_inner];
+        q.copy_from_slice(&conv_out[..q_len]);
+        kk.copy_from_slice(&conv_out[q_len..2 * q_len]);
+        v.copy_from_slice(&conv_out[2 * q_len..]);
+        let ssm_state_slot: &mut [f32] = &mut state.ssm_state[slot];
+        let scale = 1.0 / (d_state as f32).sqrt();
+        let mut gdn_out = vec![0.0f32; d_inner];
+        let mut normed = vec![0.0f32; d_inner];
+        let ssm_norm = layer.ssm_norm.as_ref().unwrap();
+        assert!(d_state <= 256, "ssm d_state {d_state} exceeds stack delta capacity");
+        let job = SsmParJob {
+            q: q.as_mut_ptr(),
+            k: kk.as_mut_ptr(),
+            v: &v,
+            z,
+            ssm_norm: &ssm_norm[..],
+            gate: &gate,
+            beta: &beta,
+            state: ssm_state_slot.as_mut_ptr(),
+            out: gdn_out.as_mut_ptr(),
+            normed: normed.as_mut_ptr(),
+            d_state,
+            n_k_heads,
+            n_v_heads,
+            rms_eps: cfg.rms_eps,
+            scale,
+            bar_l2: std::sync::atomic::AtomicUsize::new(0),
+        };
+        self.pool.run(|w, n| job.run(w, n));
+        Ok(normed)
     }
 
     // --- full-attention layer ------------------------------------------------
@@ -1351,6 +1565,89 @@ impl Qwen4Forward {
         let wo = layer.attn_output.as_ref().unwrap().gemv(&attn_out);
         dump.dump(&format!("{il}.wo_out"), &wo);
         Ok(wo)
+    }
+
+    /// Batched full-attention block: q/k/v projections via GEMM, then
+    /// per-position norm/RoPE/KV-write/attention in position order (so
+    /// each position attends over the earlier positions of the batch),
+    /// then the output GEMM batched.
+    fn attn_batch(&self, il: usize, xs: &[Vec<f32>], state: &mut Qwen4State, base_pos: usize, dump: &mut DumpSink) -> Result<Vec<Vec<f32>>> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let slot = self.kv_slot[il];
+        let n_head = cfg.n_head;
+        let n_head_kv = cfg.n_head_kv;
+        let head_dim = cfg.head_dim;
+        let kv_dim = n_head_kv * head_dim;
+        let q_t = layer.attn_q.as_ref().unwrap();
+        let k_t = layer.attn_k.as_ref().unwrap();
+        let v_t = layer.attn_v.as_ref().unwrap();
+        let qs = q_t.gemm_rows(0, q_t.rows, &xs.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let ks = k_t.gemm_rows(0, k_t.rows, &xs.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let vs = v_t.gemm_rows(0, v_t.rows, &xs.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let q_norm_w = layer.attn_q_norm.as_ref();
+        let k_norm_w = layer.attn_k_norm.as_ref();
+        let group = n_head / n_head_kv;
+        let kq_scale = 1.0 / (head_dim as f32).sqrt();
+        let mut gateds: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+        for (qi, ((q_full, k_cur), v_cur)) in qs.iter().zip(&ks).zip(&vs).enumerate() {
+            let pos = base_pos + qi;
+            let mut q = vec![0.0f32; n_head * head_dim];
+            let mut gate = vec![0.0f32; n_head * head_dim];
+            for h in 0..n_head {
+                let mut q_h = rms_norm(&q_full[h * 2 * head_dim..h * 2 * head_dim + head_dim], cfg.rms_eps);
+                if let Some(w) = q_norm_w {
+                    for d in 0..head_dim {
+                        q_h[d] *= w[d];
+                    }
+                }
+                q[h * head_dim..(h + 1) * head_dim].copy_from_slice(&q_h);
+                gate[h * head_dim..(h + 1) * head_dim]
+                    .copy_from_slice(&q_full[h * 2 * head_dim + head_dim..h * 2 * head_dim + 2 * head_dim]);
+            }
+            let mut k_normed = vec![0.0f32; kv_dim];
+            for hk in 0..n_head_kv {
+                let mut k_h = rms_norm(&k_cur[hk * head_dim..(hk + 1) * head_dim], cfg.rms_eps);
+                if let Some(w) = k_norm_w {
+                    for d in 0..head_dim {
+                        k_h[d] *= w[d];
+                    }
+                }
+                k_normed[hk * head_dim..(hk + 1) * head_dim].copy_from_slice(&k_h);
+            }
+            for h in 0..n_head {
+                self.rope(&mut q[h * head_dim..(h + 1) * head_dim], pos);
+            }
+            for hk in 0..n_head_kv {
+                self.rope(&mut k_normed[hk * head_dim..(hk + 1) * head_dim], pos);
+            }
+            state.k_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k_normed);
+            state.v_cache[slot][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(v_cur);
+            let mut attn_out = vec![0.0f32; n_head * head_dim];
+            {
+                let job = AttnJob {
+                    q: q.as_ptr(),
+                    k: state.k_cache[slot].as_ptr(),
+                    v: state.v_cache[slot].as_ptr(),
+                    out: attn_out.as_mut_ptr(),
+                    n_head,
+                    head_dim,
+                    kv_dim,
+                    group,
+                    pos,
+                    kq_scale,
+                };
+                self.pool.run(|w, total| job.run(w, total));
+            }
+            for i in 0..attn_out.len() {
+                attn_out[i] *= sigmoid(gate[i]);
+            }
+            gateds.push(attn_out);
+            let _ = qi;
+            let _ = dump;
+        }
+        let wo = layer.attn_output.as_ref().unwrap();
+        wo.gemm_rows(0, wo.rows, &gateds.iter().map(|x| x.as_slice()).collect::<Vec<_>>())
     }
 
     // --- MoE FFN -------------------------------------------------------------
@@ -1492,6 +1789,101 @@ impl Qwen4Forward {
             moe_out[i] += shared[i] * shared_gate;
         }
         Ok(moe_out)
+    }
+
+    /// Batched MoE FFN: router via GEMM, then every position's expert
+    /// gate/up and down GEMVs in one `gemv_batch` launch each (all
+    /// positions share the kernel; per-position weighted sums on host).
+    fn moe_batch(&self, il: usize, xs: &[Vec<f32>], dump: &mut DumpSink) -> Result<Vec<Vec<f32>>> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let n_expert = cfg.expert_count;
+        let n_used = cfg.expert_used;
+        let e = cfg.n_embd;
+        let ff = cfg.expert_ffn;
+        let router = layer.ffn_gate_inp.gemm_rows(0, layer.ffn_gate_inp.rows, &xs.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let mut tops: Vec<Vec<usize>> = Vec::with_capacity(xs.len());
+        let mut weight_sets: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+        for logits in &router {
+            let probs = softmax(logits);
+            let mut order: Vec<usize> = (0..n_expert).collect();
+            order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+            let top: Vec<usize> = order[..n_used].to_vec();
+            let mut weights: Vec<f32> = top.iter().map(|&e_id| probs[e_id]).collect();
+            let wsum: f32 = weights.iter().sum();
+            let wsum_clamped = wsum.max(6.103515625e-5);
+            for wgt in weights.iter_mut() {
+                *wgt /= wsum_clamped;
+            }
+            tops.push(top);
+            weight_sets.push(weights);
+        }
+        // gate/up for every position's experts + shared experts: one launch.
+        let mut gu_reqs: Vec<GemvReq> = Vec::with_capacity(xs.len() * (2 * n_used + 2));
+        let mut gu_xs: Vec<&[f32]> = Vec::with_capacity(gu_reqs.capacity());
+        for (pi, top) in tops.iter().enumerate() {
+            for &e_id in top {
+                gu_reqs.push(GemvReq { t: &layer.ffn_gate_exps, r0: e_id * ff, r1: (e_id + 1) * ff });
+                gu_reqs.push(GemvReq { t: &layer.ffn_up_exps, r0: e_id * ff, r1: (e_id + 1) * ff });
+            }
+            gu_reqs.push(GemvReq::full(&layer.ffn_gate_shexp));
+            gu_reqs.push(GemvReq::full(&layer.ffn_up_shexp));
+            for _ in 0..(2 * n_used + 2) {
+                gu_xs.push(xs[pi].as_slice());
+            }
+        }
+        let gu = self.w.gemv_batch(&gu_reqs, &gu_xs)?;
+        let mut acts_per_pos: Vec<Vec<Vec<f32>>> = Vec::with_capacity(xs.len());
+        for pi in 0..xs.len() {
+            let base = pi * (2 * n_used + 2);
+            let mut acts: Vec<Vec<f32>> = Vec::with_capacity(n_used + 1);
+            for slot in 0..n_used {
+                let g = &gu[base + 2 * slot];
+                let u = &gu[base + 2 * slot + 1];
+                acts.push(g.iter().zip(u.iter()).map(|(&gi, &ui)| silu(gi) * ui).collect());
+            }
+            acts.push(
+                gu[base + 2 * n_used]
+                    .iter()
+                    .zip(gu[base + 2 * n_used + 1].iter())
+                    .map(|(&gi, &ui)| silu(gi) * ui)
+                    .collect(),
+            );
+            acts_per_pos.push(acts);
+        }
+        // down for every position's experts + shared: one launch.
+        let mut dn_reqs: Vec<GemvReq> = Vec::with_capacity(xs.len() * (n_used + 1));
+        let mut dn_xs: Vec<&[f32]> = Vec::with_capacity(dn_reqs.capacity());
+        for (pi, top) in tops.iter().enumerate() {
+            for &e_id in top {
+                dn_reqs.push(GemvReq { t: &layer.ffn_down_exps, r0: e_id * e, r1: (e_id + 1) * e });
+            }
+            dn_reqs.push(GemvReq::full(&layer.ffn_down_shexp));
+            for act in &acts_per_pos[pi] {
+                dn_xs.push(act.as_slice());
+            }
+        }
+        let downs = self.w.gemv_batch(&dn_reqs, &dn_xs)?;
+        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+        for (pi, x) in xs.iter().enumerate() {
+            let base = pi * (n_used + 1);
+            let mut moe_out = vec![0.0f32; e];
+            for slot in 0..n_used {
+                let wgt = weight_sets[pi][slot];
+                let down = &downs[base + slot];
+                for i in 0..e {
+                    moe_out[i] += wgt * down[i];
+                }
+            }
+            let shared_gate = sigmoid(dot(&layer.ffn_gate_inp_shexp, x));
+            let shared = &downs[base + n_used];
+            for i in 0..e {
+                moe_out[i] += shared[i] * shared_gate;
+            }
+            outs.push(moe_out);
+        }
+        let _ = dump;
+        Ok(outs)
     }
 
     // --- PLE (layer 1) -------------------------------------------------------
@@ -1643,6 +2035,40 @@ impl Qwen4Forward {
 
     // --- orchestrator --------------------------------------------------------
 
+    /// Snapshot the recurrent state (host + device SSM) for rollback.
+    pub fn snapshot_recurrent(&self, state: &Qwen4State) -> Result<RecurrentSnapshot> {
+        let dev_ssm = match self.dev_ssm.borrow().as_ref() {
+            Some(d) => Some(d.snapshot()?),
+            None => None,
+        };
+        Ok(RecurrentSnapshot {
+            ssm_state: state.ssm_state.clone(),
+            conv_state: state.conv_state.clone(),
+            ple_conv_state: state.ple_conv_state.clone(),
+            ple_tokens: state.ple_tokens.clone(),
+            n_tok: state.n_tok,
+            dev_ssm,
+        })
+    }
+
+    /// Restore a [`Self::snapshot_recurrent`] snapshot. KV cache entries
+    /// are position-indexed and need no restore (re-forward overwrites
+    /// them); `n_tok` is restored so attention reads only committed
+    /// positions.
+    pub fn restore_recurrent(&self, state: &mut Qwen4State, snap: &RecurrentSnapshot) -> Result<()> {
+        state.ssm_state = snap.ssm_state.clone();
+        state.conv_state = snap.conv_state.clone();
+        state.ple_conv_state = snap.ple_conv_state.clone();
+        state.ple_tokens = snap.ple_tokens.clone();
+        state.n_tok = snap.n_tok;
+        if let Some(dev_snap) = &snap.dev_ssm {
+            if let Some(d) = self.dev_ssm.borrow().as_ref() {
+                d.restore(dev_snap)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run one token through the whole model. Returns the logits.
     pub fn forward_token(&mut self, token: usize, state: &mut Qwen4State, dump: &mut DumpSink) -> Result<Vec<f32>> {
         Ok(self.forward_token_h(token, state, dump)?.0)
@@ -1749,6 +2175,78 @@ impl Qwen4Forward {
         Ok((logits, res_hc))
     }
 
+    /// Forward several tokens through the trunk in one batched pass.
+    /// GEMVs batch across positions (GEMM / batched expert launches);
+    /// recurrent state (KV cache, SSM, conv, PLE) is stepped in position
+    /// order, so the result is bit-close to forwarding each token
+    /// separately. Used to verify MTP drafts in one pass instead of one
+    /// trunk forward per draft. Returns `(logits, res_hc)` per token.
+    pub fn forward_batch(
+        &mut self,
+        tokens: &[i32],
+        state: &mut Qwen4State,
+        dump: &mut DumpSink,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        let mut out: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(tokens.len());
+        for chunk in tokens.chunks(8) {
+            let base_pos = state.n_tok;
+            if base_pos == 0 {
+                if let Some(d) = self.dev_ssm.borrow().as_ref() {
+                    d.reset()?;
+                }
+            }
+            let e = self.cfg.n_embd;
+            let hc = self.cfg.hc_count;
+            let mut res_hcs: Vec<Vec<f32>> = Vec::with_capacity(chunk.len());
+            for &tok in chunk {
+                let emb = self.w.token_embd.row(tok as usize)?;
+                let mut res_hc = vec![0.0f32; hc * e];
+                for c in 0..hc {
+                    res_hc[c * e..(c + 1) * e].copy_from_slice(&emb);
+                }
+                res_hcs.push(res_hc);
+            }
+            let mut ple_pushed = false;
+            for il in 0..self.n_trunk {
+                if self.is_ple[il] {
+                    for (pi, &tok) in chunk.iter().enumerate() {
+                        if !ple_pushed {
+                            state.ple_tokens.push(tok);
+                        }
+                        self.ple(il, &mut res_hcs[pi], tok as usize, state, dump)?;
+                    }
+                    ple_pushed = true;
+                }
+                let layer = &self.w.layers[il];
+                let (attn_ins, inject_as) =
+                    self.hc_mix_batch(&res_hcs, &layer.hc_attn_norm, &layer.hc_attn_up, &layer.hc_attn_down_inject)?;
+                let block_outs = if self.cfg.is_full_attn(il) {
+                    self.attn_batch(il, &attn_ins, state, base_pos, dump)?
+                } else {
+                    self.ssm_batch(il, &attn_ins, state, dump)?
+                };
+                for ((res_hc, block_out), inject_a) in res_hcs.iter_mut().zip(&block_outs).zip(&inject_as) {
+                    self.hc_combine(res_hc, block_out, inject_a);
+                }
+                let layer = &self.w.layers[il];
+                let (ffn_ins, inject_fs) =
+                    self.hc_mix_batch(&res_hcs, &layer.hc_ffn_norm, &layer.hc_ffn_up, &layer.hc_ffn_down_inject)?;
+                let ffn_outs = self.moe_batch(il, &ffn_ins, dump)?;
+                for ((res_hc, ffn_out), inject_f) in res_hcs.iter_mut().zip(&ffn_outs).zip(&inject_fs) {
+                    self.hc_combine(res_hc, ffn_out, inject_f);
+                }
+            }
+            state.n_tok += chunk.len();
+            let head = &self.w.head;
+            let head_outs = self.hc_mix_head_batch(&res_hcs, &head.hc_norm, &head.hc_down, &head.hc_up)?;
+            let logits = head.output.gemm_rows(0, head.output.rows, &head_outs.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+            for (logits, res_hc) in logits.into_iter().zip(res_hcs) {
+                out.push((logits, res_hc));
+            }
+        }
+        Ok(out)
+    }
+
     // --- MTP (nextn) draft block ---------------------------------------------
 
     /// Run one MTP draft step: predict the next token from `token`'s
@@ -1790,13 +2288,21 @@ impl Qwen4Forward {
             *v *= w;
         }
         // Per-stream eh input [2e]: [e_normed, h_normed_c]; eh_proj [e, 2e].
-        let mut res_hc = vec![0.0f32; hc * e];
+        // All streams share the same weight, so one batched GEMM launch
+        // instead of `hc` separate GEMV round trips.
+        let mut eh_ins: Vec<Vec<f32>> = Vec::with_capacity(hc);
         for c in 0..hc {
             let mut eh_in = Vec::with_capacity(2 * e);
             eh_in.extend_from_slice(&e_normed);
             eh_in.extend_from_slice(&h_normed[c * e..(c + 1) * e]);
-            let out = nextn.eh_proj.gemv(&eh_in);
-            res_hc[c * e..(c + 1) * e].copy_from_slice(&out);
+            eh_ins.push(eh_in);
+        }
+        let outs = nextn
+            .eh_proj
+            .gemm_rows(0, nextn.eh_proj.rows, &eh_ins.iter().map(|x| x.as_slice()).collect::<Vec<_>>())?;
+        let mut res_hc = vec![0.0f32; hc * e];
+        for (c, out) in outs.iter().enumerate() {
+            res_hc[c * e..(c + 1) * e].copy_from_slice(out);
         }
         dump.dump("nextn.eh_proj", &res_hc);
         if timing {

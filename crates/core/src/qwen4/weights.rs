@@ -201,6 +201,11 @@ pub struct GpuTensor {
     pub x_pin: RefCell<tezllm_hip::Pinned>,
     /// Pinned staging for the output download (`rows` floats).
     pub y_pin: RefCell<tezllm_hip::Pinned>,
+    /// Batched-GEMM scratch: up to `MAX_GEMM_TOKENS` inputs/outputs.
+    pub xb: Buffer,
+    pub yb: Buffer,
+    pub xb_pin: RefCell<tezllm_hip::Pinned>,
+    pub yb_pin: RefCell<tezllm_hip::Pinned>,
 }
 
 pub(crate) fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -362,8 +367,41 @@ impl HostTensor {
         let y = Buffer::alloc(self.rows * 4)?;
         let x_pin = RefCell::new(tezllm_hip::Pinned::alloc(self.cols * 4)?);
         let y_pin = RefCell::new(tezllm_hip::Pinned::alloc(self.rows * 4)?);
-        self.gpu = Some(GpuTensor { w, x, y, x_pin, y_pin });
+        let xb = Buffer::alloc(MAX_GEMM_TOKENS * self.cols * 4)?;
+        let yb = Buffer::alloc(MAX_GEMM_TOKENS * self.rows * 4)?;
+        let xb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * self.cols * 4)?);
+        let yb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * self.rows * 4)?);
+        self.gpu = Some(GpuTensor { w, x, y, x_pin, y_pin, xb, yb, xb_pin, yb_pin });
         Ok(())
+    }
+
+    /// GEMM over rows `[r0, r1)` with one input per token: returns
+    /// `xs.len()` output vectors (each `r1 - r0` floats). The token count
+    /// is padded to the kernel's power-of-two sizes (1, 2, 4, 8) by
+    /// repeating the last input; padded outputs are dropped. On the CPU
+    /// path this is just `gemv_rows` per input.
+    pub fn gemm_rows(&self, r0: usize, r1: usize, xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+        let Some(g) = self.gpu.as_ref() else {
+            return xs.iter().map(|x| Ok(self.gemv_rows(r0, r1, x))).collect();
+        };
+        let rows = r1 - r0;
+        let n = xs.len();
+        assert!((1..=MAX_GEMM_TOKENS).contains(&n), "gemm_rows: {n} tokens");
+        let padded = n.next_power_of_two();
+        let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
+        let mut flat: Vec<f32> = Vec::with_capacity(padded * self.cols);
+        for x in xs.iter().chain(std::iter::repeat(&xs[n - 1]).take(padded - n)) {
+            flat.extend_from_slice(x);
+        }
+        g.xb_pin.borrow_mut().store(&f32_slice_to_bytes(&flat))?;
+        g.xb.copy_from_pinned(&g.xb_pin.borrow(), flat.len() * 4)?;
+        let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * rb) } as *const c_void;
+        unsafe {
+            tezllm_hip::gemm(w_base, self.dtype, rows, self.cols, g.xb.ptr().cast::<f32>(), g.yb.ptr().cast::<f32>(), padded)
+        }?;
+        g.yb.download_to_pinned(&mut g.yb_pin.borrow_mut(), padded * rows * 4)?;
+        let all = bytes_to_f32_slice(&g.yb_pin.borrow().take(padded * rows * 4));
+        Ok((0..n).map(|t| all[t * rows..(t + 1) * rows].to_vec()).collect())
     }
 
     /// Dequantize a single row to fp32 (embedding gather).
@@ -635,9 +673,15 @@ struct BatchBufs {
     desc_cache: std::collections::HashMap<u64, (Buffer, Buffer)>,
 }
 
-const MAX_BATCH_GROUPS: usize = 32;
-const MAX_BATCH_X: usize = 16384; // 64 KiB
-const MAX_BATCH_Y: usize = 32768; // 128 KiB
+/// Batched verification forwards at most this many tokens per GEMM call
+/// (the kernel's power-of-two sizes); `forward_batch` chunks above it.
+pub const MAX_GEMM_TOKENS: usize = 8;
+
+/// `gemv_batch` limits, sized for one layer's batched verification
+/// (all positions' expert groups in a single launch).
+const MAX_BATCH_GROUPS: usize = 128;
+const MAX_BATCH_X: usize = 65536; // 256 KiB
+const MAX_BATCH_Y: usize = 131072; // 512 KiB
 
 /// One GEMV in a batch: rows `[r0, r1)` of a tensor, driven by one input.
 pub struct GemvReq<'a> {
@@ -1183,6 +1227,10 @@ mod tests {
                 y: Buffer::alloc(rows * 4).unwrap(),
                 x_pin: RefCell::new(tezllm_hip::Pinned::alloc(cols * 4).unwrap()),
                 y_pin: RefCell::new(tezllm_hip::Pinned::alloc(rows * 4).unwrap()),
+                xb: Buffer::alloc(MAX_GEMM_TOKENS * cols * 4).unwrap(),
+                yb: Buffer::alloc(MAX_GEMM_TOKENS * rows * 4).unwrap(),
+                xb_pin: RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * cols * 4).unwrap()),
+                yb_pin: RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * rows * 4).unwrap()),
             });
             tensors.push(gpu_t);
         }

@@ -361,6 +361,33 @@ Unless told otherwise, work the highest-priority incomplete task first.
   decode 45.6 vs 44.4 at 512) — GEMV dominates until much longer contexts. The real win
   is memory: KV at ctx 8192 drops 2.4 GB → 1.2 GB.
 
+### T-021 · Qwen4 GEMV/GEMM kernel bandwidth (unblock batched MTP)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Raise Qwen4 `gemv`/`gemv_multi`/`gemm` kernels from ~100–145 GB/s
+  toward the 240 GB/s roofline; this is what makes batched MTP verification
+  (T-020) and plain decode actually faster.
+- **Description:** Profiled 2026-12-28: per-layer `forward_batch` phases run
+  at only ~100–145 GB/s (block/GEMM ~103 GB/s, MoE `gemv_multi` ~60–85 GB/s),
+  vs the 240 GB/s DRAM roofline. Plain decode is 34 ms/token (~90 GB/s
+  effective) and the k=4 batched trunk forward is 85 ms — with drafts and
+  rejection re-forwards, MTP cannot beat plain until the kernels speed up.
+  The Qwen3 MMVQ work (T-019) already proved shared-memory x staging +
+  `sudot4` dots reach ~190–232 GB/s on this GPU. Apply the same ideas to
+  the Qwen4 kernels (`gemm_q4k/q6k/q8_0_warp_kernel`, `gemv_multi_warp_kernel`,
+  generic `gemm_kernel`): stage quantized x once per block in shared memory,
+  vectorized weight loads, keep the warp-per-row layout (the 1-row/block
+  layout was slower on Qwen3). Cover Qwen4's dtypes (Q4_K, Q6_K, Q8_0, Q5_K,
+  F16/BF16) — Q4_K/Q6_K first. A benchmark harness (async-cold, back-to-back
+  launches) should compare per-shape bandwidth before/after, as with T-019.
+- **Feature flag:** `TEZLLM_QWEN4_GEMM_FAST=1` env var; **default off**.
+  Qwen4-only dispatch: the plain `gemv`/`gemm` paths stay untouched, so
+  disabling the flag restores the exact current behaviour. Do not gate
+  correctness on the flag — the fast kernels must match the reference
+  (CPU `refcpu`) within GEMM rounding, verified by the existing hip tests.
+
 ### T-018 · Qwen4 sparse lightning-indexer attention
 
 - **Priority:** Low
@@ -433,12 +460,22 @@ Unless told otherwise, work the highest-priority incomplete task first.
   greedy; acceptance 57% at k=4, 72% at k=1. **But per-token verification
   cannot beat the baseline**: it forwards every token through the trunk
   exactly once (same count as plain decode) plus ~4.7 ms draft forwards —
-  decode is 18.7–25.1 tok/s vs 29.8 plain. The required next step is
-  **batched verification**: forward k drafted tokens through the trunk in
-  one pass, batching GEMVs across positions (GEMM, weight bandwidth
-  amortized k×) while stepping recurrent state position-by-position.
-  Draft quality is good enough that batched verification should land
-  40–50 tok/s.
+  decode is 18.7–25.1 tok/s vs 29.8 plain.
+- **Batched verification (2026-12-28):** `forward_batch` forwards k tokens
+  in one pass (GEMM projections + one `gemv_batch` per MoE stage across
+  positions; recurrent state stepped position-by-position), and
+  `mtp_decode` verifies each draft chain with one batched pass, rolling
+  back via a recurrent-state snapshot on rejection. `forward_batch`
+  matches `forward_token_h` to 1e-5; MTP output is identical to plain.
+  The trunk batch scales well (k=1: 40 ms, k=2: 54 ms, k=4: 85 ms,
+  k=8: 116 ms — 69 tok/s at k=8), but end-to-end MTP still loses:
+  17.4–19.4 tok/s vs 28.3 plain. Draft forwards (~4.3 ms each) plus
+  rejection re-forwards eat the batch gain, and the Qwen4 GEMV/GEMM
+  kernels run at only ~100–145 GB/s (vs the 240 GB/s roofline), so even
+  a perfect-acceptance k=4 round costs 85 ms for 4 tokens. Beating plain
+  needs faster Qwen4 GEMV/GEMM kernels (see T-021) — then batched
+  verification should land 40–50 tok/s. Draft `eh_proj` is now one
+  batched GEMM (0.68 → 0.29 ms per draft).
 
 ### T-014 · Continuous batching for serving throughput
 

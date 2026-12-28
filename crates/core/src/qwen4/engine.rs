@@ -183,9 +183,12 @@ impl Qwen4Engine {
     /// the plain greedy loop — every emitted token is the trunk's argmax.
     /// One MTP decode loop over an already-seeded draft state: draft
     /// chains of `draft_tokens()` nextn forwards, verified against the
-    /// trunk's (penalized) argmax. Every emitted token is the trunk's
-    /// argmax, so output is identical to the plain greedy loop. Returns
-    /// the last forwarded token's `(logits, h_nextn)` for the next turn.
+    /// trunk's (penalized) argmax in ONE batched `forward_batch` pass
+    /// per round. Every emitted token is the trunk's argmax, so output
+    /// is identical to the plain greedy loop. On rejection the recurrent
+    /// state is rolled back to the pre-batch snapshot and the accepted
+    /// prefix (plus the correction token) is re-forwarded in one batch.
+    /// Returns the last forwarded token's `(logits, h_nextn)`.
     fn mtp_decode(
         &mut self,
         params: &GenParams,
@@ -205,6 +208,7 @@ impl Qwen4Engine {
         let mut dbg_rounds = 0usize;
         let mut dbg_drafted = 0usize;
         let mut dbg_accepted = 0usize;
+        let mut dbg_batches = 0usize;
         while out.len() < params.max_tokens {
             dbg_rounds += 1;
             // Draft chain: first step from the last accepted token + its
@@ -227,54 +231,100 @@ impl Qwen4Engine {
                 tok_cur = d;
                 pos += 1;
             }
-            // Verify against the trunk's (penalized) argmax, forwarding
-            // every accepted token. On a mismatch the trunk's argmax is
-            // the correction token.
+            if drafts.is_empty() {
+                break;
+            }
+            // Verify the whole chain in one batched pass. The batch
+            // advances state through every draft; on any early exit we
+            // roll back to the snapshot and re-forward only the tokens
+            // actually emitted.
+            let snap = self.fwd.snapshot_recurrent(&self.state)?;
+            let mut dump = DumpSink::new();
+            let results = self.fwd.forward_batch(&drafts, &mut self.state, &mut dump)?;
+            dbg_batches += 1;
+            let mut emitted: Vec<i32> = Vec::new();
+            let mut cur_logits = last_logits.clone();
             let mut broke = false;
-            for &d in &drafts {
-                let mut lg = last_logits.clone();
+            let mut all_accepted = true;
+            for (j, &d) in drafts.iter().enumerate() {
+                let mut lg = cur_logits.clone();
                 apply_penalties(&mut lg, params, prompt, out);
                 apply_logit_bias(&mut lg, &params.logit_bias);
                 let want = argmax(&lg);
                 if stop.contains(&want) {
                     broke = true;
+                    all_accepted = false;
                     break;
                 }
                 if want != d {
-                    // Rejection: emit the correction token, forward it,
-                    // and drop the rest of the draft chain.
+                    // Rejection at j: emit the correction token, then
+                    // roll back and re-forward accepted prefix + correction.
                     out.push(want);
+                    emitted.push(want);
                     if !on_token(want) {
                         broke = true;
+                        all_accepted = false;
                         break;
                     }
                     if out.len() >= params.max_tokens {
                         broke = true;
+                        all_accepted = false;
                         break;
                     }
-                    let (logits, h) = self.forward_token_h(want)?;
+                    all_accepted = false;
+                    let mut toks: Vec<i32> = drafts[..j].to_vec();
+                    toks.push(want);
+                    self.fwd.restore_recurrent(&mut self.state, &snap)?;
+                    let mut dump2 = DumpSink::new();
+                    let r = self.fwd.forward_batch(&toks, &mut self.state, &mut dump2)?;
+                    let (logits, h) = r.into_iter().last().unwrap();
                     last_logits = logits;
                     last_h = h;
                     last_token = want;
                     break;
                 }
                 out.push(d);
+                emitted.push(d);
                 if !on_token(d) {
                     broke = true;
+                    all_accepted = false;
                     break;
                 }
                 if out.len() >= params.max_tokens {
                     broke = true;
+                    all_accepted = false;
                     break;
                 }
-                let (logits, h) = self.forward_token_h(d)?;
-                last_logits = logits;
-                last_h = h;
+                cur_logits = results[j].0.clone();
+                last_h = results[j].1.clone();
                 last_token = d;
                 dbg_accepted += 1;
             }
-            if broke || out.len() >= params.max_tokens {
+            if !all_accepted && !broke {
+                // Rejection already handled above (state rolled back).
+            } else if !all_accepted {
+                // Early exit (stop / on_token / max_tokens) before a
+                // rejection was handled: state was advanced by the full
+                // batch, so roll back and re-forward only what was
+                // emitted (nothing if the first token was a stop).
+                if !emitted.is_empty() {
+                    self.fwd.restore_recurrent(&mut self.state, &snap)?;
+                    let mut dump2 = DumpSink::new();
+                    let r = self.fwd.forward_batch(&emitted, &mut self.state, &mut dump2)?;
+                    let (logits, h) = r.into_iter().last().unwrap();
+                    last_logits = logits;
+                    last_h = h;
+                    last_token = *emitted.last().unwrap();
+                } else {
+                    self.fwd.restore_recurrent(&mut self.state, &snap)?;
+                }
                 break;
+            } else {
+                // All drafts accepted and emitted: state already correct.
+                let (logits, h) = results.into_iter().last().unwrap();
+                last_logits = logits;
+                last_h = h;
+                last_token = *drafts.last().unwrap();
             }
             // Drop draft entries beyond the accepted prefix (the next
             // round reseeds from the last accepted token).
@@ -282,7 +332,8 @@ impl Qwen4Engine {
         }
         if std::env::var("TEZLLM_MTP_DEBUG").is_ok() {
             eprintln!(
-                "[mtp] rounds={dbg_rounds} drafted={dbg_drafted} accepted={dbg_accepted}                  accept_rate={:.2} tokens={}",
+                "[mtp] rounds={dbg_rounds} drafted={dbg_drafted} accepted={dbg_accepted} batches={dbg_batches} \
+                 accept_rate={:.2} tokens={}",
                 dbg_accepted as f64 / dbg_drafted.max(1) as f64,
                 out.len()
             );

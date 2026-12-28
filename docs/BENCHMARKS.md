@@ -717,3 +717,20 @@ token through the trunk once — same count as plain decode — plus the draft
 overhead, so decode is 18.7–25.1 tok/s vs 29.8 plain at every k. Speedup
 requires batched verification (GEMVs batched across the k drafted positions,
 recurrent state stepped per position) — the next step for T-020.
+
+## 2026-12-28 — Qwen4 batched verification (T-020): correct and scaling, still slower than plain
+
+`forward_batch` forwards k tokens in one pass (GEMM projections, one
+`gemv_batch` per MoE stage; recurrent state stepped per position) and
+`mtp_decode` verifies each draft chain with one batched pass, rolling back
+via a recurrent-state snapshot on rejection. Verified against
+`forward_token_h` to 1e-5 (`q4_batch_verify` example); MTP output identical
+to plain. Trunk batch scaling: k=1 40 ms, k=2 54 ms, k=4 85 ms, k=8
+116 ms (69 tok/s at k=8). End-to-end decode, however, is still 17.4–19.4
+tok/s (k=2–4) vs 28.3 plain: draft forwards (~4.3 ms each after batching
+`eh_proj` 0.68 → 0.29 ms) plus rejection re-forwards eat the batch gain.
+Per-layer profile shows the Qwen4 GEMV/GEMM kernels at only ~100–145 GB/s
+(block ~103 GB/s, MoE `gemv_multi` ~60–85 GB/s) vs the 240 GB/s roofline,
+so even perfect acceptance at k=4 costs 85 ms/round. Next lever is the
+Qwen4 kernel bandwidth itself (new task T-021, `TEZLLM_QWEN4_GEMM_FAST`,
+default off); batched verification then has room to beat plain.

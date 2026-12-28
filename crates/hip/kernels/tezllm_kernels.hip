@@ -1414,8 +1414,10 @@ __global__ void gemv_multi_warp_kernel(const GemvMultiDesc* __restrict__ descs,
     int lane = threadIdx.x & 31;
     // Stage descriptors + prefix-sum in shared memory once per block: every
     // warp then scans smem instead of re-reading global descriptors.
-    __shared__ GemvMultiDesc sdescs[32];
-    __shared__ int scum[33];
+    // Sized for MAX_BATCH_GROUPS (128) in the Rust host code: batched
+    // verification launches up to 72 groups (all positions' experts).
+    __shared__ GemvMultiDesc sdescs[128];
+    __shared__ int scum[129];
     if (threadIdx.x < n_groups) sdescs[threadIdx.x] = descs[threadIdx.x];
     if (threadIdx.x <= n_groups) scum[threadIdx.x] = row_cum[threadIdx.x];
     __syncthreads();
