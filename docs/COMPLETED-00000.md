@@ -497,3 +497,54 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   identical output; 38/38 hip `--ignored` GPU tests pass serially (two
   tolerance tests flake under parallel load, pass alone — pre-existing);
   Qwen3-4B unchanged (59.9 best, "Paris.").
+
+### T-034 · Screened greedy head for Qwen4 (port T-029)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-29
+- **Summary:** Port the T-029 screened greedy head to Qwen4-35B-A3B: bound every
+  `output.weight` logit row (248320x2048 Q6_K, ~2.5 ms/token at the bandwidth roofline)
+  from a 2-bit dithered sketch and compute exact logits only for rows that can still win
+  greedy; target head ~0.6-0.9 ms/token, >= 40.5 best tok/s (stretch 42+).
+- **Description:** Qwen4 decode's lm_head GEMV is the single biggest remaining GEMV
+  (per-phase attribution: head ~2.4-2.5 ms/token, already AT the Q6_K cold ceiling per
+  T-033), so the only lever is to stop computing all 248320 rows exactly. T-029's
+  gufo-style sketch (per-32-block scale + 2-bit dithered codes, transposed bit-planes
+  dotted with the quantized x via sudot4) ports directly: same Q6_K dtype/layout family
+  as Qwen3's head. Reuse the committed `hs_*` kernels (range/encode/prep/scan/threshold/
+  candidates/exact) unchanged; add Qwen4 plumbing: sketch build at load (flag-gated),
+  a screened single-token greedy argmax on the T-032 device-resident path (quantize the
+  device head-mixer output, run the pipeline, one small round trip), overflow -> full
+  head, greedy-only gating (temp 0, no penalties/bias/logprobs; sampling + MTP/lookup
+  keep the full head). Numerics: exact values must be bit-identical to the full-head
+  GEMV the screened path stands in for, so greedy tokens are identical by construction;
+  any token divergence on the captured reference prompts is a FAIL.
+- **Completed:** 2026-12-29
+- **Done note:** New `crates/core/src/qwen4/head_screen.rs` (`Q4HeadScreen`) duplicates
+  T-029's `HeadScreen` for Qwen4 (zero Qwen3 risk); the committed `hs_*` kernels are reused
+  unchanged. Design C: with the screen on, greedy runs the head in MMVQ end to end —
+  device-side `quantize_x8` of the T-032 head-mixer output, then bound/threshold/exact all
+  via `mmvq_q6k_row`, overflow fallback = explicit `gemv_mmvq_preq` into the existing
+  device logits buffer — so the screened argmax is the full-MMVQ-head argmax *by
+  construction*; screened-ON vs the default warp-kernel head is the empirical identity the
+  reference gate checks. Sketch build at load: **63-65 ms, 143 MB** device-resident
+  (248320x2048 Q6_K, 1680 B/row). Head phase (T-033 `S_HEAD`): **2.44 → 1.10 ms/tok**;
+  token wall 29.14 → 27.19 ms/tok (the screened step also skips the ~1 MB logits
+  download). Qwen4-35B decode: baseline **36.2-36.4 best → sustained 42.0-42.7 best /
+  41-42 mean** (+16-18%, peak ~1520 GB/s); this machine runs ~6% below the mission's
+  reference GPU state, so the relative win is the robust number (first post-idle run reads
+  ~40.4 while clocks ramp). Real-prompt candidate counts 3-636 of 248320 (CAP 4096, **zero
+  overflow**). References: 3x96 greedy tokens **byte-identical** with the screen live on
+  the chat path (smoke "The capital of France is" 27-tok prefill; bat-and-ball CRT 63 tok;
+  Diocletian/East-West Rome 142 tok) — `decode_until_stop` screens every forward and
+  regenerates the turn's tail logits from the resident head-mixer output via the same warp
+  GEMV the unscreened path uses (bit-identical), so the next-turn seed is exact. Qwen3
+  untouched: "Paris." with `--gemv-mmvq --head-screen`, bench **59.4 best** (in 59.0-61.5).
+  Tests: `cargo test --workspace` green; `tezllm-hip -- --ignored` **45/45** serial, incl.
+  two new Qwen4-shape tests — cost (sketch build / full-head / MMVQ / screened-pipeline
+  timings) and consistency (screened argmax == full-MMVQ argmax on 4 inputs at 248320x2048
+  with the cap lifted to the row count, so no bound failure can hide). Default **ON** (every
+  acceptance criterion passed cleanly); kill switch `TEZLLM_QWEN4_HEAD_SCREEN=0`, CLI
+  `--qwen4-head-screen`; sampling / MTP / prompt-lookup bypass the screen via the
+  `screen_ok` gate.

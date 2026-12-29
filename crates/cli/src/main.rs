@@ -142,6 +142,14 @@ enum Cmd {
         #[arg(long)]
         head_screen: bool,
 
+        /// Screened greedy output head (T-034, Qwen4 only): bound every
+        /// lm_head row from a 2-bit sketch and compute exact logits only
+        /// for rows that can still win greedy selection. Greedy only.
+        /// Same as TEZLLM_QWEN4_HEAD_SCREEN=1. On by default;
+        /// TEZLLM_QWEN4_HEAD_SCREEN=0 disables it.
+        #[arg(long)]
+        qwen4_head_screen: bool,
+
         /// HIP graphs (T-016): capture one decode step and replay it per
         /// token. Same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
@@ -257,6 +265,14 @@ enum Cmd {
         #[arg(long)]
         head_screen: bool,
 
+        /// Screened greedy output head (T-034, Qwen4 only): bound every
+        /// lm_head row from a 2-bit sketch and compute exact logits only
+        /// for rows that can still win greedy selection. Greedy only.
+        /// Same as TEZLLM_QWEN4_HEAD_SCREEN=1. On by default;
+        /// TEZLLM_QWEN4_HEAD_SCREEN=0 disables it.
+        #[arg(long)]
+        qwen4_head_screen: bool,
+
         /// HIP graphs (T-016): same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
         hip_graphs: bool,
@@ -320,6 +336,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             gemv_group,
             readahead,
             head_screen,
+            qwen4_head_screen,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -346,6 +363,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if head_screen {
                 std::env::set_var("TEZLLM_HEAD_SCREEN", "1");
+            }
+            if qwen4_head_screen {
+                std::env::set_var("TEZLLM_QWEN4_HEAD_SCREEN", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
@@ -413,6 +433,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             gemv_group,
             readahead,
             head_screen,
+            qwen4_head_screen,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -439,6 +460,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if head_screen {
                 std::env::set_var("TEZLLM_HEAD_SCREEN", "1");
+            }
+            if qwen4_head_screen {
+                std::env::set_var("TEZLLM_QWEN4_HEAD_SCREEN", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");

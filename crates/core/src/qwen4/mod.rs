@@ -4,6 +4,7 @@
 
 pub mod engine;
 pub mod forward;
+pub mod head_screen;
 pub mod stats;
 pub mod weights;
 

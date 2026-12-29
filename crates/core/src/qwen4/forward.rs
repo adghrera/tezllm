@@ -20,6 +20,7 @@ use std::collections::HashMap;
 
 use tezllm_hip::{Buffer, GemvMultiDesc, Pinned};
 
+use crate::qwen4::head_screen::{Q4HeadScreen, ScreenResult};
 use crate::qwen4::weights::{
     self, bytes_to_f32_slice, f32_slice_to_bytes, GemvReq, HostTensor, Q4Layer, Qwen4Weights,
 };
@@ -986,6 +987,26 @@ pub struct Qwen4Forward {
     /// when any of the SSM/HC/MoE device paths is unavailable or
     /// `TEZLLM_DEV_RES=0`).
     dev_res: std::cell::RefCell<Option<DevRes>>,
+    /// T-034: screened greedy output head, built at load when
+    /// `TEZLLM_QWEN4_HEAD_SCREEN=1`, the lm_head is a device-resident Q6_K
+    /// matrix and the device-resident decode path is live. `None` otherwise;
+    /// decode then uses the full-head GEMV.
+    pub head_screen: Option<Q4HeadScreen>,
+}
+
+/// Head selection for [`Qwen4Forward::forward_dev_res`]: the full head
+/// (logits + residual download, as every pre-existing path does) or the
+/// T-034 screened greedy head (token only, no full-vocab traffic).
+enum HeadMode {
+    Full,
+    Screened,
+}
+
+/// Result of one device-resident decode step: either the full head's
+/// `(logits, res)` pair or the screened head's greedy token.
+enum HeadOutcome {
+    Full { logits: Vec<f32>, res: Vec<f32> },
+    Token(i32),
 }
 
 impl Qwen4Forward {
@@ -1243,6 +1264,39 @@ impl Qwen4Forward {
             drop(w.heartbeat.take());
         }
 
+        // T-034: screened greedy head — one-time sketch build at load, only
+        // when the flag is set, the lm_head is a device-resident Q6_K matrix
+        // (the hs_* kernels are Q6_K-specific) and the device-resident decode
+        // path is live (the screened step quantizes the head-mixer output on
+        // the device). ~143 MB (136 MiB) of device memory for Qwen4-35B's head.
+        let head_screen = if dev_res.is_some()
+            && crate::qwen4::head_screen::qwen4_head_screen_enabled()
+            && w.head.output.gpu.is_some()
+            && w.head.output.dtype == 14 // Q6_K
+            && w.head.output.cols % 256 == 0
+        {
+            let t = &w.head.output;
+            let g = t.gpu.as_ref().unwrap();
+            if g.row_pitch > 0 {
+                return Err(CoreError::Config(
+                    "qwen4 head screen: padded row pitch unsupported".into(),
+                ));
+            }
+            let rb = g.w.size() / t.rows;
+            let t_build = std::time::Instant::now();
+            let hs = Q4HeadScreen::build_q6k(g.w.ptr(), t.rows, t.cols, rb)?;
+            eprintln!(
+                "[q4-head-screen] sketch built in {:.0} ms ({:.1} MB device, {}x{} Q6_K)",
+                t_build.elapsed().as_secs_f64() * 1e3,
+                (t.rows * (t.cols / 4 + t.cols / 32)) as f64 / 1e6,
+                t.rows,
+                t.cols,
+            );
+            Some(hs)
+        } else {
+            None
+        };
+
         Ok(Self {
             w,
             cfg,
@@ -1257,7 +1311,14 @@ impl Qwen4Forward {
             dev_hc: std::cell::RefCell::new(dev_hc),
             dev_moe: std::cell::RefCell::new(dev_moe),
             dev_res: std::cell::RefCell::new(dev_res),
+            head_screen,
         })
+    }
+
+    /// T-032: the device-resident decode path is live (the screened head
+    /// T-034 chains onto it).
+    pub fn dev_res_active(&self) -> bool {
+        self.dev_res.borrow().is_some()
     }
 
     /// Apply RoPE to the first `rope_dim` dims of one head's `head_dim` vector.
@@ -2546,6 +2607,84 @@ impl Qwen4Forward {
         state: &mut Qwen4State,
         dump: &mut DumpSink,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        match self.forward_dev_res(token, state, dump, HeadMode::Full)? {
+            HeadOutcome::Full { logits, res } => Ok((logits, res)),
+            HeadOutcome::Token(_) => unreachable!("full head mode returns logits"),
+        }
+    }
+
+    /// T-034: one device-resident decode step whose head is the screened
+    /// greedy argmax: the head-mixer output is quantized on the device,
+    /// every lm_head row is bounded from the 2-bit sketch and only possible
+    /// winners get an exact logit — no full-vocab GEMV, no ~1 MB logits
+    /// download. Returns the next token directly. Greedy-only; the engine's
+    /// gate decides when to call this. Without a sketch (flag off) or off
+    /// the device path, falls back to the full head + host argmax, so the
+    /// token is exact either way.
+    pub fn forward_token_screened(
+        &mut self,
+        token: usize,
+        state: &mut Qwen4State,
+    ) -> Result<i32> {
+        if self.dev_res.borrow().is_none() || self.head_screen.is_none() {
+            let mut dump = DumpSink::new();
+            let (logits, _) = self.forward_token_h(token, state, &mut dump)?;
+            let mut best = 0usize;
+            let mut bestv = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > bestv {
+                    bestv = v;
+                    best = i;
+                }
+            }
+            return Ok(best as i32);
+        }
+        let mut dump = DumpSink::new();
+        match self.forward_dev_res(token, state, &mut dump, HeadMode::Screened)? {
+            HeadOutcome::Token(t) => Ok(t),
+            HeadOutcome::Full { .. } => unreachable!("screened head mode returns a token"),
+        }
+    }
+
+    /// T-034: regenerate the full-head logits of the most recent forward
+    /// from its resident head-mixer output ([`DevHc::mixed`], written by the
+    /// head mixer — the last device op of a forward — and untouched until
+    /// the next forward). Runs the same warp-kernel GEMV the full-head path
+    /// uses, so the result is bit-identical to that path's logits for the
+    /// same token. The chat path's `decode_until_stop` calls this at the end
+    /// of a screened turn: it forwards every accepted token (so the
+    /// recurrent state matches `fed`) but must still return the last
+    /// token's raw logits to seed the next turn, which a screened forward
+    /// does not produce. Costs one full-head GEMV per turn.
+    pub fn regenerate_head_logits(&mut self) -> Result<Vec<f32>> {
+        let head_out_dev = {
+            let dh = self.dev_hc.borrow();
+            dh.as_ref().unwrap().mixed.ptr().cast::<f32>()
+        };
+        let logits_dev = {
+            let dr = self.dev_res.borrow();
+            dr.as_ref().unwrap().logits.ptr().cast::<f32>()
+        };
+        self.w.head.output.gemv_dev_to_dev(head_out_dev, logits_dev)?;
+        let mut dr = self.dev_res.borrow_mut();
+        let dr = dr.as_mut().unwrap();
+        let head = &self.w.head.output;
+        dr.logits
+            .download_to_pinned(&mut dr.logits_pin, head.rows * 4)?;
+        Ok(bytes_to_f32_slice(&dr.logits_pin.take(head.rows * 4)))
+    }
+
+    /// The device-resident decode step, parameterized by head selection
+    /// ([`HeadMode`]). Everything up to and including the head mixer is
+    /// identical between modes; only the output projection differs (full
+    /// GEMV + downloads vs the T-034 screened argmax).
+    fn forward_dev_res(
+        &mut self,
+        token: usize,
+        state: &mut Qwen4State,
+        dump: &mut DumpSink,
+        head_mode: HeadMode,
+    ) -> Result<HeadOutcome> {
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
         stats::new_token();
@@ -2707,29 +2846,94 @@ impl Qwen4Forward {
                 .run_from_device(res_dev, norm_ptr, &head.hc_down, &head.hc_up, false)?
                 .0
         };
-        {
-            let _t = PhaseTimer::start(weights::PROFILE_COMP_HEAD);
-            let logits_dev = {
-                let dr = self.dev_res.borrow();
-                dr.as_ref().unwrap().logits.ptr().cast::<f32>()
-            };
-            stats::begin(stats::S_HEAD);
-            self.w.head.output.gemv_dev_to_dev(head_out_dev, logits_dev)?;
-            stats::end(stats::S_HEAD);
-        }
+        match head_mode {
+            HeadMode::Full => {
+                {
+                    let _t = PhaseTimer::start(weights::PROFILE_COMP_HEAD);
+                    let logits_dev = {
+                        let dr = self.dev_res.borrow();
+                        dr.as_ref().unwrap().logits.ptr().cast::<f32>()
+                    };
+                    stats::begin(stats::S_HEAD);
+                    self.w.head.output.gemv_dev_to_dev(head_out_dev, logits_dev)?;
+                    stats::end(stats::S_HEAD);
+                }
 
-        // Final downloads: logits (sampler) + residual (MTP draft handoff).
-        let (logits, res_out) = {
-            let mut dr = self.dev_res.borrow_mut();
-            let dr = dr.as_mut().unwrap();
-            dr.logits.download_to_pinned(&mut dr.logits_pin, self.cfg.vocab_size * 4)?;
-            let logits = bytes_to_f32_slice(&dr.logits_pin.take(self.cfg.vocab_size * 4));
-            dr.res.download_to_pinned(&mut dr.res_pin, hc * e * 4)?;
-            let res_out = bytes_to_f32_slice(&dr.res_pin.take(hc * e * 4));
-            (logits, res_out)
-        };
-        stats::end(stats::S_TOKEN);
-        Ok((logits, res_out))
+                // Final downloads: logits (sampler) + residual (MTP draft handoff).
+                let (logits, res_out) = {
+                    let mut dr = self.dev_res.borrow_mut();
+                    let dr = dr.as_mut().unwrap();
+                    dr.logits.download_to_pinned(&mut dr.logits_pin, self.cfg.vocab_size * 4)?;
+                    let logits = bytes_to_f32_slice(&dr.logits_pin.take(self.cfg.vocab_size * 4));
+                    dr.res.download_to_pinned(&mut dr.res_pin, hc * e * 4)?;
+                    let res_out = bytes_to_f32_slice(&dr.res_pin.take(hc * e * 4));
+                    (logits, res_out)
+                };
+                stats::end(stats::S_TOKEN);
+                Ok(HeadOutcome::Full {
+                    logits,
+                    res: res_out,
+                })
+            }
+            HeadMode::Screened => {
+                // T-034: screened greedy head. Quantize the mixer output on
+                // the device, bound every row from the sketch, exact logits
+                // only for possible winners — one small round trip instead of
+                // the full-vocab GEMV + ~1 MB logits download. The S_HEAD
+                // event pair brackets the whole step (scan + sync + host
+                // argmax), so T-033 stats report its wall cost.
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HEAD);
+                let hs = self
+                    .head_screen
+                    .as_ref()
+                    .expect("screened head without sketch");
+                let head = &self.w.head.output;
+                let w_ptr = head.gpu.as_ref().unwrap().w.ptr();
+                let logits_dev = {
+                    let dr = self.dev_res.borrow();
+                    dr.as_ref().unwrap().logits.ptr().cast::<f32>()
+                };
+                stats::begin(stats::S_HEAD);
+                let tok = match hs.run(w_ptr, head_out_dev)? {
+                    ScreenResult::Winner(t) => t,
+                    ScreenResult::Fallback => {
+                        // Candidate overflow (rare): the full MMVQ head over
+                        // the same quantized x — the same row function the
+                        // exact pass uses, so the token stays exact and the
+                        // whole step keeps MMVQ head semantics.
+                        unsafe {
+                            tezllm_hip::gemv_mmvq_preq(
+                                w_ptr,
+                                head.dtype,
+                                head.rows,
+                                head.cols,
+                                hs.qx_ptr(),
+                                hs.xs_ptr(),
+                                logits_dev,
+                            )?;
+                        }
+                        let mut dr = self.dev_res.borrow_mut();
+                        let dr = dr.as_mut().unwrap();
+                        dr.logits
+                            .download_to_pinned(&mut dr.logits_pin, head.rows * 4)?;
+                        let logits = bytes_to_f32_slice(&dr.logits_pin.take(head.rows * 4));
+                        // Sampler tie-break: first (lowest) index wins.
+                        let mut best = 0usize;
+                        let mut bestv = f32::NEG_INFINITY;
+                        for (i, &v) in logits.iter().enumerate() {
+                            if v > bestv {
+                                bestv = v;
+                                best = i;
+                            }
+                        }
+                        best as i32
+                    }
+                };
+                stats::end(stats::S_HEAD);
+                stats::end(stats::S_TOKEN);
+                Ok(HeadOutcome::Token(tok))
+            }
+        }
     }
 
     /// T-032: SSM block, fully on device: qkvz/ba batched GEMV straight into

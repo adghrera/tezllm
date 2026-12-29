@@ -163,6 +163,31 @@ impl Qwen4Engine {
             .forward_token_h(token as usize, &mut self.state, &mut dump)
     }
 
+    /// T-034: one decode step through the screened greedy head — forward +
+    /// sketch-bounded argmax in one device round trip, returning the next
+    /// token directly (no full-vocab GEMV, no logits download). Greedy-only
+    /// and device-path-only; the caller's `screen_ok` gate decides when to
+    /// use it. Overflow inside the screen falls back to the full MMVQ head,
+    /// so the token is exact either way.
+    fn forward_token_screened(&mut self, token: i32) -> Result<i32> {
+        if self.state.n_tok >= self.ctx_len {
+            return Err(CoreError::CtxOverflow {
+                pos: self.state.n_tok,
+                max: self.ctx_len,
+            });
+        }
+        self.fwd
+            .forward_token_screened(token as usize, &mut self.state)
+    }
+
+    /// T-034: the screened greedy head is available for this run (flag on,
+    /// sketch built, device-resident decode path live).
+    fn head_screen_available(&self) -> bool {
+        crate::qwen4::head_screen::qwen4_head_screen_enabled()
+            && self.fwd.head_screen.is_some()
+            && self.fwd.dev_res_active()
+    }
+
     /// MTP speculative decoding is available when the flag is set, the
     /// nextn weights loaded, and sampling is greedy (acceptance is exact
     /// only under greedy sampling; temperature sampling would need
@@ -662,35 +687,87 @@ impl Qwen4Engine {
             });
         }
         let mut sampler = Sampler::new(params.seed);
+        // T-034: screened greedy head — pure greedy with no penalties or
+        // logprobs can take the screened argmax shortcut (sketch-bounded
+        // lm_head, no full-vocab GEMV or download). Default on (kill switch
+        // `TEZLLM_QWEN4_HEAD_SCREEN=0`); sampling, MTP and lookup (routed
+        // above / elsewhere) keep the full head.
+        let screen_ok = self.head_screen_available()
+            && params.temperature < 1e-6
+            && !want_lp
+            && params.logit_bias.is_empty()
+            && params.repetition_penalty == 1.0
+            && params.presence_penalty == 0.0
+            && params.frequency_penalty == 0.0;
+        let mut screened: Option<i32> = None;
+        // TEZLLM_PHASES=1: wall-clock breakdown of the decode loop into
+        // forward (GPU) vs sample (CPU) vs other (debug aid, mirrors the
+        // Qwen3 engine's report).
+        let phases = std::env::var("TEZLLM_PHASES").is_ok();
+        let (mut t_fwd, mut t_smp, t_begin) = (0f64, 0f64, Instant::now());
         while out.len() < params.max_tokens {
-            apply_penalties(&mut logits, params, prompt, &out);
-            apply_logit_bias(&mut logits, &params.logit_bias);
-            let next = sampler.sample(&logits, params);
+            let next = if let Some(t) = screened.take() {
+                // Screened step (T-034): the screened head already selected
+                // this token on the previous iteration.
+                t
+            } else {
+                let t_s0 = Instant::now();
+                apply_penalties(&mut logits, params, prompt, &out);
+                apply_logit_bias(&mut logits, &params.logit_bias);
+                let next = sampler.sample(&logits, params);
+                t_smp += t_s0.elapsed().as_secs_f64();
+                if want_lp && (next as usize) < logits.len() {
+                    let top = if params.top_logprobs > 0 {
+                        top_logprobs(&logits, params.top_logprobs)
+                            .into_iter()
+                            .map(|(id, l)| (id as i32, l))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    lp.push(TokenLogprob {
+                        token: next,
+                        logprob: log_softmax_at(&logits, next as usize),
+                        top,
+                    });
+                }
+                next
+            };
             if stop.contains(&next) {
                 break;
-            }
-            if want_lp && (next as usize) < logits.len() {
-                let top = if params.top_logprobs > 0 {
-                    top_logprobs(&logits, params.top_logprobs)
-                        .into_iter()
-                        .map(|(id, l)| (id as i32, l))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                lp.push(TokenLogprob {
-                    token: next,
-                    logprob: log_softmax_at(&logits, next as usize),
-                    top,
-                });
             }
             out.push(next);
             if !on_token(next) {
                 break;
             }
+            let t_f0 = Instant::now();
             if out.len() < params.max_tokens {
-                logits = self.forward_token(next)?;
+                if screen_ok {
+                    // Screened greedy head (T-034): forward + sketch-bounded
+                    // argmax in one round trip; no full-vocab GEMV or
+                    // download.
+                    screened = Some(self.forward_token_screened(next)?);
+                } else {
+                    logits = self.forward_token(next)?;
+                }
             }
+            t_fwd += t_f0.elapsed().as_secs_f64();
+        }
+        if phases {
+            let total = t_begin.elapsed().as_secs_f64();
+            let n = out.len().max(1);
+            let other = total - t_fwd - t_smp;
+            eprintln!(
+                "phases ({} tok): total {:.1} ms | forward {:.1} ms ({:.1} ms/tok) | \
+                 sample {:.1} ms ({:.2} ms/tok) | other {:.1} ms",
+                out.len(),
+                total * 1e3,
+                t_fwd * 1e3,
+                t_fwd * 1e3 / n as f64,
+                t_smp * 1e3,
+                t_smp * 1e3 / n as f64,
+                other * 1e3,
+            );
         }
         let decode_secs = t_decode.elapsed().as_secs_f64();
         let completion_tokens = out.len();
@@ -726,39 +803,83 @@ impl Qwen4Engine {
     ) -> Result<Vec<f32>> {
         let mut sampler = Sampler::new(params.seed);
         let want_lp = params.logprobs || params.top_logprobs > 0;
+        // T-034: screened greedy head — same gate as `generate_streamed`.
+        // The chat path forwards every accepted token (including the last,
+        // so the recurrent state matches `fed` for the next turn), and its
+        // return value seeds the next turn — so a screened forward's token
+        // is taken directly, and the turn's raw logits are regenerated from
+        // the resident head-mixer output at the end ([`tail_logits`]).
+        let screen_ok = self.head_screen_available()
+            && params.temperature < 1e-6
+            && !want_lp
+            && params.logit_bias.is_empty()
+            && params.repetition_penalty == 1.0
+            && params.presence_penalty == 0.0
+            && params.frequency_penalty == 0.0;
         // Raw logits from the last forwarded token (or the seed `logits`
         // when nothing has been forwarded yet).
         let mut last_raw = logits.clone();
+        let mut screened: Option<i32> = None;
+        // True when the most recent forward was screened: its logits were
+        // not downloaded and must be regenerated from the device for the
+        // return value.
+        let mut screened_tail = false;
         while out.len() < params.max_tokens {
-            let mut lg = std::mem::take(&mut logits);
-            apply_penalties(&mut lg, params, prompt, out);
-            apply_logit_bias(&mut lg, &params.logit_bias);
-            let next = sampler.sample(&lg, params);
+            let next = if let Some(t) = screened.take() {
+                // Screened step (T-034): the screened head already selected
+                // this token on the previous iteration.
+                t
+            } else {
+                let mut lg = std::mem::take(&mut logits);
+                apply_penalties(&mut lg, params, prompt, out);
+                apply_logit_bias(&mut lg, &params.logit_bias);
+                let next = sampler.sample(&lg, params);
+                if want_lp && (next as usize) < lg.len() {
+                    let top = if params.top_logprobs > 0 {
+                        top_logprobs(&lg, params.top_logprobs)
+                            .into_iter()
+                            .map(|(id, l)| (id as i32, l))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    lp.push(TokenLogprob {
+                        token: next,
+                        logprob: log_softmax_at(&lg, next as usize),
+                        top,
+                    });
+                }
+                next
+            };
             if stop.contains(&next) {
-                return Ok(last_raw);
-            }
-            if want_lp && (next as usize) < lg.len() {
-                let top = if params.top_logprobs > 0 {
-                    top_logprobs(&lg, params.top_logprobs)
-                        .into_iter()
-                        .map(|(id, l)| (id as i32, l))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                lp.push(TokenLogprob {
-                    token: next,
-                    logprob: log_softmax_at(&lg, next as usize),
-                    top,
-                });
+                return self.tail_logits(screened_tail, last_raw);
             }
             out.push(next);
             // Forward every accepted token, including the last, so the
             // state (SSM/conv/PLE/KV) matches `fed` for the next turn.
-            logits = self.forward_token(next)?;
-            last_raw = logits.clone();
+            if screen_ok {
+                screened = Some(self.forward_token_screened(next)?);
+                screened_tail = true;
+            } else {
+                logits = self.forward_token(next)?;
+                last_raw = logits.clone();
+                screened_tail = false;
+            }
         }
-        Ok(logits)
+        self.tail_logits(screened_tail, last_raw)
+    }
+
+    /// T-034: the turn's raw logits, for the next turn's seed. When the
+    /// last forward was screened, regenerate them from the resident
+    /// head-mixer output (full-head GEMV — bit-identical to the unscreened
+    /// path's logits for the same token); otherwise the already-computed
+    /// raw logits.
+    fn tail_logits(&mut self, screened_tail: bool, last_raw: Vec<f32>) -> Result<Vec<f32>> {
+        if screened_tail {
+            self.fwd.regenerate_head_logits()
+        } else {
+            Ok(last_raw)
+        }
     }
 }
 

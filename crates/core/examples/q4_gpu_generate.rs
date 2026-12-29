@@ -78,19 +78,28 @@ fn main() {
         }
     }
 
-    // decode: greedy, n_new tokens
+    // decode: greedy, n_new tokens. With the T-034 screened head built
+    // (TEZLLM_QWEN4_HEAD_SCREEN, default on), run the screened argmax loop
+    // so T-033 stats capture the screened head's wall cost (S_HEAD slot).
     tezllm_core::qwen4::weights::profile_reset();
     tezllm_core::qwen4::forward::profile_reset_phases();
     tezllm_core::qwen4::stats::mark_decode_start();
+    let screened = fwd.head_screen.is_some();
     let t_decode = Instant::now();
     for step in 0..n_new {
         let cur = *ids.last().unwrap() as usize;
-        let logits = fwd
-            .forward_token(cur, &mut state, &mut dump)
-            .unwrap_or_else(|e| panic!("decode {step}: {e}"));
-        let next = argmax(&logits);
-        ids.push(next as i32);
-        let piece = tok.decode(&[next as i32]);
+        let next = if screened {
+            fwd
+                .forward_token_screened(cur, &mut state)
+                .unwrap_or_else(|e| panic!("decode {step}: {e}"))
+        } else {
+            let logits = fwd
+                .forward_token(cur, &mut state, &mut dump)
+                .unwrap_or_else(|e| panic!("decode {step}: {e}"));
+            argmax(&logits) as i32
+        };
+        ids.push(next);
+        let piece = tok.decode(&[next]);
         println!("  decode {step:>2}: #{} {piece:?}", next);
     }
     let dt = t_decode.elapsed().as_secs_f64();

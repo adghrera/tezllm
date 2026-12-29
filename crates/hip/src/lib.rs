@@ -2034,6 +2034,195 @@ mod tests {
         assert_eq!(mismatches, 0, "screened argmax diverged");
     }
 
+    /// T-034 cost breakdown on the Qwen4 lm_head shape (248320x2048 Q6_K):
+    /// sketch build (one-time), the default full-head warp GEMV, the full
+    /// MMVQ GEMV (the screened path's fallback semantics), and the screened
+    /// pipeline (prep + scan + threshold + candidates + exact), all measured
+    /// back-to-back with one sync. Weights are synthetic random Q6_K, so the
+    /// candidate counts are not representative of real prompts (those come
+    /// from TEZLLM_HS_DEBUG on the CLI); the numbers bound the kernel costs.
+    #[test]
+    #[ignore]
+    fn qwen4_head_screen_real_shape_cost() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (248320usize, 2048usize);
+        let rb = refcpu::row_bytes(refcpu::Q6_K, cols).unwrap();
+        assert_eq!(rb, 1680);
+        let mut seed = 0x5C2E_0001_0002_0004_u64;
+        let wbytes = make_matrix(refcpu::Q6_K, rows, cols, &mut seed);
+        let wbuf = Buffer::upload(&wbytes).unwrap();
+        // Sketch build (one-time at load in production): range + base + encode.
+        let t_build = std::time::Instant::now();
+        let peak = Buffer::upload(&[0u8; 4]).unwrap();
+        unsafe { hs_range_q6k(wbuf.ptr(), rows, cols, rb, peak.ptr().cast()).unwrap() };
+        Device::synchronize().unwrap();
+        let peak_bits = u32::from_ne_bytes(peak.download().unwrap()[0..4].try_into().unwrap());
+        const STEP: u32 = 1 << 18;
+        let top = peak_bits.div_ceil(STEP) * STEP;
+        assert!(top >= 0x3000_0000 && top >= 255 * STEP);
+        let base = top - 255 * STEP;
+        let sketch = Buffer::upload(&vec![0u8; rows * (cols / 4 + cols / 32)]).unwrap();
+        unsafe { hs_encode_q6k(wbuf.ptr(), rows, cols, rb, base, sketch.ptr()).unwrap() };
+        Device::synchronize().unwrap();
+        eprintln!(
+            "[q4-hs-cost] sketch build: {:.0} ms ({} MB sketch)",
+            t_build.elapsed().as_secs_f64() * 1e3,
+            rows * (cols / 4 + cols / 32) / 1_000_000
+        );
+        // Input + quantization.
+        let x = random_f32s(cols, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let qx = Buffer::alloc(cols).unwrap();
+        let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+        unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols).unwrap() };
+        let u = Buffer::alloc(rows * 4).unwrap();
+        let best = Buffer::alloc(rows.div_ceil(16) * 8).unwrap();
+        let prep = Buffer::alloc(3 * (cols / 32) * 4).unwrap();
+        let scalars = Buffer::upload(&vec![0u8; 16]).unwrap();
+        let list = Buffer::alloc(4096 * 4).unwrap();
+        let out_rows = Buffer::alloc(4097 * 4).unwrap();
+        let out_vals = Buffer::alloc(4097 * 4).unwrap();
+        let n_best = rows.div_ceil(16);
+        let time = |label: &str, f: &dyn Fn()| {
+            for _ in 0..3 { f(); }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 { f(); }
+            Device::synchronize().unwrap();
+            eprintln!("[q4-hs-cost] {label}: {:.3} ms", t0.elapsed().as_secs_f64() * 1e3 / 20.0);
+        };
+        let y = Buffer::alloc(rows * 4).unwrap();
+        // The default (unscreened) full head: warp kernel over f32 x.
+        time("full head gemv (warp, f32 x)", &|| unsafe {
+            gemv(wbuf.ptr(), refcpu::Q6_K, rows, cols, xbuf.ptr().cast(), y.ptr().cast()).unwrap();
+        });
+        // The screened path's fallback semantics: full MMVQ over quantized x.
+        time("full head gemv_mmvq_preq", &|| unsafe {
+            gemv_mmvq_preq(wbuf.ptr(), refcpu::Q6_K, rows, cols, qx.ptr().cast(), xs.ptr().cast(), y.ptr().cast()).unwrap();
+        });
+        time("screened pipeline", &|| unsafe {
+            hs_prep(qx.ptr().cast(), xs.ptr().cast(), prep.ptr().cast(), cols).unwrap();
+            hs_scan(sketch.ptr(), base, qx.ptr().cast(), prep.ptr().cast(), u.ptr().cast(), best.ptr().cast::<u64>(), rows, cols).unwrap();
+            hs_clear(scalars.ptr().cast()).unwrap();
+            hs_threshold(best.ptr().cast::<u64>(), n_best, wbuf.ptr(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, scalars.ptr().cast()).unwrap();
+            hs_candidates(u.ptr().cast(), scalars.ptr().cast(), rows, list.ptr().cast(), 4096).unwrap();
+            hs_exact(wbuf.ptr(), list.ptr().cast::<std::ffi::c_int>(), scalars.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, 4097, out_rows.ptr().cast(), out_vals.ptr().cast()).unwrap();
+        });
+        time("scan only", &|| unsafe {
+            hs_scan(sketch.ptr(), base, qx.ptr().cast(), prep.ptr().cast(), u.ptr().cast(), best.ptr().cast::<u64>(), rows, cols).unwrap();
+        });
+        // Candidate stats for this (synthetic) input.
+        unsafe {
+            hs_clear(scalars.ptr().cast()).unwrap();
+            hs_threshold(best.ptr().cast::<u64>(), n_best, wbuf.ptr(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, scalars.ptr().cast()).unwrap();
+            hs_candidates(u.ptr().cast(), scalars.ptr().cast(), rows, list.ptr().cast(), 4096).unwrap();
+        }
+        Device::synchronize().unwrap();
+        let sc = scalars.download().unwrap();
+        let sci: [i32; 4] = core::array::from_fn(|i| i32::from_ne_bytes(sc[i * 4..i * 4 + 4].try_into().unwrap()));
+        eprintln!(
+            "[q4-hs-cost] synthetic input: count {} overflow {}",
+            sci[2], sci[3]
+        );
+    }
+
+    /// T-034: the screened greedy head must return the full-head argmax on
+    /// the Qwen4 lm_head shape (248320x2048 Q6_K). Same construction as the
+    /// T-029 small-shape test, with the candidate cap lifted to the row count
+    /// so the test checks the dither bound itself rather than cap sizing
+    /// (production runs cap 4096 with a full-head fallback). Reference: the
+    /// full MMVQ GEMV argmax — the semantics the exact pass and the
+    /// overflow fallback share.
+    #[test]
+    #[ignore]
+    fn qwen4_head_screen_matches_full_argmax() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (248320usize, 2048usize);
+        let rb = refcpu::row_bytes(refcpu::Q6_K, cols).unwrap();
+        let mut seed = 0x5C2E_0001_0002_0005_u64;
+        let wbytes = make_matrix(refcpu::Q6_K, rows, cols, &mut seed);
+        let wbuf = Buffer::upload(&wbytes).unwrap();
+        // Sketch build (one-time).
+        let peak = Buffer::upload(&[0u8; 4]).unwrap();
+        unsafe { hs_range_q6k(wbuf.ptr(), rows, cols, rb, peak.ptr().cast()).unwrap() };
+        Device::synchronize().unwrap();
+        let peak_bits = u32::from_ne_bytes(peak.download().unwrap()[0..4].try_into().unwrap());
+        const STEP: u32 = 1 << 18;
+        let top = peak_bits.div_ceil(STEP) * STEP;
+        assert!(top >= 0x3000_0000 && top >= 255 * STEP, "peak {peak_bits:08x}");
+        let base = top - 255 * STEP;
+        let sketch = Buffer::alloc(rows * (cols / 4 + cols / 32)).unwrap();
+        unsafe { hs_encode_q6k(wbuf.ptr(), rows, cols, rb, base, sketch.ptr()).unwrap() };
+        Device::synchronize().unwrap();
+        let u = Buffer::alloc(rows * 4).unwrap();
+        let best = Buffer::alloc(rows.div_ceil(16) * 8).unwrap();
+        let prep = Buffer::alloc(3 * (cols / 32) * 4).unwrap();
+        let scalars = Buffer::alloc(16).unwrap();
+        // Cap lifted to the row count: the list can hold every row, so
+        // overflow cannot mask a bound failure.
+        let list = Buffer::alloc(rows * 4).unwrap();
+        let out_rows = Buffer::alloc((rows + 1) * 4).unwrap();
+        let out_vals = Buffer::alloc((rows + 1) * 4).unwrap();
+        let n_best = rows.div_ceil(16);
+        let mut mismatches = 0usize;
+        let mut total_candidates = 0usize;
+        for t in 0..4 {
+            let x = random_f32s(cols, &mut seed);
+            let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+            let qx = Buffer::alloc(cols).unwrap();
+            let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+            unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols).unwrap() };
+            // Reference: full mmvq preq GEMV over every row.
+            let yfull = Buffer::alloc(rows * 4).unwrap();
+            unsafe { gemv_mmvq_preq(wbuf.ptr(), refcpu::Q6_K, rows, cols, qx.ptr().cast(), xs.ptr().cast(), yfull.ptr().cast()).unwrap() };
+            Device::synchronize().unwrap();
+            let full = bytes_to_f32s(&yfull.download().unwrap());
+            let mut want = 0usize;
+            let mut want_v = f32::NEG_INFINITY;
+            for (i, &v) in full.iter().enumerate() {
+                if v > want_v { want_v = v; want = i; }
+            }
+            // Screened pipeline (cap = rows: no overflow possible).
+            unsafe {
+                hs_prep(qx.ptr().cast(), xs.ptr().cast(), prep.ptr().cast(), cols).unwrap();
+                hs_scan(sketch.ptr(), base, qx.ptr().cast(), prep.ptr().cast(), u.ptr().cast(), best.ptr().cast::<u64>(), rows, cols).unwrap();
+                hs_clear(scalars.ptr().cast()).unwrap();
+                hs_threshold(best.ptr().cast::<u64>(), n_best, wbuf.ptr(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, scalars.ptr().cast()).unwrap();
+                hs_candidates(u.ptr().cast(), scalars.ptr().cast(), rows, list.ptr().cast(), rows).unwrap();
+            }
+            Device::synchronize().unwrap();
+            let sc = scalars.download().unwrap();
+            let sci: [i32; 4] = core::array::from_fn(|i| i32::from_ne_bytes(sc[i * 4..i * 4 + 4].try_into().unwrap()));
+            assert_eq!(sci[3], 0, "candidate overflow");
+            let count = sci[2] as usize;
+            assert!(count > 0 && count <= rows, "count {count}");
+            total_candidates += count;
+            unsafe {
+                hs_exact(wbuf.ptr(), list.ptr().cast::<std::ffi::c_int>(), scalars.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, count + 1, out_rows.ptr().cast(), out_vals.ptr().cast()).unwrap();
+            }
+            Device::synchronize().unwrap();
+            let rb_b = out_rows.download().unwrap();
+            let vb = out_vals.download().unwrap();
+            let ids: &[i32] = unsafe { std::slice::from_raw_parts(rb_b.as_ptr().cast::<i32>(), count + 1) };
+            let vals = bytes_to_f32s(&vb);
+            let mut got = ids[0];
+            let mut got_v = vals[0];
+            for (&r, &v) in ids.iter().zip(vals.iter()).skip(1) {
+                if v > got_v || (v == got_v && r < got) { got_v = v; got = r; }
+            }
+            if got as usize != want {
+                mismatches += 1;
+                eprintln!("t={t}: screened {got} ({got_v}) vs full {want} ({want_v}), candidates {count}");
+            } else {
+                eprintln!("t={t}: ok (winner {want}), candidates {count}/{rows}");
+            }
+        }
+        eprintln!(
+            "qwen4 head screen: {total_candidates} candidates over 4 inputs ({rows} rows)"
+        );
+        assert_eq!(mismatches, 0, "screened argmax diverged");
+    }
+
     #[test]
     #[ignore]
     fn gemv_q4k_2warp_bandwidth() {

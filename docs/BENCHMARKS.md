@@ -1051,3 +1051,44 @@ temp 0.6 / top_k 20, so every greedy check must pass `--temp 0`); `cargo test --
 green; `tezllm-hip --ignored` 43/43 pass serially (gemv correctness, router bit-exact,
 hc_combine/dev_expf bit-exact, all bandwidth tests). Qwen3-4B unchanged: 60.5 best with
 `--gemv-mmvq --fuse-qk --head-screen` (59.0-61.5 band), "The capital of France is Paris."
+
+## 2026-12-29 — T-034 Qwen4 screened greedy head (port of T-029)
+
+2-bit dithered sketch of the Qwen4 lm_head (248320x2048 Q6_K, 1680 B/row;
+143 MB sketch vs 417 MB full) behind `--qwen4-head-screen` /
+`TEZLLM_QWEN4_HEAD_SCREEN`, **default ON** (kill switch `=0`), greedy only.
+Reuses the T-029 `hs_*` kernels unchanged; a new `qwen4/head_screen.rs`
+(`Q4HeadScreen`) adds the Qwen4 plumbing on the T-032 device-resident path:
+quantize the head-mixer output on device (`quantize_x8`), bound every row from
+the sketch, exact MMVQ logits only for rows that can still win, one small
+round trip per token; overflow (cap 4096) falls back to a full
+`gemv_mmvq_preq` over the same quantized x. Bound/threshold/exact all run
+through `mmvq_q6k_row`, so the screened argmax is the full-MMVQ-head argmax by
+construction (screened-ON vs the default warp-kernel head is the empirical
+identity the reference gate checks).
+
+Sketch build at load: **63-65 ms, 143 MB** device-resident. Head phase (T-033
+`S_HEAD`, q4_gpu_generate, 16 collected tokens): **2.44 → 1.10 ms/tok**; token
+wall **29.14 → 27.19 ms/tok** (the screened step also skips the ~1 MB logits
+download). Real-prompt candidate counts **3-636 of 248320** rows (zero overflow
+at cap 4096); the scan dominates (~1.1 ms reading the 143 MB sketch).
+
+Qwen4-35B-A3B decode bench (64 tok x 3 iters, prefill 128, GPU): baseline
+(full-head warp GEMV) **36.2-36.4 best / ~36.2 mean**; screened **42.0-42.7
+best / 41-42 mean sustained** (+16-18%, peak ~1520 GB/s effective). The first
+post-idle run reads ~40.4 while clocks ramp. This machine runs ~6% below the
+mission's reference GPU state (baseline 36.3 vs the 38.8 reference), so the
+relative win is the robust number; 42+ clears the stretch bar.
+
+Correctness: 3x96 greedy tokens **byte-identical** with the screen live (smoke
+"The capital of France is" 27-tok prefill; bat-and-ball CRT 63 tok;
+Diocletian East/West Rome 142 tok) — the screen genuinely runs on the chat path
+(`decode_until_stop` screens every forward and regenerates the turn's tail
+logits from the resident head-mixer output via the same warp GEMV the
+unscreened path uses, so the next-turn seed is exact). Sampling / MTP /
+prompt-lookup bypass the screen (`screen_ok` gate). `cargo test --workspace`
+green; `tezllm-hip --ignored` **45/45** serial, incl. two new Qwen4-shape tests
+(cost + consistency: screened argmax == full-MMVQ argmax on 4 inputs at
+248320x2048 with the cap lifted to the row count). Qwen3-4B unchanged: "The
+capital of France is Paris." with `--gemv-mmvq --head-screen`, bench **59.4
+best** (59.0-61.5 band).
