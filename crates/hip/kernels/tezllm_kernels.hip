@@ -2577,13 +2577,13 @@ __global__ void moe_router_kernel(const float* __restrict__ logits,
                                   int mode_ge, int nb_ge,
                                   int mode_de, int nb_de,
                                   int mode_sh) {
-    __shared__ float sprob[256];  // exp(v - max), then probs
+    __shared__ __attribute__((aligned(16))) float sprob[256];  // exp(v - max), then probs
     __shared__ float smax[8];     // per-32-lane-group maxes
     __shared__ float ssum;
     __shared__ unsigned staken[8]; // selected-expert bits (n_expert <= 256)
     __shared__ float sv[8];        // per-warp top-k candidates (T-032 fast path)
     __shared__ int sidx[8];
-    __shared__ float sprod[2048];  // shared-gate dot products (e <= 2048)
+    __shared__ __attribute__((aligned(16))) float sprod[2048];  // gate dot products (e <= 2048)
     int t = threadIdx.x;
 
     // 1) max over the logits (exact: max has no rounding). 32-lane groups
@@ -2611,10 +2611,19 @@ __global__ void moe_router_kernel(const float* __restrict__ logits,
     __syncthreads();
 
     // 3) sum: left fold in index order (matches `out.iter().sum()`), then
-    //    probs = exp / sum (fdiv).
+    //    probs = exp / sum (fdiv). T-033: prefetch window hides LDS latency
+    //    behind the dependent FADD chain (same order, same bits).
     if (t == 0) {
         float s = 0.0f;
-        for (int i = 0; i < n_expert; ++i) s = __fadd_rn(s, sprob[i]);
+        int i = 0;
+        for (; i + 16 <= n_expert; i += 16) {
+            float p[16];
+#pragma unroll
+            for (int k = 0; k < 16; ++k) p[k] = sprob[i + k];
+#pragma unroll
+            for (int k = 0; k < 16; ++k) s = __fadd_rn(s, p[k]);
+        }
+        for (; i < n_expert; ++i) s = __fadd_rn(s, sprob[i]);
         ssum = s;
     }
     __syncthreads();
@@ -2628,78 +2637,136 @@ __global__ void moe_router_kernel(const float* __restrict__ logits,
     //    - the shared-gate dot keeps the exact serial left fold; only the
     //      elementwise products (independent __fmul_rn) move to parallel
     //      strided loads staged through shared memory.
-    if (t < 8) staken[t] = 0u;
-    __syncthreads();
-    float wsum = 0.0f;
-    for (int slot = 0; slot < n_used; ++slot) {
-        bool live = (t < n_expert) && ((staken[t >> 5] >> (t & 31)) & 1u) == 0;
-        float v = live ? sprob[t] : -INFINITY;
-        int idx = live ? t : 0x7fffffff;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, v, off);
-            int oi = __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, idx, off);
-            if (ov > v || (ov == v && oi < idx)) {
-                v = ov;
-                idx = oi;
-            }
-        }
-        if ((t & 31) == 0) {
-            sv[t >> 5] = v;
-            sidx[t >> 5] = idx;
-        }
-        __syncthreads();
-        if (t == 0) {
-            float bv = sv[0];
-            int best = sidx[0];
-            for (int grp = 1; grp < 8; ++grp) {
-                if (sv[grp] > bv || (sv[grp] == bv && sidx[grp] < best)) {
-                    bv = sv[grp];
-                    best = sidx[grp];
-                }
-            }
-            staken[best >> 5] |= 1u << (best & 31);
-            ids[slot] = best;
-            wgt[slot] = bv;
-            wsum = __fadd_rn(wsum, bv); // left fold in SORT order
-        }
-        __syncthreads();
-    }
-    if (t == 0) {
-        const float CLAMP = 6.103515625e-5f; // 2^-14
-        float wc = wsum > CLAMP ? wsum : CLAMP;
-        for (int slot = 0; slot < n_used; ++slot) {
-            wgt[slot] = __fdiv_rn(wgt[slot], wc);
-        }
-    }
-    // shared gate: products in parallel (coalesced strided loads), then the
-    // exact left fold on thread 0 from shared memory (no FMA, glibc order).
+    //
+    // T-033: replaced the per-slot reduction loop (8 slots x 5 cross-lane
+    // shuffles each — lowered to ds_bpermute + convergence scaffolding,
+    // ~0.7 us/slot) with rank counting: every live thread counts how many
+    // experts sort before it under the same total order,
+    //     rank(t) = #{f : p_f > p_t || (p_f == p_t && f < t)}.
+    // The total order makes ranks unique, and the experts with rank
+    // 0..n_used-1 are exactly the selection-sort winners in order, so the
+    // ids/wgt/wsum bits are unchanged. Pure LDS-broadcast + VALU: no
+    // shuffles, no barriers, no per-slot loop. The weight normalization
+    // runs on n_used parallel threads (same fdiv per element).
+    // T-033: gate products first (they depend only on x / the shared-gate
+    // row, not on the probs), then fork the two independent tails across
+    // WAVES: the shared-gate fold (~7.5 us, one lane — the kernel's
+    // critical path) runs alone on the last wave (thread 192), while the
+    // rank scans run on the other waves. A divergent if/else serializes
+    // inside one wave64, so the fold's wave-mates must carry no rank work:
+    // experts 192..255 are scanned by threads 0..63 instead (two scans
+    // each, ~5.2 us — still hidden under the fold). Rank is data, not
+    // ownership; every arithmetic op is unchanged, so bits are identical.
+    const int fold_t = (blockDim.x >= 256) ? 192 : 0;
     for (int i = t; i < e; i += blockDim.x) {
         sprod[i] = __fmul_rn(shexp_gate[i], x[i]);
     }
     __syncthreads();
-    if (t == 0) {
+    if (t == fold_t) {
+        // T-033: depth-4 software pipeline — while group g's four dependent
+        // adds run, groups g+1..g+4 are in flight, so LDS latency hides
+        // behind the FADD chain and the loop becomes add-chain bound (same
+        // strictly-sequential order, same bits). The scalar tail handles
+        // e % 4; small e falls back to the plain loop.
         float acc = 0.0f;
-        int i = 0;
-        for (; i + 8 <= e; i += 8) {
-            float p0 = sprod[i],     p1 = sprod[i + 1];
-            float p2 = sprod[i + 2], p3 = sprod[i + 3];
-            float p4 = sprod[i + 4], p5 = sprod[i + 5];
-            float p6 = sprod[i + 6], p7 = sprod[i + 7];
-            acc = __fadd_rn(acc, p0);
-            acc = __fadd_rn(acc, p1);
-            acc = __fadd_rn(acc, p2);
-            acc = __fadd_rn(acc, p3);
-            acc = __fadd_rn(acc, p4);
-            acc = __fadd_rn(acc, p5);
-            acc = __fadd_rn(acc, p6);
-            acc = __fadd_rn(acc, p7);
+        const int n4 = e >> 2;
+        if (n4 >= 4) {
+            float4 a = *reinterpret_cast<const float4*>(&sprod[0]);
+            float4 b = *reinterpret_cast<const float4*>(&sprod[4]);
+            float4 c = *reinterpret_cast<const float4*>(&sprod[8]);
+            float4 d = *reinterpret_cast<const float4*>(&sprod[12]);
+            for (int g = 0; g + 4 < n4; ++g) {
+                float4 f = *reinterpret_cast<const float4*>(&sprod[(g + 4) << 2]);
+                acc = __fadd_rn(acc, a.x);
+                acc = __fadd_rn(acc, a.y);
+                acc = __fadd_rn(acc, a.z);
+                acc = __fadd_rn(acc, a.w);
+                a = b;
+                b = c;
+                c = d;
+                d = f;
+            }
+            // Drain the last four groups (a..d hold n4-4..n4-1).
+            acc = __fadd_rn(acc, a.x);
+            acc = __fadd_rn(acc, a.y);
+            acc = __fadd_rn(acc, a.z);
+            acc = __fadd_rn(acc, a.w);
+            acc = __fadd_rn(acc, b.x);
+            acc = __fadd_rn(acc, b.y);
+            acc = __fadd_rn(acc, b.z);
+            acc = __fadd_rn(acc, b.w);
+            acc = __fadd_rn(acc, c.x);
+            acc = __fadd_rn(acc, c.y);
+            acc = __fadd_rn(acc, c.z);
+            acc = __fadd_rn(acc, c.w);
+            acc = __fadd_rn(acc, d.x);
+            acc = __fadd_rn(acc, d.y);
+            acc = __fadd_rn(acc, d.z);
+            acc = __fadd_rn(acc, d.w);
+        } else {
+            for (int g = 0; g < n4; ++g) {
+                float4 p = *reinterpret_cast<const float4*>(&sprod[g << 2]);
+                acc = __fadd_rn(acc, p.x);
+                acc = __fadd_rn(acc, p.y);
+                acc = __fadd_rn(acc, p.z);
+                acc = __fadd_rn(acc, p.w);
+            }
         }
-        for (; i < e; ++i) acc = __fadd_rn(acc, sprod[i]);
+        for (int i = n4 << 2; i < e; ++i) acc = __fadd_rn(acc, sprod[i]);
         wgt[n_used] = dev_sigmoid_glibc(acc);
+        if (blockDim.x < 256) {
+            // Degenerate small launch (fold_t == 0): this thread also
+            // produces expert 0's rank. "f < 0" is never true, so the tie
+            // clause drops out — a plain count of strictly-greater probs.
+            int r0 = 0;
+            float v0 = sprob[0];
+            for (int f = 0; f < n_expert; ++f) {
+                float u = sprob[f];
+                r0 += (u > v0) ? 1 : 0;
+            }
+            if (r0 < n_used) { ids[r0] = 0; wgt[r0] = v0; }
+        }
+    } else if (t < 192 || blockDim.x < 256) {
+        // Rank scan for this thread's own expert (see the fork comment
+        // above): rank(t) = #{f : p_f > p_t || (p_f == p_t && f < t)}.
+        int rank = 0;
+        if (t < n_expert) {
+            float v = sprob[t];
+            for (int f = 0; f < n_expert; ++f) {
+                float u = sprob[f];
+                rank += ((u > v) || (u == v && f < t)) ? 1 : 0;
+            }
+        }
+        if (t < n_expert && rank < n_used) {
+            ids[rank] = t;
+            wgt[rank] = sprob[t];
+        }
+        // In the 256-thread layout the fold's wave (192..255) carries no
+        // ranks: experts 192..255 are scanned here by threads 0..63 as a
+        // second scan (same formula with e = t + 192).
+        if (blockDim.x >= 256 && t < 64) {
+            const int ex = t + 192;
+            if (ex < n_expert) {
+                int r = 0;
+                float v = sprob[ex];
+                for (int f = 0; f < n_expert; ++f) {
+                    float u = sprob[f];
+                    r += ((u > v) || (u == v && f < ex)) ? 1 : 0;
+                }
+                if (r < n_used) { ids[r] = ex; wgt[r] = v; }
+            }
+        }
     }
+    __syncthreads();
+    if (t == 0) {
+        float wsum = 0.0f;
+        for (int slot = 0; slot < n_used; ++slot) wsum = __fadd_rn(wsum, wgt[slot]);
+        const float CLAMP = 6.103515625e-5f; // 2^-14
+        ssum = wsum > CLAMP ? wsum : CLAMP;
+    }
+    __syncthreads();
+    if (t < n_used) wgt[t] = __fdiv_rn(wgt[t], ssum);
     __syncthreads(); // ids[] visible to the descriptor build below
-
     // 5) row prefix-sums: every gu group has ff rows, every dn group e rows,
     //    so cum[g] = g * rows (monotonic, as gemv_multi_warp_kernel requires).
     int n_gu = 2 * n_used + 2;
@@ -3980,12 +4047,12 @@ int32_t tezllm_gemv_q4k_mmvq_persistent(const void* w, int32_t rows, int32_t col
 }
 
 
-int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
-                    const float* x, float* y, hipStream_t stream) {
-    long long rb = row_bytes_of(dtype, cols);
-    if (rb < 0) return -(int32_t)dtype;  // unsupported dtype
-    int mode;
-    if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
+// Shared GEMV dispatch: every kernel path addresses rows through `rb` (the
+// row pitch in bytes), so callers may pass a padded pitch >= row_bytes(dtype,
+// cols) — T-033 router anti-camping. Values and reduction order are identical
+// to the native-pitch path; only addressing changes.
+static int32_t gemv_dispatch(const uint8_t* __restrict__ w, int mode, int rows, int cols,
+                             long long rb, const float* x, float* y, hipStream_t stream) {
     dim3 grid((unsigned)rows), block(128);
     // K-quants cache per-block scale products in shared memory (16 floats/block);
     // every mode also reserves the 128-float block-reduction buffer.
@@ -3996,7 +4063,7 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     // the regular warp kernels when the shape does not qualify.
     if ((mode == MODE_Q8_0 || mode == MODE_F32 || mode == MODE_Q4_K ||
          mode == MODE_Q5_K || mode == MODE_Q6_K) && rows <= 2048) {
-        int32_t sk = launch_splitk((const uint8_t*)w, mode, rows, cols, x, y, rb, stream);
+        int32_t sk = launch_splitk(w, mode, rows, cols, x, y, rb, stream);
         if (sk == 0) return 0;
         if (sk > 0) return sk;  // launch error: propagate
     }
@@ -4006,7 +4073,7 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     if (mode == MODE_Q8_0 && (cols % 128) == 0) {
         dim3 wgrid((unsigned)((rows + 7) / 8)), wblock(256);
         gemv_q8_0_warp_kernel<<<wgrid, wblock, 0, stream>>>(
-            (const uint8_t*)w, x, y, rows, rb, cols);
+            w, x, y, rows, rb, cols);
         return launch_ok();
     }
     // Vectorized K-quant path. Needs cols % 256 == 0 and 16B-aligned x
@@ -4022,30 +4089,52 @@ int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
             dim3 wgrid((unsigned)((rows + 7) / 8)), wblock(256);
             if (mode == MODE_Q4_K) {
                 gemv_q4k_warp_kernel<<<wgrid, wblock, 0, stream>>>(
-                    (const uint8_t*)w, x, y, rows, rb, n_blocks);
+                    w, x, y, rows, rb, n_blocks);
             } else {
                 gemv_q6k_warp_kernel<<<wgrid, wblock, 0, stream>>>(
-                    (const uint8_t*)w, x, y, rows, rb, n_blocks);
+                    w, x, y, rows, rb, n_blocks);
             }
         } else {
             size_t vsmem = (size_t)n_blocks * 16 * sizeof(float) + 256 * sizeof(float);
             gemv_q6k_kernel<<<dim3((unsigned)rows), dim3(256), vsmem, stream>>>(
-                (const uint8_t*)w, x, y, rows, cols, rb, n_blocks);
+                w, x, y, rows, cols, rb, n_blocks);
         }
         return launch_ok();
     }
     switch (mode) {
-        case MODE_F32:  gemv_kernel<MODE_F32><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_F16:  gemv_kernel<MODE_F16><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_BF16: gemv_kernel<MODE_BF16><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_Q4_0: gemv_kernel<MODE_Q4_0><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_Q8_0: gemv_kernel<MODE_Q8_0><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_Q4_K: gemv_kernel<MODE_Q4_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_Q6_K: gemv_kernel<MODE_Q6_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_Q5_K: gemv_kernel<MODE_Q5_K><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
-        case MODE_IQ4_NL: gemv_kernel<MODE_IQ4_NL><<<grid, block, smem>>>( (const uint8_t*)w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_F32:  gemv_kernel<MODE_F32><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_F16:  gemv_kernel<MODE_F16><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_BF16: gemv_kernel<MODE_BF16><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q4_0: gemv_kernel<MODE_Q4_0><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q8_0: gemv_kernel<MODE_Q8_0><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q4_K: gemv_kernel<MODE_Q4_K><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q6_K: gemv_kernel<MODE_Q6_K><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_Q5_K: gemv_kernel<MODE_Q5_K><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
+        case MODE_IQ4_NL: gemv_kernel<MODE_IQ4_NL><<<grid, block, smem>>>( w, x, y, rows, cols, rb, n_blocks); break;
     }
     return launch_ok();
+}
+
+int32_t tezllm_gemv(const void* w, int32_t dtype, int32_t rows, int32_t cols,
+                    const float* x, float* y, hipStream_t stream) {
+    long long rb = row_bytes_of(dtype, cols);
+    if (rb < 0) return -(int32_t)dtype;  // unsupported dtype
+    int mode;
+    if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
+    return gemv_dispatch((const uint8_t*)w, mode, rows, cols, rb, x, y, stream);
+}
+
+// T-033: pitch-aware GEMV. `row_pitch` is the on-device row stride in bytes
+// (>= row_bytes(dtype, cols)); row `r` is addressed at `w + r*row_pitch`.
+// Bit-identical outputs to tezllm_gemv for the same weight values — used
+// when weights were repacked with a padded pitch to dodge memory-partition
+// camping (the F32 Qwen4 MoE router: native 8192 B rows camp on partition
+// boundaries, cold-pool 81 GB/s vs ~160 with a +512 B pitch).
+int32_t tezllm_gemv_pitch(const void* w, int32_t dtype, int32_t rows, int32_t cols,
+                          const float* x, float* y, int64_t row_pitch, hipStream_t stream) {
+    int mode;
+    if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
+    return gemv_dispatch((const uint8_t*)w, mode, rows, cols, (long long)row_pitch, x, y, stream);
 }
 
 // Batched GEMM: Y[t][o] = sum_i W[o,i] * X[t,i] for t in [0, n_tokens).

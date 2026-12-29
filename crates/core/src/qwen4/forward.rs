@@ -23,6 +23,7 @@ use tezllm_hip::{Buffer, GemvMultiDesc, Pinned};
 use crate::qwen4::weights::{
     self, bytes_to_f32_slice, f32_slice_to_bytes, GemvReq, HostTensor, Q4Layer, Qwen4Weights,
 };
+use crate::qwen4::stats;
 use crate::qwen4_config::Qwen4Config;
 use crate::{CoreError, Result};
 
@@ -641,6 +642,7 @@ impl DevHc {
                 self.hc,
                 self.eps,
             )?;
+            stats::begin(stats::S_HC_DOWN);
             let dg = down.gpu.as_ref().unwrap();
             let down_fast = weights::gemm_fast_enabled(down.dtype, down.cols);
             if down_fast {
@@ -676,6 +678,8 @@ impl DevHc {
                     self.lo_inject.ptr().cast::<f32>(),
                 )?;
             }
+            stats::end(stats::S_HC_DOWN);
+            stats::begin(stats::S_HC_UP);
             let up_fast = weights::gemm_fast_enabled(up.dtype, up.cols);
             if up_fast {
                 // Fast sudot4 path (T-021): materialize lo first, then
@@ -750,6 +754,7 @@ impl DevHc {
                     self.gate.ptr().cast::<f32>(),
                 )?;
             }
+            stats::end(stats::S_HC_UP);
             tezllm_hip::hc_gated_mean(
                 self.xn.ptr().cast::<f32>(),
                 self.gate.ptr().cast::<f32>(),
@@ -2543,6 +2548,8 @@ impl Qwen4Forward {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
+        stats::new_token();
+        stats::begin(stats::S_TOKEN);
 
         // embedding → hc identical streams (host; uploaded once below)
         let emb = self.w.token_embd.row(token)?;
@@ -2580,6 +2587,7 @@ impl Qwen4Forward {
             // PLE runs on host over the residual: one round trip around it.
             if self.is_ple[il] {
                 let _t = PhaseTimer::start(weights::PROFILE_COMP_PLE);
+                stats::begin(stats::S_PLE);
                 {
                     let mut dr = self.dev_res.borrow_mut();
                     let dr = dr.as_mut().unwrap();
@@ -2597,6 +2605,7 @@ impl Qwen4Forward {
                     dr.res_pin.store(&f32_slice_to_bytes(&res_host))?;
                     dr.res.copy_from_pinned(&dr.res_pin, hc * e * 4)?;
                 }
+                stats::end(stats::S_PLE);
             }
 
             // --- attn mixer on device: rmsnorm → down → lo → up → gated mean
@@ -2634,9 +2643,11 @@ impl Qwen4Forward {
             // --- hc_combine: res += block_out * 2*sigmoid(inject), on device
             {
                 let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
+                stats::begin(stats::S_HC_COMBINE);
                 unsafe {
                     tezllm_hip::hc_combine(res_dev as *mut f32, blk_out_dev, inject_a_dev, e, hc)?;
                 }
+                stats::end(stats::S_HC_COMBINE);
             }
 
             // --- ffn mixer on device
@@ -2673,9 +2684,11 @@ impl Qwen4Forward {
                     let dm = self.dev_moe.borrow();
                     dm.as_ref().unwrap().out.ptr().cast::<f32>()
                 };
+                stats::begin(stats::S_HC_COMBINE);
                 unsafe {
                     tezllm_hip::hc_combine(res_dev as *mut f32, moe_out_dev, inject_f_dev, e, hc)?;
                 }
+                stats::end(stats::S_HC_COMBINE);
             }
         }
         state.n_tok += 1;
@@ -2700,7 +2713,9 @@ impl Qwen4Forward {
                 let dr = self.dev_res.borrow();
                 dr.as_ref().unwrap().logits.ptr().cast::<f32>()
             };
+            stats::begin(stats::S_HEAD);
             self.w.head.output.gemv_dev_to_dev(head_out_dev, logits_dev)?;
+            stats::end(stats::S_HEAD);
         }
 
         // Final downloads: logits (sampler) + residual (MTP draft handoff).
@@ -2713,6 +2728,7 @@ impl Qwen4Forward {
             let res_out = bytes_to_f32_slice(&dr.res_pin.take(hc * e * 4));
             (logits, res_out)
         };
+        stats::end(stats::S_TOKEN);
         Ok((logits, res_out))
     }
 
@@ -2734,25 +2750,32 @@ impl Qwen4Forward {
                 let ds = self.dev_ssm.borrow();
                 ds.as_ref().unwrap().input.ptr().cast::<f32>()
             };
+            stats::begin(stats::S_SSM_QKVZ);
             self.w.gemv_batch_to_device_from_device(
                 &[GemvReq::full(qkvz_t), GemvReq::full(ba_t)],
                 &[x_dev, x_dev],
                 input_dev,
             )?;
+            stats::end(stats::S_SSM_QKVZ);
         }
 
         // conv + recurrence + gated norm on the resident state; the normed
         // output feeds ssm_out directly.
         let normed_dev = {
             let mut ds = self.dev_ssm.borrow_mut();
-            ds.as_mut().unwrap().step_ptr_from_device(slot)?
+            stats::begin(stats::S_SSM_STEP);
+            let r = ds.as_mut().unwrap().step_ptr_from_device(slot)?;
+            stats::end(stats::S_SSM_STEP);
+            r
         };
 
         let blk_dev = {
             let dr = self.dev_res.borrow();
             dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
         };
+        stats::begin(stats::S_SSM_OUT);
         layer.ssm_out.as_ref().unwrap().gemv_dev_to_dev(normed_dev, blk_dev)?;
+        stats::end(stats::S_SSM_OUT);
         let out = {
             let dr = self.dev_res.borrow();
             dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
@@ -2792,11 +2815,13 @@ impl Qwen4Forward {
                 let dr = self.dev_res.borrow();
                 dr.as_ref().unwrap().qkv.ptr().cast::<f32>()
             };
+            stats::begin(stats::S_ATTN_QKV);
             self.w.gemv_batch_to_device_from_device(
                 &[GemvReq::full(q_t), GemvReq::full(k_t), GemvReq::full(v_t)],
                 &[x_dev, x_dev, x_dev],
                 qkv_dev,
             )?;
+            stats::end(stats::S_ATTN_QKV);
         }
 
         // Download the qkv slice (36 KiB) and run the exact host attention
@@ -2834,7 +2859,9 @@ impl Qwen4Forward {
             let dr = self.dev_res.borrow();
             dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
         };
+        stats::begin(stats::S_ATTN_OUT);
         layer.attn_output.as_ref().unwrap().gemv_dev_to_dev(wo_in_dev, blk_dev)?;
+        stats::end(stats::S_ATTN_OUT);
         let out = {
             let dr = self.dev_res.borrow();
             dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
@@ -2861,7 +2888,9 @@ impl Qwen4Forward {
                 let dm = self.dev_moe.borrow();
                 dm.as_ref().unwrap().router_logits.ptr().cast::<f32>()
             };
+            stats::begin(stats::S_ROUTER_GEMV);
             layer.ffn_gate_inp.gemv_dev_to_dev(x_dev, logits_dev)?;
+            stats::end(stats::S_ROUTER_GEMV);
         }
 
         // One launch: softmax + top-k + gate scaling + shared gate + the
@@ -2878,6 +2907,7 @@ impl Qwen4Forward {
             let shd = layer.ffn_down_shexp.gpu.as_ref().unwrap();
             let rb = |t: &HostTensor| tezllm_hip::refcpu::row_bytes(t.dtype, t.cols).expect("row_bytes");
             let mode = |dt: i32| tezllm_hip::gemv_mode_of(dt).expect("gemv mode");
+            stats::begin(stats::S_ROUTER_KERN);
             unsafe {
                 tezllm_hip::moe_router(
                     dm.router_logits.ptr().cast::<f32>(),
@@ -2912,6 +2942,7 @@ impl Qwen4Forward {
                     mode(layer.ffn_gate_shexp.dtype),
                 )?;
             }
+            stats::end(stats::S_ROUTER_KERN);
         }
 
         // gate/up batch (device-built descs) → SwiGLU → down batch → reduce.
@@ -2921,6 +2952,7 @@ impl Qwen4Forward {
             let n_gu = 2 * n_used + 2;
             let n_dn = n_used + 1;
             let descs = dm.descs.ptr().cast::<GemvMultiDesc>();
+            stats::begin(stats::S_GU);
             unsafe {
                 tezllm_hip::gemv_multi(
                     descs,
@@ -2929,6 +2961,8 @@ impl Qwen4Forward {
                     n_gu * ff,
                 )?;
             }
+            stats::end(stats::S_GU);
+            stats::begin(stats::S_SWIGLU);
             unsafe {
                 tezllm_hip::swiglu_multi(
                     dm.gu.ptr().cast::<f32>(),
@@ -2937,6 +2971,8 @@ impl Qwen4Forward {
                     ff,
                 )?;
             }
+            stats::end(stats::S_SWIGLU);
+            stats::begin(stats::S_DN);
             unsafe {
                 tezllm_hip::gemv_multi(
                     descs.add(n_gu),
@@ -2945,6 +2981,8 @@ impl Qwen4Forward {
                     n_dn * e,
                 )?;
             }
+            stats::end(stats::S_DN);
+            stats::begin(stats::S_MOE_REDUCE);
             unsafe {
                 tezllm_hip::moe_reduce(
                     dm.dn.ptr().cast::<f32>(),
@@ -2954,6 +2992,7 @@ impl Qwen4Forward {
                     e,
                 )?;
             }
+            stats::end(stats::S_MOE_REDUCE);
         }
         Ok(())
     }

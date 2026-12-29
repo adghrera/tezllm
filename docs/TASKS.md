@@ -787,6 +787,78 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Hip test `head_screen_matches_full_argmax` passes standalone and in
   the suite. Sketch build adds ~0.1-3 s at load (one-time, flag-gated).
 
+### T-033 · Qwen4 decode GEMV bandwidth gap (moe/ssm/hc phases)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-29
+- **Summary:** Close the Qwen4-35B-A3B decode bandwidth gap: in-sequence GEMV runs at
+  ~89-150 GB/s vs the 240 GB/s roofline (standalone async-cold hits 169-247 GB/s on the
+  same shapes), costing ~27 ms/token; target >= 42 tok/s best (stretch 45+).
+- **Description:** After T-032 made decode fully device-resident (29.8 -> 37.6 best /
+  37.2 mean tok/s), the remaining ~27 ms/token is GEMV bandwidth time well below the
+  hardware roofline. Per-phase attribution (ms/token): moe 10.41, ssm 6.97, hc 4.83,
+  attn 2.60, head 2.54, ple 0.66, combine 0.63. In-sequence GEMV bandwidth measured in
+  the decode stream: MoE gate/up ~122 GB/s, MoE down ~89 GB/s, SSM ~150 GB/s, while
+  standalone async-cold tests hit 169-247 GB/s (gate/up 18x512 Q4_K cols 2048 standalone
+  232; down 9x2048 Q5_K cols 512 standalone 169, Q6_K 175). Diagnose first: for the
+  dominant kernel in each big phase (moe gu/dn, ssm, hc = Q8_0 attn_qkv_gate [12288,2048]
+  x 30 SSM layers ~755 MB/token) measure (a) standalone async-cold bandwidth on the exact
+  shape, (b) in-sequence bandwidth from phase timers, attribute the delta (launch
+  tail/occupancy, L2 interference, dequant ALU pressure/VGPR spills, clocks), then apply
+  gufo techniques (DPP row_xmask + v_permlanex16 reductions, force-inline per-format
+  dequant, wave64 batched Q4/Q5 for narrow-cols shapes, producer-written Q8_1
+  activations). Scope: GEMV/GEMM kernel bandwidth for moe/ssm/hc decode phases
+  (kernels, FFI, weights.rs selection). Out of scope: HIP graph capture, screened Qwen4
+  head, device attention/KV, Qwen3 kernel work, MTP. Numerics: reduction order may
+  change, but greedy output must stay identical on the captured reference prompt set
+  (report any divergence with margins); refcpu dequant stays exact.
+- **Feature flags:** `TEZLLM_QWEN4_*` env flags following the existing pattern;
+  default-on for what wins, kill switches preserved.
+- **Acceptance:** greedy identical on captured reference set + Qwen3 smoke "Paris." with
+  `--gemv-mmvq`; `cargo test --workspace` + `tezllm-hip --ignored` green (serially if
+  needed); Qwen3 bench 59.0-61.5 best unchanged; Qwen4 bench >= 42 best tok/s with
+  TEZLLM_PHASES=1 before/after breakdown.
+- **Progress 2026-12-29 (partial — >=42 bar NOT met, best 38.3 / mean 38.0):**
+  - **Landed + verified (router, the win):** (1) F32 router rows repacked at a +512 B
+    pitch behind `TEZLLM_QWEN4_ROUTER_PAD` (default-on) — in-seq router_gemv 1.23 ->
+    0.76 ms/tok (harness A/B: PAD=0 reproduces baseline 30.1 us exactly, PAD=1 -> 19.3 us;
+    bench delta inside noise, harness is the reliable A/B). (2) `moe_router_kernel`
+    rewritten bit-exactly: rank-counting topk (pure VALU, no shuffles — the old
+    `__shfl_xor_sync` topk lowered to ds_bpermute + convergence scaffolding, ~5.6 us),
+    depth-4 pipelined gate fold, wave-separated fold/rank fork (fold alone on thread 192,
+    experts 192-255 ranked by threads 0-63 — a divergent if/else SERIALIZES within a
+    wave64, so forking across waves is the fix). In-seq router_kern 1.41 -> 0.96 ms/tok
+    (34.7 -> ~25 us/launch). `moe_router_bit_exact_vs_host` clean with injected ties;
+    greedy byte-identical. Net router ~-0.9 ms/tok; bench 35.2/34.9 (T-032 final) ->
+    38.3/38.0.
+  - **Diagnosed + RULED OUT (the main remaining prize was not what it looked like):**
+    MoE down (Q5_K, 96-100 GB/s in-seq) is NOT dequant-ALU bound and NOT butterfly bound.
+    Same-shape controls (`gemv_multi_moe_shape_bandwidth`): Q5_K at gu's 8-blocks/row
+    shape hits 256.6 GB/s (BEATS Q4_K's 233.9), while both dtypes collapse to ~150-168 at
+    dn's 2-blocks/row shape. ISA shows the compiler already if-converts the `j0<4` scale
+    branch to v_cndmask (no divergence cost). A no-butterfly build moved dn only
+    167.6 -> 190.4 (+14%). So dn's gap is the 2-blocks/row STRUCTURE (per-row fixed
+    overhead + limited ILP), fixable only by 2-rows-per-warp interleaving — risky (VGPR
+    95 sits at the 96 cliff; +~8 VGPR would drop occupancy 5->4 waves/SIMD) for ~-0.4 ms.
+    Not attempted.
+  - **Remaining gap is structural / out of scope:** fresh attribution (ms/tok):
+    qkvz+ba 4.32, gu 3.46, dn 2.85, head 2.37, hc down/up 2.02/2.00, ssm_out 1.55,
+    attn qkv/wo 1.16/0.53, router 0.76/0.96, small kernels (ssm step/swiglu/reduce/
+    hc combine/ple) 3.87, gaps 3.87 (instrumented 24.89, wall 28.76). qkvz/gu/head/
+    ssm_out/attn are all AT the DVFS-adjusted cold ceiling (~0.85x). The only in-scope
+    GEMV levers left: dn row-batching (~-0.4 ms, risky) and hc launch-floor (81 hc_up +
+    81 hc_down launches/token at ~5 us floor each — needs batching into gemv_multi or
+    fusion, which is orchestration, not kernel bandwidth). Realizing BOTH in-scope levers
+    fully reaches only ~40 tok/s; the >=42 bar needs the ~594-launches/token floor + small
+    -kernel overhead attacked (fusion / HIP-graph territory, explicitly out of scope). This
+    matches T-032's "~41 tok/s ceiling" estimate.
+  - **Tooling landed:** `crates/core/src/qwen4/stats.rs` event-pair harness
+    (`TEZLLM_T033_STATS=1`), `q4_shapes.rs` shape probe, cold-pool/scatter/pollution/mixed
+    bandwidth tests + moe-shape attribution controls in `tezllm-hip`. Greedy refs: the
+    exactly-reproducible one is the 543-byte smoke ("The capital of France is", `--temp 0`);
+    the CLI defaults to temp 0.6 / top_k 20, so ANY greedy check MUST pass `--temp 0`.
+
 ### T-028 · Persistent Qwen3 decode layer kernel
 
 - **Priority:** Medium

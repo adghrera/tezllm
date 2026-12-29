@@ -81,6 +81,7 @@ fn main() {
     // decode: greedy, n_new tokens
     tezllm_core::qwen4::weights::profile_reset();
     tezllm_core::qwen4::forward::profile_reset_phases();
+    tezllm_core::qwen4::stats::mark_decode_start();
     let t_decode = Instant::now();
     for step in 0..n_new {
         let cur = *ids.last().unwrap() as usize;
@@ -94,6 +95,9 @@ fn main() {
     }
     let dt = t_decode.elapsed().as_secs_f64();
     println!("decoded {n_new} tokens in {dt:.2}s ({:.1} tok/s)", n_new as f64 / dt);
+    if std::env::var_os("TEZLLM_T033_STATS").is_some() {
+        tezllm_core::qwen4::stats::report();
+    }
     if std::env::var_os("TEZLLM_PROFILE").is_some() || std::env::var_os("TEZLLM_PROFILE_CALLS").is_some() {
         let gemv = tezllm_core::qwen4::weights::profile_gemv_secs();
         println!(

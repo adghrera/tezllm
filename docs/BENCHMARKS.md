@@ -1002,3 +1002,52 @@ prompts (96 tokens, temp 0) and on all 4 kill-switch configs
 tests flake under parallel load, pass alone — pre-existing). Qwen3-4B
 unchanged: 59.9 best with --gemv-mmvq --fuse-qk --head-screen,
 "The capital of France is Paris."
+
+## 2026-12-29 — T-033 Qwen4 decode GEMV bandwidth gap (partial)
+
+Target was >= 42 best tok/s; landed the router fixes and a full attribution, but the bar
+is structural and NOT met: **best 38.3 / mean 38.0** (from T-032's 35.2 / 34.9). Within
+the +-1.5 bench noise of the 37.2 / 36.4 seen mid-work; this run was cool.
+
+**Router (the win, ~-0.9 ms/tok).** Two bit-exact-or-padded changes to the MoE router
+path. (1) `TEZLLM_QWEN4_ROUTER_PAD` (default-on): F32 router rows repacked at a +512 B
+pitch (`tezllm_gemv_pitch` / hip `gemv_pitch` / pitch-aware weights.rs entry points).
+In-seq router_gemv 1.23 -> 0.76 ms/tok; the harness A/B is causal (PAD=0 reproduces the
+30.1 us baseline exactly, PAD=1 -> 19.3 us), though the bench delta is inside noise.
+(2) `moe_router_kernel` rewritten: the old topk's `__shfl_xor_sync` lowers to
+ds_bpermute + convergence scaffolding on gfx1151 (~5.6 us); replaced with rank-counting
+(`rank(t) = #{f : p_f > p_t || (p_f == p_t && f < t)}` over an LDS-broadcast prob — pure
+VALU, no shuffles/barriers, bit-exact by construction incl. ties), a depth-4 pipelined
+gate fold, and a wave-separated fold/rank fork (a divergent if/else SERIALIZES within a
+wave64, so the fold runs alone on thread 192 and experts 192-255 are ranked by threads
+0-63 as a second scan). In-seq router_kern 1.41 -> 0.96 ms/tok (34.7 -> ~25 us/launch;
+standalone real p50 25.1 -> 18.0). `moe_router_bit_exact_vs_host` clean with injected
+ties.
+
+**Attribution — the headline gap was not what it looked like.** MoE down (Q5_K, ~96-100
+GB/s in-seq) is NOT dequant-ALU bound. Same-shape controls added to
+`gemv_multi_moe_shape_bandwidth`: Q5_K at gu's 8-blocks/row shape reaches 256.6 GB/s
+(beating Q4_K's 233.9), while both dtypes collapse to ~150-168 at dn's 2-blocks/row
+shape. The ISA shows the `j0<4` scale branch already if-converted to v_cndmask (no
+divergence), and a no-butterfly build moved dn only 167.6 -> 190.4 (+14%). So dn's gap is
+the 2-blocks/row STRUCTURE — per-row fixed overhead + limited ILP — attackable only by
+2-rows-per-warp interleaving, which is risky (VGPR 95 sits at the 96 cliff; ~+8 VGPR would
+drop occupancy 5 -> 4 waves/SIMD) for ~-0.4 ms. Not attempted.
+
+Fresh attribution (ms/tok, `TEZLLM_T033_STATS=1`, instrumented 24.89 / wall 28.76 / gaps
+3.87): qkvz+ba 4.32 | gu 3.46 | dn 2.85 | head 2.37 | hc down 2.02 / up 2.00 | ssm_out
+1.55 | attn qkv 1.16 / wo 0.53 | router_gemv 0.76 / kern 0.96 | ssm step 1.16 | swiglu
+0.25 | reduce 0.29 | hc combine 0.54 | ple 0.67. qkvz/gu/head/ssm_out/attn are all AT the
+DVFS-adjusted cold ceiling (~0.85x of the cold-pool rate; the uniform in-seq/cold ratio
+is clock scaling + a ~5 us per-launch frontend floor). The only in-scope GEMV levers left
+are dn row-batching (~-0.4 ms, risky) and the hc launch floor (81 hc_up + 81 hc_down
+launches/token, ~5 us floor each — needs batching/fusion, i.e. orchestration). Realizing
+BOTH reaches only ~40 tok/s; >= 42 needs the ~594-launches/token floor + small-kernel
+overhead attacked (fusion / HIP-graph, out of scope) — consistent with T-032's ~41 tok/s
+ceiling estimate.
+
+Correctness: greedy byte-identical (543-byte smoke, `--temp 0` — note the CLI defaults to
+temp 0.6 / top_k 20, so every greedy check must pass `--temp 0`); `cargo test --workspace`
+green; `tezllm-hip --ignored` 43/43 pass serially (gemv correctness, router bit-exact,
+hc_combine/dev_expf bit-exact, all bandwidth tests). Qwen3-4B unchanged: 60.5 best with
+`--gemv-mmvq --fuse-qk --head-screen` (59.0-61.5 band), "The capital of France is Paris."

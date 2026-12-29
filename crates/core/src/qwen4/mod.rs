@@ -4,6 +4,7 @@
 
 pub mod engine;
 pub mod forward;
+pub mod stats;
 pub mod weights;
 
 pub use engine::{Qwen4ChatSession, Qwen4Engine};

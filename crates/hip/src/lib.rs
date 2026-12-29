@@ -189,7 +189,46 @@ extern "C" {
     fn hipHostFree(ptr: *mut c_void) -> i32;
     fn hipDeviceSynchronize() -> i32;
     fn hipGetErrorString(err: i32) -> *const c_char;
+    fn hipMemsetAsync(ptr: *mut c_void, value: i32, count: usize, stream: *mut c_void) -> i32;
+    fn hipEventCreateWithFlags(event: *mut *mut c_void, flags: u32) -> i32;
+    fn hipEventRecord(event: *mut c_void, stream: *mut c_void) -> i32;
+    fn hipEventSynchronize(event: *mut c_void) -> i32;
+    fn hipEventElapsedTime(ms: *mut f32, start: *mut c_void, end: *mut c_void) -> i32;
+    fn hipEventDestroy(event: *mut c_void) -> i32;
 }
+
+/// T-033 diagnostic: GPU event-pair timers (default flags = timing enabled).
+/// `Event::record` is async (a GPU timestamp write); elapsed time is only
+/// readable after `synchronize`. Used to attribute in-sequence decode time
+/// per kernel/phase without host-side round trips.
+pub struct Event(*mut c_void);
+impl Event {
+    pub fn new() -> Result<Event> {
+        let mut e: *mut c_void = std::ptr::null_mut();
+        check(unsafe { hipEventCreateWithFlags(&mut e, 0) })?;
+        Ok(Event(e))
+    }
+    pub fn record(&self) -> Result<()> {
+        check(unsafe { hipEventRecord(self.0, current_stream()) })
+    }
+    pub fn synchronize(&self) -> Result<()> {
+        check(unsafe { hipEventSynchronize(self.0) })
+    }
+    pub fn elapsed_ms_since(&self, start: &Event) -> Result<f32> {
+        let mut ms = 0f32;
+        check(unsafe { hipEventElapsedTime(&mut ms, start.0, self.0) })?;
+        Ok(ms)
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { hipEventDestroy(self.0) };
+    }
+}
+// Event handles are process-global GPU timestamps; recording/syncing happen
+// from the single decode thread (same pattern as `Pinned`).
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
 
 /// `hipHostMalloc` flag: default (page-locked, DMA-able) host memory.
 const HIP_HOST_MALLOC_DEFAULT: u32 = 0;
@@ -268,6 +307,10 @@ extern "C" {
     fn tezllm_gemv(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
         stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_gemv_pitch(
+        w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
+        row_pitch: i64, stream: *mut c_void,
     ) -> i32;
     fn tezllm_gemv_mmvq(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
@@ -718,6 +761,21 @@ pub unsafe fn gemv(
     w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
 ) -> Result<()> {
     finish(tezllm_gemv(w, dtype, rows as i32, cols as i32, x, y, current_stream()))
+}
+
+/// Pitch-aware GEMV (T-033): `row_pitch` is the on-device row stride in bytes
+/// (>= [`refcpu::row_bytes`](crate::refcpu::row_bytes)(dtype, cols)); row `r`
+/// is addressed at `w + r*row_pitch`. Bit-identical outputs to [`gemv`] for
+/// the same weight values — used when weights were repacked with a padded row
+/// pitch to dodge memory-partition camping (the F32 Qwen4 MoE router: native
+/// 8192 B rows land exactly on partition boundaries).
+pub unsafe fn gemv_pitch(
+    w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
+    row_pitch: usize,
+) -> Result<()> {
+    finish(tezllm_gemv_pitch(
+        w, dtype, rows as i32, cols as i32, x, y, row_pitch as i64, current_stream(),
+    ))
 }
 
 /// MMVQ-style Q4_K GEMV (T-019): int8 activation quantization + 8-warp
@@ -2449,6 +2507,619 @@ mod tests {
         // Real down-expert dtype is Q5_K (fast path does not cover it).
         eprintln!("down 9x2048 Q5_K cols512 distinct: plain {:.1} GB/s",
             run(refcpu::Q5_K, 9, 2048, 512, false, false));
+        // T-033 attribution controls: the gu/dn gap (213 vs 166) could be
+        // (a) Q5_K dequant ALU cost or (b) per-row structure — dn has 2
+        // blocks/row vs gu's 8, so the 5-step warp butterfly costs 4x more
+        // per byte. Same-bytes swaps isolate each: Q4_K at dn's shape vs
+        // Q5_K at gu's shape.
+        eprintln!("ctrl Q4_K 9x2048 cols512 distinct (dn shape, q4k): {:.1} GB/s",
+            run(refcpu::Q4_K, 9, 2048, 512, false, false));
+        eprintln!("ctrl Q5_K 18x512 cols2048 shared (gu shape, q5k): {:.1} GB/s",
+            run(refcpu::Q5_K, 18, 512, 2048, true, false));
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_cold_pool_bandwidth() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // T-033 attribution: `gemv_multi_async_cold_bandwidth` and
+        // `gemv_multi_moe_shape_bandwidth` re-read the SAME weight buffers
+        // 100x, so a set that fits the <=28 MiB MALL stays (partly)
+        // cache-resident and the reported GB/s overstates the true DRAM
+        // rate. Each shape here gets a pool of P independent weight sets
+        // (pool >> MALL) carved out of one big buffer: "warm" always
+        // launches set 0, "cold" cycles the pool so every launch streams
+        // DRAM-cold weights. The cold number is what in-sequence decode
+        // bandwidth should be compared against.
+        let timed = |launch: &dyn Fn(usize), set_bytes: usize, iters: usize, pool_sets: usize| -> (f64, f64) {
+            for _ in 0..10 {
+                launch(0);
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                launch(0);
+            }
+            Device::synchronize().unwrap();
+            let warm = set_bytes as f64 * iters as f64 / t0.elapsed().as_secs_f64() / 1e9;
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                launch(i % pool_sets);
+            }
+            Device::synchronize().unwrap();
+            let cold = set_bytes as f64 * iters as f64 / t0.elapsed().as_secs_f64() / 1e9;
+            (warm, cold)
+        };
+
+        // gemv_multi shape: `groups` row-groups, one shared or per-group x.
+        let multi = |name: &str, dtype: i32, groups: &[usize], cols: usize,
+                     shared_x: bool, pool_sets: usize, iters: usize| {
+            let rb = refcpu::row_bytes(dtype, cols).unwrap() as usize;
+            let set_rows: usize = groups.iter().sum();
+            let set_bytes = set_rows * rb;
+            let mode = gemv_mode_of(dtype).unwrap();
+            let n_blocks = if cols % 256 == 0 { (cols / 256) as i32 } else { 0 };
+            let mut seed = 0x7E44_0000_0000_0001u64 ^ (dtype as u64) ^ (cols as u64) ^ (pool_sets as u64 * 31);
+            let pool = make_matrix(dtype, set_rows * pool_sets, cols, &mut seed);
+            let pool_buf = Buffer::upload(&pool).unwrap();
+            let n_x = if shared_x { 1 } else { groups.len() };
+            let xs: Vec<Buffer> = (0..n_x)
+                .map(|_| Buffer::upload(&f32s_to_bytes(&random_f32s(cols, &mut seed))).unwrap())
+                .collect();
+            let ybuf = Buffer::alloc(set_rows * 4).unwrap();
+            let mut desc_sets: Vec<Buffer> = Vec::with_capacity(pool_sets);
+            let mut cum_sets: Vec<Buffer> = Vec::with_capacity(pool_sets);
+            for p in 0..pool_sets {
+                let mut desc_bytes: Vec<u8> = Vec::new();
+                let mut cum: Vec<i32> = vec![0];
+                for (gi, &rows) in groups.iter().enumerate() {
+                    let w = unsafe {
+                        (pool_buf.ptr() as *mut u8)
+                            .add(p * set_bytes + (*cum.last().unwrap() as usize) * rb)
+                    };
+                    let x = xs[if shared_x { 0 } else { gi }].ptr().cast::<f32>();
+                    let y = unsafe { (ybuf.ptr().cast::<f32>()).add(*cum.last().unwrap() as usize) };
+                    desc_bytes.extend_from_slice(&(w as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(x as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(y as usize).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(rb as i64).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(rows as i32).to_le_bytes());
+                    desc_bytes.extend_from_slice(&(cols as i32).to_le_bytes());
+                    desc_bytes.extend_from_slice(&mode.to_le_bytes());
+                    desc_bytes.extend_from_slice(&n_blocks.to_le_bytes());
+                    cum.push(cum.last().unwrap() + rows as i32);
+                }
+                desc_sets.push(Buffer::upload(&desc_bytes).unwrap());
+                cum_sets.push(Buffer::upload(&cum.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap());
+            }
+            let launch = |p: usize| unsafe {
+                gemv_multi(
+                    desc_sets[p].ptr() as *const GemvMultiDesc,
+                    cum_sets[p].ptr() as *const i32,
+                    groups.len(),
+                    set_rows,
+                ).unwrap()
+            };
+            let (warm, cold) = timed(&launch, set_bytes, iters, pool_sets);
+            eprintln!("{name}: warm {warm:.1} GB/s | cold {cold:.1} GB/s");
+        };
+
+        // Single-launch shapes through the tezllm_gemv dispatcher (split-K
+        // where the in-sequence path uses it).
+        let single = |name: &str, dtype: i32, rows: usize, cols: usize,
+                      pool_sets: usize, iters: usize| {
+            let rb = refcpu::row_bytes(dtype, cols).unwrap() as usize;
+            let set_bytes = rows * rb;
+            let mut seed = 0x51A6_0000_0000_0001u64 ^ (dtype as u64) ^ (rows as u64 * 131);
+            let pool = make_matrix(dtype, rows * pool_sets, cols, &mut seed);
+            let pool_buf = Buffer::upload(&pool).unwrap();
+            let xbuf = Buffer::upload(&f32s_to_bytes(&random_f32s(cols, &mut seed))).unwrap();
+            let ybuf = Buffer::alloc(rows * 4).unwrap();
+            let launch = |p: usize| unsafe {
+                let w = (pool_buf.ptr() as *mut u8).add(p * set_bytes);
+                gemv(w as *const c_void, dtype, rows, cols,
+                     xbuf.ptr().cast::<f32>(), ybuf.ptr().cast::<f32>()).unwrap()
+            };
+            let (warm, cold) = timed(&launch, set_bytes, iters, pool_sets);
+            eprintln!("{name}: warm {warm:.1} GB/s | cold {cold:.1} GB/s");
+        };
+
+        // Qwen4 decode shapes (in-sequence GB/s from the T-032 phase timing).
+        multi("moe gu  18x512    Q4_K 2048 shared-x (in-seq 122)", refcpu::Q4_K, &[512; 18], 2048, true, 16, 192);
+        multi("moe dn   9x2048   Q5_K  512 distinct-x (in-seq 89)", refcpu::Q5_K, &[2048; 9], 512, false, 24, 312);
+        multi("ssm qkvz 12288+64 Q8_0 2048 shared-x (in-seq ~150)", refcpu::Q8_0, &[12288, 64], 2048, true, 8, 72);
+        multi("attn qkv 8192+512+512 Q8_0 2048 shared-x", refcpu::Q8_0, &[8192, 512, 512], 2048, true, 8, 96);
+        single("ssm out 2048x4096 Q8_0 warp (in-seq ~150)", refcpu::Q8_0, 2048, 4096, 16, 224);
+        single("hc down  260x8192 Q8_0 splitk", refcpu::Q8_0, 260, 8192, 64, 896);
+        single("hc up   8192x256  Q8_0 (in-seq uses the fused-silu variant)", refcpu::Q8_0, 8192, 256, 64, 896);
+        single("router   256x2048 F32 splitk (in-seq 69)", refcpu::F32, 256, 2048, 64, 960);
+        single("head  248320x2048 Q6_K splitk2 (in-seq 166; 417 MB > MALL)", refcpu::Q6_K, 248320, 2048, 1, 8);
+    }
+
+    /// One shape's pool of independent weight sets for cold-bandwidth tests:
+    /// `descs[p]`/`cums[p]` point `launch(p)` at set `p` of the pool.
+    struct ColdPool {
+        _pool: Buffer,
+        _xs: Vec<Buffer>,
+        _y: Buffer,
+        descs: Vec<Buffer>,
+        cums: Vec<Buffer>,
+        set_bytes: usize,
+        n_groups: usize,
+        total_rows: usize,
+        n_sets: usize,
+    }
+
+    impl ColdPool {
+        fn new(dtype: i32, groups: &[usize], cols: usize, shared_x: bool, pool_sets: usize, tag: u64) -> ColdPool {
+            let rb = refcpu::row_bytes(dtype, cols).unwrap() as usize;
+            let set_rows: usize = groups.iter().sum();
+            let set_bytes = set_rows * rb;
+            let mode = gemv_mode_of(dtype).unwrap();
+            let n_blocks = if cols % 256 == 0 { (cols / 256) as i32 } else { 0 };
+            let mut seed = 0x9011_0000_0000_0001u64 ^ (dtype as u64) ^ (tag << 32) ^ (pool_sets as u64 * 7919);
+            let pool = make_matrix(dtype, set_rows * pool_sets, cols, &mut seed);
+            let pool = Buffer::upload(&pool).unwrap();
+            let n_x = if shared_x { 1 } else { groups.len() };
+            let xs: Vec<Buffer> = (0..n_x)
+                .map(|_| Buffer::upload(&f32s_to_bytes(&random_f32s(cols, &mut seed))).unwrap())
+                .collect();
+            let y = Buffer::alloc(set_rows * 4).unwrap();
+            let mut descs = Vec::with_capacity(pool_sets);
+            let mut cums = Vec::with_capacity(pool_sets);
+            for p in 0..pool_sets {
+                let mut db: Vec<u8> = Vec::new();
+                let mut cum: Vec<i32> = vec![0];
+                for (gi, &rows) in groups.iter().enumerate() {
+                    let w = unsafe {
+                        (pool.ptr() as *mut u8)
+                            .add(p * set_bytes + (*cum.last().unwrap() as usize) * rb)
+                    };
+                    let x = xs[if shared_x { 0 } else { gi }].ptr().cast::<f32>();
+                    let y = unsafe { (y.ptr().cast::<f32>()).add(*cum.last().unwrap() as usize) };
+                    db.extend_from_slice(&(w as usize).to_le_bytes());
+                    db.extend_from_slice(&(x as usize).to_le_bytes());
+                    db.extend_from_slice(&(y as usize).to_le_bytes());
+                    db.extend_from_slice(&(rb as i64).to_le_bytes());
+                    db.extend_from_slice(&(rows as i32).to_le_bytes());
+                    db.extend_from_slice(&(cols as i32).to_le_bytes());
+                    db.extend_from_slice(&mode.to_le_bytes());
+                    db.extend_from_slice(&n_blocks.to_le_bytes());
+                    cum.push(cum.last().unwrap() + rows as i32);
+                }
+                descs.push(Buffer::upload(&db).unwrap());
+                cums.push(Buffer::upload(&cum.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap());
+            }
+            ColdPool {
+                _pool: pool, _xs: xs, _y: y, descs, cums,
+                set_bytes, n_groups: groups.len(), total_rows: set_rows, n_sets: pool_sets,
+            }
+        }
+
+        fn launch(&self, p: usize) {
+            unsafe {
+                gemv_multi(
+                    self.descs[p].ptr() as *const GemvMultiDesc,
+                    self.cums[p].ptr() as *const i32,
+                    self.n_groups,
+                    self.total_rows,
+                )
+                .unwrap()
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_cold_pool_pollution() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // T-033 attribution: in-sequence GEMVs run at 0.72-0.87x the
+        // cold-pool rate (gu 122 vs 159, dn 89 vs 124, ssm ~150 vs 197-212,
+        // head 166 vs 190). Candidate cause: in-sequence, MALL is full of
+        // dirty lines (activations, SSM state, KV updates) written by the
+        // interleaved small kernels; streaming cold weights evicts them, so
+        // weight misses also trigger writebacks (extra DRAM write traffic +
+        // latency). The cold-pool test streams read-only (clean) weights
+        // into an otherwise-empty MALL. Simulate the pollution: async-memset
+        // an 8 MiB filler between launches, and time the GEMV itself with
+        // event pairs (the memset's own GPU time must not count).
+        let filler = vec![0u8; 8 << 20];
+        let filler_buf = Buffer::upload(&filler).unwrap();
+
+        // Event-pair timing of `iters` launches, optionally polluted.
+        let measure = |pool: &ColdPool, iters: usize, pollute: bool| -> f64 {
+            for i in 0..10 {
+                pool.launch(i % pool.n_sets);
+            }
+            Device::synchronize().unwrap();
+            let starts: Vec<Event> = (0..iters).map(|_| Event::new().unwrap()).collect();
+            let ends: Vec<Event> = (0..iters).map(|_| Event::new().unwrap()).collect();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                if pollute {
+                    check(unsafe {
+                        hipMemsetAsync(filler_buf.ptr(), 0, filler.len(), current_stream())
+                    })
+                    .unwrap();
+                }
+                starts[i].record().unwrap();
+                pool.launch(i % pool.n_sets);
+                ends[i].record().unwrap();
+            }
+            Device::synchronize().unwrap();
+            let wall = t0.elapsed().as_secs_f64();
+            let gpu: f64 = (0..iters)
+                .map(|i| ends[i].elapsed_ms_since(&starts[i]).unwrap() as f64 / 1e3)
+                .sum();
+            eprintln!(
+                "  [{} iters, wall {:.1} ms, kernel gpu {:.1} ms, per-launch {:.1} us]",
+                iters,
+                wall * 1e3,
+                gpu * 1e3,
+                gpu * 1e6 / iters as f64
+            );
+            pool.set_bytes as f64 * iters as f64 / gpu / 1e9
+        };
+
+        let gu = ColdPool::new(refcpu::Q4_K, &[512; 18], 2048, true, 16, 1);
+        let dn = ColdPool::new(refcpu::Q5_K, &[2048; 9], 512, false, 24, 2);
+        let qkvz = ColdPool::new(refcpu::Q8_0, &[12288, 64], 2048, true, 8, 3);
+
+        eprintln!("gu 18x512 Q4_K cols2048 (in-seq 122 GB/s):");
+        let gu_c = measure(&gu, 256, false);
+        eprintln!("  clean    {gu_c:.1} GB/s");
+        let gu_p = measure(&gu, 256, true);
+        eprintln!("  polluted {gu_p:.1} GB/s");
+        eprintln!("dn 9x2048 Q5_K cols512 (in-seq 89 GB/s):");
+        let dn_c = measure(&dn, 384, false);
+        eprintln!("  clean    {dn_c:.1} GB/s");
+        let dn_p = measure(&dn, 384, true);
+        eprintln!("  polluted {dn_p:.1} GB/s");
+        eprintln!("qkvz 12288+64 Q8_0 cols2048 (in-seq ~150 GB/s):");
+        let q_c = measure(&qkvz, 96, false);
+        eprintln!("  clean    {q_c:.1} GB/s");
+        let q_p = measure(&qkvz, 96, true);
+        eprintln!("  polluted {q_p:.1} GB/s");
+
+        // Kernel mixing: the MoE phase alternates gu (10.6 MB) and dn
+        // (6.5 MB) launches with small kernels between them. Does the mix
+        // itself cost bandwidth (DRAM row/bank locality, MALL thrash)?
+        let n = 96;
+        for _ in 0..5 {
+            gu.launch(0);
+            dn.launch(0);
+        }
+        Device::synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            gu.launch(i % 16);
+            dn.launch(i % 24);
+        }
+        Device::synchronize().unwrap();
+        let dt = t0.elapsed().as_secs_f64();
+        let solo =
+            gu.set_bytes as f64 * n as f64 / (gu_c * 1e9) + dn.set_bytes as f64 * n as f64 / (dn_c * 1e9);
+        eprintln!(
+            "moe mix gu+dn interleaved x{n}: actual {:.3} s vs solo-sum {:.3} s ({:.1} GB/s combined vs clean-pool ceiling)",
+            dt,
+            solo,
+            (gu.set_bytes + dn.set_bytes) as f64 * n as f64 / dt / 1e9
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_cold_pool_scatter() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // T-033: in-seq GEMVs run at a uniform ~0.85x of cold-pool rates.
+        // Candidate: in-seq, each launch reads scattered expert chunks
+        // across ~300 MB (the router picks 8 of 256 experts per token),
+        // while the cold-pool test walks contiguous sets laid out linearly
+        // (near-sequential macro stream). Simulate both: gu-like Q4_K shape
+        // with 16 routed groups, (a) contiguous 16-set pool, (b) 16 random
+        // expert slots inside one 151 MB tensor, cycled over 32 random
+        // configs. Also measures the REAL in-seq hc-up kernel
+        // (gemv_q8_0_silu, fused silu) cold — the earlier cold number used
+        // the plain gemv, a different kernel.
+        let timed = |launch: &dyn Fn(usize), set_bytes: usize, iters: usize, pool_sets: usize| -> f64 {
+            for i in 0..10 {
+                launch(i % pool_sets);
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                launch(i % pool_sets);
+            }
+            Device::synchronize().unwrap();
+            set_bytes as f64 * iters as f64 / t0.elapsed().as_secs_f64() / 1e9
+        };
+
+        // --- gu-like: 16 groups x 512 rows, Q4_K cols 2048 (1152 B/row)
+        let rb = 1152usize;
+        let grp_rows = 512usize;
+        let n_grp = 16usize;
+        let set_rows = n_grp * grp_rows;
+        let set_bytes = set_rows * rb;
+        let mode = gemv_mode_of(refcpu::Q4_K).unwrap();
+        let n_blocks = (2048 / 256) as i32;
+
+        let mut seed = 0x5C47_0000_0000_0001u64;
+        let xbuf = Buffer::upload(&f32s_to_bytes(&random_f32s(2048, &mut seed))).unwrap();
+        let ybuf = Buffer::alloc(set_rows * 4).unwrap();
+
+        // Upload a batch of descriptors (one group per weight pointer).
+        let mk = |ws: Vec<*const c_void>| -> (Buffer, Buffer) {
+            let descs: Vec<GemvMultiDesc> = ws
+                .into_iter()
+                .enumerate()
+                .map(|(gi, w)| GemvMultiDesc {
+                    w,
+                    x: xbuf.ptr().cast::<f32>(),
+                    y: unsafe { (ybuf.ptr() as *mut f32).add(gi * grp_rows) },
+                    row_bytes: rb as i64,
+                    rows: grp_rows as i32,
+                    cols: 2048,
+                    mode,
+                    n_blocks,
+                })
+                .collect();
+            let cum: Vec<i32> = (0..=n_grp).map(|g| (g * grp_rows) as i32).collect();
+            let desc_bytes =
+                unsafe { std::slice::from_raw_parts(descs.as_ptr() as *const u8, descs.len() * 48) };
+            (
+                Buffer::upload(desc_bytes).unwrap(),
+                Buffer::upload(&cum.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap(),
+            )
+        };
+
+        // (a) contiguous: 16 sets, one big buffer, sets laid out linearly.
+        let pool_a = make_matrix(refcpu::Q4_K, set_rows * 16, 2048, &mut seed);
+        let pool_a = Buffer::upload(&pool_a).unwrap();
+        let mut descs_a = Vec::new();
+        let mut cums_a = Vec::new();
+        for p in 0..16 {
+            let base = unsafe { (pool_a.ptr() as *mut u8).add(p * set_bytes) };
+            let ws: Vec<*const c_void> = (0..n_grp)
+                .map(|gi| unsafe { (base as *const c_void).add(gi * grp_rows * rb) })
+                .collect();
+            let (d, c) = mk(ws);
+            descs_a.push(d);
+            cums_a.push(c);
+        }
+        let launch_a = |p: usize| unsafe {
+            gemv_multi(
+                descs_a[p].ptr() as *const GemvMultiDesc,
+                cums_a[p].ptr() as *const i32,
+                n_grp,
+                set_rows,
+            )
+            .unwrap()
+        };
+        let contig = timed(&launch_a, set_bytes, 512, 16);
+
+        // (b) scattered: one 151 MB tensor of 256 expert slots (512 rows
+        // each); 32 configs of 16 random distinct slots.
+        let slots = 256usize;
+        let big = make_matrix(refcpu::Q4_K, slots * grp_rows, 2048, &mut seed);
+        let big = Buffer::upload(&big).unwrap();
+        let mut descs_b = Vec::new();
+        let mut cums_b = Vec::new();
+        for _cfg in 0..32 {
+            let mut picked: Vec<usize> = (0..slots).collect();
+            // partial Fisher-Yates for 16 distinct slots
+            for i in 0..n_grp {
+                let j = i + (xorshift(&mut seed) as usize) % (slots - i);
+                picked.swap(i, j);
+            }
+            picked.truncate(n_grp);
+            let ws: Vec<*const c_void> = picked
+                .iter()
+                .map(|&s| unsafe { (big.ptr() as *mut u8).add(s * grp_rows * rb) } as *const c_void)
+                .collect();
+            let (d, c) = mk(ws);
+            descs_b.push(d);
+            cums_b.push(c);
+        }
+        let launch_b = |p: usize| unsafe {
+            gemv_multi(
+                descs_b[p].ptr() as *const GemvMultiDesc,
+                cums_b[p].ptr() as *const i32,
+                n_grp,
+                set_rows,
+            )
+            .unwrap()
+        };
+        let scat = timed(&launch_b, set_bytes, 512, 32);
+        eprintln!(
+            "gu-like 16x512 Q4_K cols2048: contiguous-set {contig:.1} GB/s | scattered-expert {scat:.1} GB/s"
+        );
+
+        // --- hc up: the real in-seq kernel (gemv_q8_0_silu), 8192x256 Q8_0.
+        let rows = 8192usize;
+        let cols = 256usize;
+        let rbu = refcpu::row_bytes(refcpu::Q8_0, cols).unwrap() as usize;
+        let set_bytes_u = rows * rbu;
+        let pool_u = make_matrix(refcpu::Q8_0, rows * 64, cols, &mut seed);
+        let pool_u = Buffer::upload(&pool_u).unwrap();
+        let xu = Buffer::upload(&f32s_to_bytes(&random_f32s(cols, &mut seed))).unwrap();
+        let yu = Buffer::alloc(rows * 4).unwrap();
+        let launch_u = |p: usize| unsafe {
+            gemv_q8_0_silu(
+                (pool_u.ptr() as *mut u8).add(p * set_bytes_u) as *const c_void,
+                rows,
+                cols,
+                xu.ptr().cast::<f32>(),
+                yu.ptr().cast::<f32>(),
+                0.25,
+            )
+            .unwrap()
+        };
+        let hu = timed(&launch_u, set_bytes_u, 896, 64);
+        eprintln!("hc up gemv_q8_0_silu 8192x256 Q8_0 (in-seq 90 GB/s): cold {hu:.1} GB/s");
+    }
+
+    #[test]
+    #[ignore]
+    fn gemv_cold_pool_mixed() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        // T-033: exact in-sequence launch composition replica, cold.
+        // In-seq gu = 16 Q4_K routed groups (512 rows, cols 2048) + 2 Q8_0
+        // shared groups (512 rows, cols 2048), shared x; dn = 8 Q5_K routed
+        // groups (2048 rows, cols 512) + 1 Q8_0 shared group, per-group x.
+        // Earlier cold tests used single-dtype groups — if the mixed launch
+        // is the slower one, the in-seq "gap" is composition, not context.
+        let timed = |launch: &dyn Fn(usize), set_bytes: usize, iters: usize, pool_sets: usize| -> f64 {
+            for i in 0..10 {
+                launch(i % pool_sets);
+            }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                launch(i % pool_sets);
+            }
+            Device::synchronize().unwrap();
+            set_bytes as f64 * iters as f64 / t0.elapsed().as_secs_f64() / 1e9
+        };
+
+        let mut seed = 0x4D49_0000_0000_0001u64;
+
+        // --- gu replica: 16 Q4_K + 2 Q8_0, shared x (cols 2048)
+        {
+            let rb4 = refcpu::row_bytes(refcpu::Q4_K, 2048).unwrap() as usize; // 1152
+            let rb8 = refcpu::row_bytes(refcpu::Q8_0, 2048).unwrap() as usize; // 2176
+            let rows = 512usize;
+            let n_routed = 16usize;
+            let set_rows = n_routed * rows + 2 * rows;
+            let set_bytes = n_routed * rows * rb4 + 2 * rows * rb8;
+            let mode4 = gemv_mode_of(refcpu::Q4_K).unwrap();
+            let mode8 = gemv_mode_of(refcpu::Q8_0).unwrap();
+            // routed pool: 16 sets x 16 groups x 512 rows Q4_K
+            let pool = make_matrix(refcpu::Q4_K, n_routed * rows * 16, 2048, &mut seed);
+            let pool = Buffer::upload(&pool).unwrap();
+            // shared expert weights: fixed Q8_0 gate/up (like in-seq)
+            let shg = Buffer::upload(&make_matrix(refcpu::Q8_0, rows, 2048, &mut seed)).unwrap();
+            let shu = Buffer::upload(&make_matrix(refcpu::Q8_0, rows, 2048, &mut seed)).unwrap();
+            let x = Buffer::upload(&f32s_to_bytes(&random_f32s(2048, &mut seed))).unwrap();
+            let y = Buffer::alloc(set_rows * 4).unwrap();
+            let mut descs = Vec::new();
+            let mut cums = Vec::new();
+            for p in 0..16 {
+                let base = unsafe { (pool.ptr() as *mut u8).add(p * n_routed * rows * rb4) };
+                let mut db: Vec<GemvMultiDesc> = Vec::new();
+                let mut cum: Vec<i32> = vec![0];
+                for gi in 0..n_routed {
+                    let w = unsafe { (base as *const c_void).add(gi * rows * rb4) };
+                    db.push(GemvMultiDesc {
+                        w,
+                        x: x.ptr().cast::<f32>(),
+                        y: unsafe { (y.ptr() as *mut f32).add(cum[cum.len() - 1] as usize) },
+                        row_bytes: rb4 as i64,
+                        rows: rows as i32,
+                        cols: 2048,
+                        mode: mode4,
+                        n_blocks: 8,
+                    });
+                    cum.push(cum[cum.len() - 1] + rows as i32);
+                }
+                for (si, sh) in [shg.ptr(), shu.ptr()].iter().enumerate() {
+                    db.push(GemvMultiDesc {
+                        w: *sh,
+                        x: x.ptr().cast::<f32>(),
+                        y: unsafe { (y.ptr() as *mut f32).add(cum[cum.len() - 1] as usize) },
+                        row_bytes: rb8 as i64,
+                        rows: rows as i32,
+                        cols: 2048,
+                        mode: mode8,
+                        n_blocks: 0,
+                    });
+                    let _ = si;
+                    cum.push(cum[cum.len() - 1] + rows as i32);
+                }
+                descs.push(Buffer::upload(&unsafe {
+                    std::slice::from_raw_parts(db.as_ptr() as *const u8, db.len() * 48)
+                })
+                .unwrap());
+                cums.push(Buffer::upload(&cum.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap());
+            }
+            let launch = |p: usize| unsafe {
+                gemv_multi(
+                    descs[p].ptr() as *const GemvMultiDesc,
+                    cums[p].ptr() as *const i32,
+                    18,
+                    set_rows,
+                )
+                .unwrap()
+            };
+            let g = timed(&launch, set_bytes, 512, 16);
+            eprintln!("gu replica 16 Q4_K + 2 Q8_0 (in-seq 135 GB/s): cold {g:.1} GB/s");
+        }
+
+        // --- dn replica: 8 Q5_K + 1 Q8_0, per-group x (cols 512)
+        {
+            let rb5 = refcpu::row_bytes(refcpu::Q5_K, 512).unwrap() as usize; // 352
+            let rb8 = refcpu::row_bytes(refcpu::Q8_0, 512).unwrap() as usize; // 544
+            let rows = 2048usize;
+            let n_routed = 8usize;
+            let set_rows = n_routed * rows + rows;
+            let set_bytes = n_routed * rows * rb5 + rows * rb8;
+            let mode5 = gemv_mode_of(refcpu::Q5_K).unwrap();
+            let mode8 = gemv_mode_of(refcpu::Q8_0).unwrap();
+            let pool = make_matrix(refcpu::Q5_K, n_routed * rows * 24, 512, &mut seed);
+            let pool = Buffer::upload(&pool).unwrap();
+            let shd = Buffer::upload(&make_matrix(refcpu::Q8_0, rows, 512, &mut seed)).unwrap();
+            let xs: Vec<Buffer> = (0..n_routed + 1)
+                .map(|_| Buffer::upload(&f32s_to_bytes(&random_f32s(512, &mut seed))).unwrap())
+                .collect();
+            let y = Buffer::alloc(set_rows * 4).unwrap();
+            let mut descs = Vec::new();
+            let mut cums = Vec::new();
+            for p in 0..24 {
+                let base = unsafe { (pool.ptr() as *mut u8).add(p * n_routed * rows * rb5) };
+                let mut db: Vec<GemvMultiDesc> = Vec::new();
+                let mut cum: Vec<i32> = vec![0];
+                for gi in 0..n_routed {
+                    let w = unsafe { (base as *const c_void).add(gi * rows * rb5) };
+                    db.push(GemvMultiDesc {
+                        w,
+                        x: xs[gi].ptr().cast::<f32>(),
+                        y: unsafe { (y.ptr() as *mut f32).add(cum[cum.len() - 1] as usize) },
+                        row_bytes: rb5 as i64,
+                        rows: rows as i32,
+                        cols: 512,
+                        mode: mode5,
+                        n_blocks: 2,
+                    });
+                    cum.push(cum[cum.len() - 1] + rows as i32);
+                }
+                db.push(GemvMultiDesc {
+                    w: shd.ptr(),
+                    x: xs[n_routed].ptr().cast::<f32>(),
+                    y: unsafe { (y.ptr() as *mut f32).add(cum[cum.len() - 1] as usize) },
+                    row_bytes: rb8 as i64,
+                    rows: rows as i32,
+                    cols: 512,
+                    mode: mode8,
+                    n_blocks: 0,
+                });
+                cum.push(cum[cum.len() - 1] + rows as i32);
+                descs.push(Buffer::upload(&unsafe {
+                    std::slice::from_raw_parts(db.as_ptr() as *const u8, db.len() * 48)
+                })
+                .unwrap());
+                cums.push(Buffer::upload(&cum.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).unwrap());
+            }
+            let launch = |p: usize| unsafe {
+                gemv_multi(
+                    descs[p].ptr() as *const GemvMultiDesc,
+                    cums[p].ptr() as *const i32,
+                    9,
+                    set_rows,
+                )
+                .unwrap()
+            };
+            let d = timed(&launch, set_bytes, 384, 24);
+            eprintln!("dn replica 8 Q5_K + 1 Q8_0 (in-seq 96 GB/s): cold {d:.1} GB/s");
+        }
     }
 
     #[test]
@@ -4333,6 +5004,133 @@ mod tests {
             }
         }
         eprintln!("moe_router: bit-exact vs host (ids, weights, cums, {n_desc} descs)");
+    }
+
+    /// T-033 diagnosis: time `moe_router_kernel` standalone (deep queue,
+    /// back-to-back launches, event pairs) and bisect its serial sections via
+    /// the runtime knobs: `e` scales the shared-gate left fold (2048 adds),
+    /// `n_used` the top-k slot loop, `n_expert` the softmax sum. If the
+    /// isolated "real" config matches the in-sequence ~34 us, the kernel
+    /// itself is slow; if it is far lower, the in-context span is dominated
+    /// by launch/queue overhead and the fix is elsewhere.
+    #[test]
+    #[ignore]
+    fn moe_router_kernel_iso_timing() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let ff = 512usize;
+
+        let mut seed = 0x4a2bu64;
+        let logits = random_f32s(256, &mut seed);
+        let x = random_f32s(2048, &mut seed);
+        let shexp_gate = random_f32s(2048, &mut seed);
+
+        let lb = Buffer::upload(&f32s_to_bytes(&logits)).unwrap();
+        let xb = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let gb = Buffer::upload(&f32s_to_bytes(&shexp_gate)).unwrap();
+        // Weight stand-ins: the kernel only does pointer arithmetic on them.
+        let wgate = Buffer::alloc(64).unwrap();
+        let wup = Buffer::alloc(64).unwrap();
+        let wdown = Buffer::alloc(64).unwrap();
+        let wshg = Buffer::alloc(64).unwrap();
+        let wshu = Buffer::alloc(64).unwrap();
+        let wshd = Buffer::alloc(64).unwrap();
+        let guyb = Buffer::alloc(18 * ff * 4).unwrap();
+        let dnyb = Buffer::alloc(9 * 2048 * 4).unwrap();
+        let actb = Buffer::alloc(8 * ff * 4).unwrap();
+        let idsb = Buffer::alloc(8 * 4).unwrap();
+        let wgtb = Buffer::alloc(9 * 4).unwrap();
+        let descsb = Buffer::alloc(27 * std::mem::size_of::<GemvMultiDesc>()).unwrap();
+        let gucumb = Buffer::alloc(19 * 4).unwrap();
+        let dncumb = Buffer::alloc(10 * 4).unwrap();
+
+        let rb_ge = refcpu::row_bytes(refcpu::Q4_K, 2048).unwrap();
+        let rb_de = refcpu::row_bytes(refcpu::Q5_K, ff).unwrap();
+        let rb_shg = refcpu::row_bytes(refcpu::Q8_0, 2048).unwrap();
+        let rb_shd = refcpu::row_bytes(refcpu::Q8_0, ff).unwrap();
+
+        let measure = |name: &str, n_expert: usize, n_used: usize, e: usize| {
+            let iters = 2000usize;
+            // Warmup.
+            for _ in 0..10 {
+                unsafe {
+                    moe_router(
+                        lb.ptr().cast(), xb.ptr().cast(), gb.ptr().cast(),
+                        wgate.ptr(), wup.ptr(), wdown.ptr(), wshg.ptr(), wshu.ptr(), wshd.ptr(),
+                        guyb.ptr().cast(), dnyb.ptr().cast(), actb.ptr().cast(),
+                        idsb.ptr().cast(), wgtb.ptr().cast(), descsb.ptr().cast(),
+                        gucumb.ptr().cast(), dncumb.ptr().cast(),
+                        n_expert, n_used, ff, e,
+                        rb_ge, rb_de, rb_shg, rb_shd,
+                        5, 8, 8, 2, 4,
+                    ).unwrap();
+                }
+            }
+            Device::synchronize().unwrap();
+            let starts: Vec<Event> = (0..iters).map(|_| Event::new().unwrap()).collect();
+            let ends: Vec<Event> = (0..iters).map(|_| Event::new().unwrap()).collect();
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                starts[i].record().unwrap();
+                unsafe {
+                    moe_router(
+                        lb.ptr().cast(), xb.ptr().cast(), gb.ptr().cast(),
+                        wgate.ptr(), wup.ptr(), wdown.ptr(), wshg.ptr(), wshu.ptr(), wshd.ptr(),
+                        guyb.ptr().cast(), dnyb.ptr().cast(), actb.ptr().cast(),
+                        idsb.ptr().cast(), wgtb.ptr().cast(), descsb.ptr().cast(),
+                        gucumb.ptr().cast(), dncumb.ptr().cast(),
+                        n_expert, n_used, ff, e,
+                        rb_ge, rb_de, rb_shg, rb_shd,
+                        5, 8, 8, 2, 4,
+                    ).unwrap();
+                }
+                ends[i].record().unwrap();
+            }
+            Device::synchronize().unwrap();
+            let wall = t0.elapsed().as_secs_f64();
+            let mut el: Vec<f32> = (0..iters)
+                .map(|i| ends[i].elapsed_ms_since(&starts[i]).unwrap())
+                .collect();
+            el.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mean = el.iter().sum::<f32>() / iters as f32;
+            eprintln!(
+                "  {name:<28} mean={mean:>6.1} us  p50={:.1}  p90={:.1}  max={:.1}  wall/launch={:.1} us",
+                el[el.len() / 2] * 1e3,
+                el[(el.len() as f32 * 0.9) as usize] * 1e3,
+                el[el.len() - 1] * 1e3,
+                wall * 1e6 / iters as f64,
+            );
+        };
+
+        eprintln!("moe_router_kernel isolated (grid 1 x block 256):");
+        measure("real (256,8,ff512,e2048)", 256, 8, 2048);
+        measure("e=256 (fold 256 adds)", 256, 8, 256);
+        measure("e=64  (fold 64 adds)", 256, 8, 64);
+        measure("e=1   (fold ~none)", 256, 8, 1);
+        measure("used=1 (topk 1 slot)", 256, 1, 2048);
+        measure("nexp=16 (sum 16 adds)", 16, 8, 2048);
+        measure("min (1,1,e1)", 1, 1, 1);
+
+        // Calibration floor: a trivial 1-thread kernel launch through the same
+        // event-pair path (launch overhead in a deep queue).
+        let outb = Buffer::alloc(4).unwrap();
+        let iters = 2000usize;
+        for _ in 0..10 {
+            unsafe { dev_expf(xb.ptr().cast(), outb.ptr().cast(), 1) }.unwrap();
+        }
+        Device::synchronize().unwrap();
+        let starts: Vec<Event> = (0..iters).map(|_| Event::new().unwrap()).collect();
+        let ends: Vec<Event> = (0..iters).map(|_| Event::new().unwrap()).collect();
+        for i in 0..iters {
+            starts[i].record().unwrap();
+            unsafe { dev_expf(xb.ptr().cast(), outb.ptr().cast(), 1) }.unwrap();
+            ends[i].record().unwrap();
+        }
+        Device::synchronize().unwrap();
+        let el: Vec<f32> = (0..iters)
+            .map(|i| ends[i].elapsed_ms_since(&starts[i]).unwrap())
+            .collect();
+        let mean = el.iter().sum::<f32>() / iters as f32;
+        eprintln!("  {:<28} mean={:.1} us  (1-thread dev_expf floor)", "floor (dev_expf n=1)", mean * 1e3);
     }
 
     fn bytes_to_i32s(b: &[u8], n: usize) -> Vec<i32> {

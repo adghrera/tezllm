@@ -192,7 +192,11 @@ pub fn profile_report() -> String {
 /// CPU (`refcpu`) path bit-identical to before.
 pub struct GpuTensor {
     /// Quantized weights, `rows*cols` in on-disk layout (device memory).
+    /// When `row_pitch > 0` the rows were repacked at that byte stride
+    /// (T-033 padded upload) instead of the native `refcpu::row_bytes`.
     pub w: Buffer,
+    /// T-033: on-device row stride in bytes; 0 = native layout.
+    pub row_pitch: usize,
     /// Scratch input vector, `cols` floats.
     pub x: Buffer,
     /// Scratch output vector, `rows` floats.
@@ -233,6 +237,13 @@ pub(crate) fn gemm_fast_enabled(dtype: i32, cols: usize) -> bool {
     std::env::var("TEZLLM_QWEN4_GEMM_FAST").is_ok()
         && matches!(dtype, 12 | 14)
         && cols % 256 == 0
+}
+
+/// T-033: repack the F32 MoE router rows at a +512 B pitch to dodge
+/// memory-partition camping (default ON; `TEZLLM_QWEN4_ROUTER_PAD=0`
+/// disables). See [`HostTensor::upload_gpu_padded`].
+pub(crate) fn router_pad_enabled() -> bool {
+    std::env::var("TEZLLM_QWEN4_ROUTER_PAD").map(|v| v != "0").unwrap_or(true)
 }
 
 /// A 2-D weight tensor resident in host memory, kept in its on-disk
@@ -332,13 +343,22 @@ impl HostTensor {
 
     fn gpu_gemv_inner(&self, g: &GpuTensor, r0: usize, r1: usize, x: &[f32]) -> Vec<f32> {
         let rows = r1 - r0;
-        let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
+        let stride = self.dev_row_stride(g);
         // Stage through pinned memory: memcpy host->pinned, then a direct DMA
         // copy. Pageable hipMemcpy pays a driver staging copy per call.
         g.x_pin.borrow_mut().store(&f32_slice_to_bytes(x)).expect("gpu gemv: stage x");
         g.x.copy_from_pinned(&g.x_pin.borrow(), x.len() * 4).expect("gpu gemv: upload x");
-        let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * rb) } as *const c_void;
-        if gemm_fast_enabled(self.dtype, self.cols) {
+        let w_base = unsafe { (g.w.ptr() as *mut u8).add(r0 * stride) } as *const c_void;
+        if g.row_pitch > 0 {
+            // T-033 padded-pitch tensor (router): pitch-aware GEMV.
+            unsafe {
+                tezllm_hip::gemv_pitch(
+                    w_base, self.dtype, rows, self.cols,
+                    g.x.ptr().cast::<f32>(), g.y.ptr().cast::<f32>(), stride,
+                )
+            }
+            .expect("gpu gemv: launch (padded)");
+        } else if gemm_fast_enabled(self.dtype, self.cols) {
             // Fast sudot4 path (T-021) via the B=1 GEMM kernel; fall back
             // to the plain GEMV on any error.
             let fast = unsafe {
@@ -377,6 +397,24 @@ impl HostTensor {
         let g = self.gpu.as_ref().ok_or_else(|| {
             CoreError::Config("gemv_from_device: tensor has no device backing".into())
         })?;
+        if g.row_pitch > 0 {
+            // T-033 padded-pitch tensor (router): pitch-aware GEMV.
+            unsafe {
+                tezllm_hip::gemv_pitch(
+                    g.w.ptr(),
+                    self.dtype,
+                    self.rows,
+                    self.cols,
+                    x_dev,
+                    g.y.ptr().cast::<f32>(),
+                    g.row_pitch,
+                )
+            }
+            .expect("gpu gemv_from_device: launch (padded)");
+            g.y.download_to_pinned(&mut g.y_pin.borrow_mut(), self.rows * 4)
+                .expect("gpu gemv_from_device: download y");
+            return Ok(bytes_to_f32_slice(&g.y_pin.borrow().take(self.rows * 4)));
+        }
         let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
         if gemm_fast_enabled(self.dtype, self.cols) {
             // Fast sudot4 path (T-021) via the B=1 GEMM kernel; fall back
@@ -435,6 +473,17 @@ impl HostTensor {
             CoreError::Config("gemv_dev_to_dev: tensor has no device backing".into())
         })?;
         let rows = self.rows;
+        if g.row_pitch > 0 {
+            // T-033 padded-pitch tensor (router): pitch-aware GEMV. The
+            // gemm_fast path does not take a pitch; F32 is never fast-
+            // eligible anyway, so this is the only branch that matters.
+            return unsafe {
+                tezllm_hip::gemv_pitch(
+                    g.w.ptr(), self.dtype, rows, self.cols, x_dev, y_dev, g.row_pitch,
+                )
+            }
+            .map_err(CoreError::Hip);
+        }
         if gemm_fast_enabled(self.dtype, self.cols) {
             // Fast sudot4 path (T-021) via the B=1 GEMM kernel; fall back
             // to the plain GEMV on any error.
@@ -463,19 +512,58 @@ impl HostTensor {
     /// input/output buffers. After this, [`Self::gemv`] / [`Self::gemv_rows`]
     /// run the HIP GEMV kernels instead of the CPU path.
     pub fn upload_gpu(&mut self) -> Result<()> {
-        let w = Buffer::upload(&self.bytes)?;
-        let x = Buffer::alloc(self.cols * 4)?;
-        let y = Buffer::alloc(self.rows * 4)?;
-        let x_pin = RefCell::new(tezllm_hip::Pinned::alloc(self.cols * 4)?);
-        let y_pin = RefCell::new(tezllm_hip::Pinned::alloc(self.rows * 4)?);
-        let xb = Buffer::alloc(MAX_GEMM_TOKENS * self.cols * 4)?;
-        let yb = Buffer::alloc(MAX_GEMM_TOKENS * self.rows * 4)?;
-        let xb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * self.cols * 4)?);
-        let yb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * self.rows * 4)?);
-        let qx = Buffer::alloc(MAX_GEMM_TOKENS * self.cols)?;
-        let qxs = Buffer::alloc(MAX_GEMM_TOKENS * self.cols / 32 * 4)?;
-        self.gpu = Some(GpuTensor { w, x, y, x_pin, y_pin, xb, yb, xb_pin, yb_pin, qx, qxs });
+        let g = Self::gpu_tensor_from(&self.bytes, self.rows, self.cols, 0)?;
+        self.gpu = Some(g);
         Ok(())
+    }
+
+    /// T-033: upload with a padded device row pitch (`row_pitch` >= native
+    /// `row_bytes`). Row `r` is copied to `dst[r*row_pitch .. r*row_pitch +
+    /// rb]`; gap bytes are zero. Device-side GEMV entry points then address
+    /// rows at the padded pitch; values and reduction order are unchanged,
+    /// so outputs are bit-identical to [`Self::upload_gpu`]. Used for the F32
+    /// MoE router, whose native 8192 B rows land exactly on memory-partition
+    /// boundaries (cold-pool 81 GB/s vs ~160 GB/s with a +512 B pitch).
+    pub fn upload_gpu_padded(&mut self, row_pitch: usize) -> Result<()> {
+        let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
+        if row_pitch < rb {
+            return Err(CoreError::Config(format!(
+                "upload_gpu_padded: pitch {row_pitch} < row_bytes {rb}"
+            )));
+        }
+        let mut bytes = vec![0u8; self.rows * row_pitch];
+        for r in 0..self.rows {
+            bytes[r * row_pitch..r * row_pitch + rb]
+                .copy_from_slice(&self.bytes[r * rb..(r + 1) * rb]);
+        }
+        let g = Self::gpu_tensor_from(&bytes, self.rows, self.cols, row_pitch)?;
+        self.gpu = Some(g);
+        Ok(())
+    }
+
+    fn gpu_tensor_from(bytes: &[u8], rows: usize, cols: usize, row_pitch: usize) -> Result<GpuTensor> {
+        let w = Buffer::upload(bytes)?;
+        let x = Buffer::alloc(cols * 4)?;
+        let y = Buffer::alloc(rows * 4)?;
+        let x_pin = RefCell::new(tezllm_hip::Pinned::alloc(cols * 4)?);
+        let y_pin = RefCell::new(tezllm_hip::Pinned::alloc(rows * 4)?);
+        let xb = Buffer::alloc(MAX_GEMM_TOKENS * cols * 4)?;
+        let yb = Buffer::alloc(MAX_GEMM_TOKENS * rows * 4)?;
+        let xb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * cols * 4)?);
+        let yb_pin = RefCell::new(tezllm_hip::Pinned::alloc(MAX_GEMM_TOKENS * rows * 4)?);
+        let qx = Buffer::alloc(MAX_GEMM_TOKENS * cols)?;
+        let qxs = Buffer::alloc(MAX_GEMM_TOKENS * cols / 32 * 4)?;
+        Ok(GpuTensor { w, row_pitch, x, y, x_pin, y_pin, xb, yb, xb_pin, yb_pin, qx, qxs })
+    }
+
+    /// Device row stride for `g`: the padded pitch when uploaded padded
+    /// (T-033), else the native `row_bytes`.
+    fn dev_row_stride(&self, g: &GpuTensor) -> usize {
+        if g.row_pitch > 0 {
+            g.row_pitch
+        } else {
+            refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes")
+        }
     }
 
     /// GEMM over rows `[r0, r1)` with one input per token: returns
@@ -490,6 +578,16 @@ impl HostTensor {
         let rows = r1 - r0;
         let n = xs.len();
         assert!((1..=MAX_GEMM_TOKENS).contains(&n), "gemm_rows: {n} tokens");
+        if g.row_pitch > 0 {
+            // T-033 padded-pitch tensor (router): no batched padded GEMM —
+            // one pitch-aware GEMV per token. Only the host-prefill fallback
+            // (TEZLLM_DEV_RES=0) reaches this with the router.
+            let mut out = Vec::with_capacity(n);
+            for x in xs.iter() {
+                out.push(self.gpu_gemv_inner(g, r0, r1, x));
+            }
+            return Ok(out);
+        }
         let padded = n.next_power_of_two();
         let rb = refcpu::row_bytes(self.dtype, self.cols).expect("row_bytes");
         let mut flat: Vec<f32> = Vec::with_capacity(padded * self.cols);
@@ -695,7 +793,18 @@ impl Q4Layer {
         self.hc_attn_down_inject.upload_gpu()?;
         self.hc_ffn_up.upload_gpu()?;
         self.hc_ffn_down_inject.upload_gpu()?;
-        self.ffn_gate_inp.upload_gpu()?;
+        if router_pad_enabled()
+            && self.ffn_gate_inp.dtype == refcpu::F32
+            && self.ffn_gate_inp.cols * 4 == 8192
+        {
+            // T-033: the F32 router rows are exactly 8192 B — a multiple of
+            // every memory-partition size — so all 256 rows camp on the same
+            // partitions (cold-pool 81 GB/s). Repack at a +512 B pitch
+            // (gufo: +97% on 8 KiB rows). Bit-identical outputs.
+            self.ffn_gate_inp.upload_gpu_padded(8704)?;
+        } else {
+            self.ffn_gate_inp.upload_gpu()?;
+        }
         self.ffn_gate_exps.upload_gpu()?;
         self.ffn_up_exps.upload_gpu()?;
         self.ffn_down_exps.upload_gpu()?;
@@ -1493,6 +1602,7 @@ mod tests {
             let mut gpu_t = HostTensor { bytes, dtype: 0, rows, cols, gpu: None };
             gpu_t.gpu = Some(GpuTensor {
                 w: Buffer::upload(&gpu_t.bytes).unwrap(),
+                row_pitch: 0, // native layout (no T-033 padding in this test)
                 x: Buffer::alloc(cols * 4).unwrap(),
                 y: Buffer::alloc(rows * 4).unwrap(),
                 x_pin: RefCell::new(tezllm_hip::Pinned::alloc(cols * 4).unwrap()),
