@@ -2697,11 +2697,11 @@ __global__ void attn_partial_kernel_fp16(const float* __restrict__ q,
                                          float* __restrict__ ml,
                                          int n_heads_q, int n_heads_kv,
                                          int head_dim, const int* pos_ptr, float scale,
-                                          long long kv_row_stride) {
-    // Fixed 32 tiles: chunk derives from pos so one HIP graph serves
-    // every position (chunk <= 256 for ctx <= 8192).
+                                          long long kv_row_stride, int n_tiles) {
+    // chunk derives from pos so any tile count covers the live span
+    // (n_tiles*chunk >= pos+1); the host picks n_tiles for occupancy,
+    // and a captured HIP graph stays correct at any position.
     int pos = *pos_ptr;
-    int n_tiles = 32;
     int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
     int lane = threadIdx.x;
     int tile = blockIdx.x % n_tiles;
@@ -2890,10 +2890,11 @@ __global__ void attn_partial_kernel(const float* __restrict__ q,
                                     float* __restrict__ ml,
                                     int n_heads_q, int n_heads_kv,
                                     int head_dim, const int* pos_ptr, float scale,
-                                     long long kv_row_stride) {
-    // Fixed 32 tiles (see attn_partial_kernel_fp16).
+                                     long long kv_row_stride, int n_tiles) {
+    // chunk derives from pos so any tile count covers the live span
+    // (n_tiles*chunk >= pos+1); the host picks n_tiles for occupancy,
+    // and a captured HIP graph stays correct at any position.
     int pos = *pos_ptr;
-    int n_tiles = 32;
     int chunk = (pos + 1 + n_tiles - 1) / n_tiles;
     int lane = threadIdx.x;
     int tile = blockIdx.x % n_tiles;
@@ -4214,20 +4215,21 @@ int32_t tezllm_attn(const float* q, const float* k_cache, const float* v_cache,
                     float* out, float* partial, float* ml,
                     int32_t n_heads_q, int32_t n_heads_kv,
                     int32_t head_dim, const int* pos_ptr, float scale,
-                    int64_t kv_row_stride, hipStream_t stream) {
+                    int64_t kv_row_stride, int32_t n_tiles, hipStream_t stream) {
     if (head_dim > 256) {
         dim3 grid((unsigned)n_heads_q), block(256);
         attn_kernel<<<grid, block, 0, stream>>>(q, k_cache, v_cache, out, n_heads_q, n_heads_kv,
                                                  head_dim, pos_ptr, scale, kv_row_stride);
         return launch_ok();
     }
-    attn_partial_kernel<<<dim3((unsigned)n_heads_q * 32u), dim3(32), 0, stream>>>(
+    int32_t nt = n_tiles < 1 ? 1 : (n_tiles > 32 ? 32 : n_tiles);
+    attn_partial_kernel<<<dim3((unsigned)n_heads_q * (unsigned)nt), dim3(32), 0, stream>>>(
         q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos_ptr,
-        scale, kv_row_stride);
+        scale, kv_row_stride, nt);
     int32_t rc = launch_ok();
     if (rc != 0) return rc;
     attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32), 0, stream>>>(
-        partial, ml, out, n_heads_q, head_dim, 32);
+        partial, ml, out, n_heads_q, head_dim, nt);
     return launch_ok();
 }
 
@@ -4235,7 +4237,7 @@ int32_t tezllm_attn_fp16(const float* q, const uint16_t* k_cache,
                          const uint16_t* v_cache, float* out, float* partial,
                          float* ml, int32_t n_heads_q, int32_t n_heads_kv,
                          int32_t head_dim, const int* pos_ptr, float scale,
-                         int64_t kv_row_stride, hipStream_t stream) {
+                         int64_t kv_row_stride, int32_t n_tiles, hipStream_t stream) {
     if (head_dim > 256) {
         dim3 grid((unsigned)n_heads_q), block(256);
         attn_kernel_fp16<<<grid, block, 0, stream>>>(q, k_cache, v_cache, out, n_heads_q,
@@ -4243,13 +4245,14 @@ int32_t tezllm_attn_fp16(const float* q, const uint16_t* k_cache,
                                                      kv_row_stride);
         return launch_ok();
     }
-    attn_partial_kernel_fp16<<<dim3((unsigned)n_heads_q * 32u), dim3(32), 0, stream>>>(
+    int32_t nt = n_tiles < 1 ? 1 : (n_tiles > 32 ? 32 : n_tiles);
+    attn_partial_kernel_fp16<<<dim3((unsigned)n_heads_q * (unsigned)nt), dim3(32), 0, stream>>>(
         q, k_cache, v_cache, partial, ml, n_heads_q, n_heads_kv, head_dim, pos_ptr,
-        scale, kv_row_stride);
+        scale, kv_row_stride, nt);
     int32_t rc = launch_ok();
     if (rc != 0) return rc;
     attn_combine_kernel<<<dim3((unsigned)n_heads_q), dim3(32), 0, stream>>>(
-        partial, ml, out, n_heads_q, head_dim, 32);
+        partial, ml, out, n_heads_q, head_dim, nt);
     return launch_ok();
 }
 

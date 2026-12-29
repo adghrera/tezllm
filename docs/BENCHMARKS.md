@@ -927,3 +927,28 @@ Screened wins every pair; mean ~12 ms/32 tok ~= 0.4-0.5 ms/token
 Earlier scalar-extraction scan measured ~1.6-1.8 ms (load-port bound
 on 389M byte loads) and was NET SLOWER than the full head — the dp4a
 bit-plane form is what makes it pay.
+
+
+## 2026-12-28 — T-031 dynamic split-K attention tiles
+
+The split-K attention grid was fixed at 32 tiles/head even at
+position 40, launching 1024 mostly-idle blocks per layer (~39 us/layer
+at pos 100, ~1.4 ms/token of mostly fixed cost at bench depths).
+`n_tiles` is now a kernel parameter (chunk derives from the
+device-side pos, so any count covers the live span and captured HIP
+graphs stay correct); the host picks `ceil((pos+1)/16)` up to 32.
+Attention per call: pos 32 0.046->0.023 ms, pos 100 0.044->0.028,
+pos 300 0.048->0.036, pos 600/1500/3000/4095 unchanged. Estimated
+-0.7 ms/token in the 64-token decode regime. The changed tile
+partition reorders the combine sum, so near-tie greedy tokens can
+flip (one token in the 96-token probe differs); hip attention tests
+validate against the CPU reference at all tile counts.
+
+Screened-head cost (hip probe, real 151936x2560 lm_head shape, 20
+back-to-back launches): full-head GEMV 1.369 ms vs screened pipeline
+0.815 ms (scan 0.758 + threshold/candidates/exact ~0.06) — a 0.55 ms
+GPU saving plus the smaller D2H (607 KB -> ~50 KB) and host argmax
+(151936 -> ~2k entries). End-to-end A/B at this effect size is
+drift-dominated (within-pair thermal drift ~0.4-0.5 ms/token), so the
+probe numbers are the record. `bench` 32-token decode with
+`--gemv-mmvq --fuse-qk --head-screen`: 56.4 tok/s.

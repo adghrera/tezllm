@@ -694,6 +694,25 @@ Unless told otherwise, work the highest-priority incomplete task first.
   decode: 56.4 with 2warp+mmvq+fuse-qk vs 56.3 mmvq+fuse-qk. The pair
   split does not lift Q4_K gate/up end-to-end; kept behind the flag.
 
+### T-031 · Dynamic split-K attention tiles (gufo "live spans" rule)
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Size the split-K attention grid from the live context instead of
+  a fixed 32 tiles per head; short positions stop launching mostly-idle warps.
+- **Landed 2026-12-28 (-0.7 ms/token at bench depths):** the split-K kernels
+  now take `n_tiles` (chunk still derives from the device-side pos, so ANY
+  tile count covers the live span — a captured HIP graph stays correct at
+  every position, only occupancy changes). `hip::attn` takes a `pos_hint`
+  and picks `ceil((pos+1)/16)` capped at 32. Attention per call (probe,
+  sync-inclusive): pos 32 0.046 -> 0.023 ms, pos 100 0.044 -> 0.028,
+  pos 300 0.048 -> 0.036, pos 600+ unchanged (32 tiles apply anyway).
+  Bit-level note: the tile partition changes the combine's summation
+  order, so near-tie greedy tokens can flip (one token in the 96-token
+  story probe); mathematically identical, validated against the CPU
+  reference across tile counts by the hip attention tests.
+
 ### T-030 · Weight read-ahead on a second stream (gufo-inspired)
 
 - **Priority:** High

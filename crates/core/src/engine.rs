@@ -495,7 +495,7 @@ impl GpuBackend {
     fn step_graph_or_plain(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<()> {
         if !Self::graphs_enabled() || self.graph_failed {
             self.upload_scalars(token, pos)?;
-            return self.step(cfg);
+            return self.step(cfg, pos);
         }
         if let Some(exec) = self.graph_exec {
             self.upload_scalars(token, pos)?;
@@ -509,20 +509,20 @@ impl GpuBackend {
         // SAFETY: prealloc only allocates scratch buffers.
         if unsafe { hip::prealloc(max_cols, c.vocab_size) }.is_err() {
             self.graph_failed = true;
-            return self.step(cfg);
+            return self.step(cfg, pos);
         }
         let stream = match unsafe { hip::stream_create() } {
             Ok(s) => s,
             Err(_) => {
                 self.graph_failed = true;
-                return self.step(cfg);
+                return self.step(cfg, pos);
             }
         };
         hip::set_stream(stream);
         hip::suppress_sync(true);
         let captured = (|| -> Result<u64> {
             unsafe { hip::graph_begin_capture(stream) }.map_err(CoreError::from)?;
-            let r = self.step(cfg);
+            let r = self.step(cfg, pos);
             if let Err(e) = r {
                 let _ = unsafe { hip::graph_end_capture(stream) };
                 return Err(e);
@@ -539,7 +539,7 @@ impl GpuBackend {
             Ok(g) => g,
             Err(_) => {
                 self.graph_failed = true;
-                return self.step(cfg);
+                return self.step(cfg, pos);
             }
         };
         let exec = match unsafe { hip::graph_instantiate(graph) } {
@@ -547,7 +547,7 @@ impl GpuBackend {
             Err(_) => {
                 let _ = unsafe { hip::graph_destroy(graph) };
                 self.graph_failed = true;
-                return self.step(cfg);
+                return self.step(cfg, pos);
             }
         };
         let _ = unsafe { hip::graph_destroy(graph) };
@@ -567,7 +567,7 @@ impl GpuBackend {
     /// into the cache. The caller uploads the scalars (see
     /// `step_graph_or_plain`); this split is what makes the step
     /// capturable into a HIP graph.
-    fn step(&mut self, cfg: &Qwen3Config) -> Result<()> {
+    fn step(&mut self, cfg: &Qwen3Config, pos: usize) -> Result<()> {
         let c = cfg;
         let (n_embd, n_head, n_kv, head_dim, n_ffn) =
             (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ffn);
@@ -659,7 +659,7 @@ impl GpuBackend {
                         hip::attn_fp16(
                             q, k_base, v_base, fp(&self.attn_out),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     } else {
                         let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
@@ -671,7 +671,7 @@ impl GpuBackend {
                         hip::attn(
                             q, k_base, v_base, fp(&self.attn_out),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     }
                 } else {
@@ -697,7 +697,7 @@ impl GpuBackend {
                         hip::attn_fp16(
                             q, k_base, v_base, fp(&self.attn_out),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     } else {
                         let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
@@ -707,7 +707,7 @@ impl GpuBackend {
                         hip::attn(
                             q, k_base, v_base, fp(&self.attn_out),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     }
                 }
@@ -845,7 +845,7 @@ impl GpuBackend {
                         hip::attn_fp16(
                             qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     } else {
                         let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
@@ -854,7 +854,7 @@ impl GpuBackend {
                         hip::attn(
                             qr, k_base, v_base, fp(&self.attn_out_b).add(t * qdim),
                             fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride,
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     }
                 }
@@ -1096,7 +1096,7 @@ impl Backend for GpuBackend {
             return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
         }
         self.upload_scalars(token, pos)?;
-        self.step(cfg)?;
+        self.step(cfg, pos)?;
         Device::synchronize()?;
         let bytes = self.x.download()?;
         Ok(bytes_to_f32s(&bytes))

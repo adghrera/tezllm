@@ -388,14 +388,14 @@ extern "C" {
         q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
         partial: *mut f32, ml: *mut f32,
         n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos_ptr: *const i32, scale: f32,
-        kv_row_stride: i64, stream: *mut c_void,
+        kv_row_stride: i64, n_tiles: i32, stream: *mut c_void,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn tezllm_attn_fp16(
         q: *const f32, k_cache: *const u16, v_cache: *const u16, out: *mut f32,
         partial: *mut f32, ml: *mut f32,
         n_heads_q: i32, n_heads_kv: i32, head_dim: i32, pos_ptr: *const i32, scale: f32,
-        kv_row_stride: i64, stream: *mut c_void,
+        kv_row_stride: i64, n_tiles: i32, stream: *mut c_void,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn tezllm_ssm_step(
@@ -1132,13 +1132,23 @@ pub unsafe fn attn(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *mut f32,
     partial: *mut f32, ml: *mut f32,
     n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos_ptr: *const i32, scale: f32,
-    kv_row_stride: usize,
+    kv_row_stride: usize, pos_hint: usize,
 ) -> Result<()> {
     finish(tezllm_attn(
         q, k_cache, v_cache, out, partial, ml,
         n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos_ptr, scale,
-        kv_row_stride as i64, current_stream(),
+        kv_row_stride as i64, attn_tiles(pos_hint), current_stream(),
     ))
+}
+
+/// Split-K attention tile count for position `pos` (T-031): enough tiles
+/// to keep ~16 live positions per tile, capped at MAX_ATTN_SPLITS. Any
+/// count is correct (the kernel derives `chunk` from the device-side pos
+/// so the launched tiles always cover the live span); this only tunes
+/// occupancy, so short contexts stop launching 32 nearly-idle tiles per
+/// head.
+fn attn_tiles(pos: usize) -> i32 {
+    (((pos + 1) + 15) / 16).clamp(1, MAX_ATTN_SPLITS as usize) as i32
 }
 
 /// Like [`attn`], but K/V are read from an fp16 cache (converted to fp32
@@ -1148,12 +1158,12 @@ pub unsafe fn attn_fp16(
     q: *const f32, k_cache: *const u16, v_cache: *const u16, out: *mut f32,
     partial: *mut f32, ml: *mut f32,
     n_heads_q: usize, n_heads_kv: usize, head_dim: usize, pos_ptr: *const i32, scale: f32,
-    kv_row_stride: usize,
+    kv_row_stride: usize, pos_hint: usize,
 ) -> Result<()> {
     finish(tezllm_attn_fp16(
         q, k_cache, v_cache, out, partial, ml,
         n_heads_q as i32, n_heads_kv as i32, head_dim as i32, pos_ptr, scale,
-        kv_row_stride as i64, current_stream(),
+        kv_row_stride as i64, attn_tiles(pos_hint), current_stream(),
     ))
 }
 
@@ -1681,6 +1691,68 @@ mod tests {
             }
         }
         eprintln!("QKV group {:.1} GB/s | preq {:.1} GB/s", run_group(), run_preq());
+    }
+
+    /// T-029 cost breakdown on the real lm_head shape: full-head GEMV vs
+    /// the screened pipeline (prep + scan + threshold + candidates +
+    /// small exact pass), all measured back-to-back with one sync.
+    #[test]
+    #[ignore]
+    fn head_screen_real_shape_cost() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (151936usize, 2560usize);
+        let rb = refcpu::row_bytes(refcpu::Q6_K, cols).unwrap();
+        let mut seed = 0x5C2E_0001_0002_0003_u64;
+        let wbytes = make_matrix(refcpu::Q6_K, rows, cols, &mut seed);
+        let wbuf = Buffer::upload(&wbytes).unwrap();
+        let peak = Buffer::upload(&[0u8; 4]).unwrap();
+        unsafe { hs_range_q6k(wbuf.ptr(), rows, cols, rb, peak.ptr().cast()).unwrap() };
+        Device::synchronize().unwrap();
+        let peak_bits = u32::from_ne_bytes(peak.download().unwrap()[0..4].try_into().unwrap());
+        const STEP: u32 = 1 << 18;
+        let top = peak_bits.div_ceil(STEP) * STEP;
+        assert!(top >= 0x3000_0000 && top >= 255 * STEP);
+        let base = top - 255 * STEP;
+        let sketch = Buffer::upload(&vec![0u8; rows * (cols / 4 + cols / 32)]).unwrap();
+        unsafe { hs_encode_q6k(wbuf.ptr(), rows, cols, rb, base, sketch.ptr()).unwrap() };
+        Device::synchronize().unwrap();
+        // Input + quantization.
+        let x = random_f32s(cols, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let qx = Buffer::alloc(cols).unwrap();
+        let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+        unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols).unwrap() };
+        let u = Buffer::alloc(rows * 4).unwrap();
+        let best = Buffer::alloc(rows.div_ceil(16) * 8).unwrap();
+        let prep = Buffer::alloc(3 * (cols / 32) * 4).unwrap();
+        let scalars = Buffer::upload(&vec![0u8; 16]).unwrap();
+        let list = Buffer::alloc(4096 * 4).unwrap();
+        let out_rows = Buffer::alloc(4097 * 4).unwrap();
+        let out_vals = Buffer::alloc(4097 * 4).unwrap();
+        let n_best = rows.div_ceil(16);
+        let time = |label: &str, f: &dyn Fn()| {
+            for _ in 0..3 { f(); }
+            Device::synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 { f(); }
+            Device::synchronize().unwrap();
+            eprintln!("[hs-cost] {label}: {:.3} ms", t0.elapsed().as_secs_f64() * 1e3 / 20.0);
+        };
+        let y = Buffer::alloc(rows * 4).unwrap();
+        time("full head gemv_mmvq_preq", &|| unsafe {
+            gemv_mmvq_preq(wbuf.ptr(), refcpu::Q6_K, rows, cols, qx.ptr().cast(), xs.ptr().cast(), y.ptr().cast()).unwrap();
+        });
+        time("screened pipeline", &|| unsafe {
+            hs_prep(qx.ptr().cast(), xs.ptr().cast(), prep.ptr().cast(), cols).unwrap();
+            hs_scan(sketch.ptr(), base, qx.ptr().cast(), prep.ptr().cast(), u.ptr().cast(), best.ptr().cast::<u64>(), rows, cols).unwrap();
+            hs_clear(scalars.ptr().cast()).unwrap();
+            hs_threshold(best.ptr().cast::<u64>(), n_best, wbuf.ptr(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, scalars.ptr().cast()).unwrap();
+            hs_candidates(u.ptr().cast(), scalars.ptr().cast(), rows, list.ptr().cast(), 4096).unwrap();
+            hs_exact(wbuf.ptr(), list.ptr().cast::<std::ffi::c_int>(), scalars.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, 2048, out_rows.ptr().cast(), out_vals.ptr().cast()).unwrap();
+        });
+        time("scan only", &|| unsafe {
+            hs_scan(sketch.ptr(), base, qx.ptr().cast(), prep.ptr().cast(), u.ptr().cast(), best.ptr().cast::<u64>(), rows, cols).unwrap();
+        });
     }
 
     /// T-029: the screened greedy head must return the full-head argmax.
@@ -3440,7 +3512,7 @@ mod tests {
             attn(
                 qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
                 pbuf.ptr().cast(), mbuf.ptr().cast(),
-                nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
+                nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd, seq - 1,
             )
         }
         .unwrap();
@@ -3499,7 +3571,7 @@ mod tests {
             attn(
                 qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
                 pbuf.ptr().cast(), mbuf.ptr().cast(),
-                nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
+                nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd, seq - 1,
             )
         }
         .unwrap();
@@ -3560,7 +3632,7 @@ mod tests {
                 attn(
                     qbuf.ptr().cast(), kbuf.ptr().cast(), vbuf.ptr().cast(), obuf.ptr().cast(),
                     pbuf.ptr().cast(), mbuf.ptr().cast(),
-                    nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
+                    nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd, seq - 1,
                 )
             }
             .unwrap();
@@ -3831,7 +3903,7 @@ mod tests {
                     attn(
                         qbuf.ptr().cast(), kbufs[i].ptr().cast(), vbufs[i].ptr().cast(),
                         obuf.ptr().cast(), pbuf.ptr().cast(), mbuf.ptr().cast(),
-                        nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
+                        nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd, pos,
                     )
                 }
                 .unwrap();
@@ -3844,7 +3916,7 @@ mod tests {
                     attn(
                         qbuf.ptr().cast(), kbufs[i].ptr().cast(), vbufs[i].ptr().cast(),
                         obuf.ptr().cast(), pbuf.ptr().cast(), mbuf.ptr().cast(),
-                        nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd,
+                        nq, nkv, hd, posb.ptr().cast(), scale, nkv * hd, pos,
                     )
                 }
                 .unwrap();
