@@ -879,3 +879,70 @@ Unless told otherwise, work the highest-priority incomplete task first.
   x once, then loops over rows) landed behind `TEZLLM_PERSISTENT=1`.
   Decode 47.9 vs ~55 tok/s (flag off) — staging amortization was not
   the bottleneck. Full cooperative layer kernel remains open.
+
+### T-035 · Fuse the Qwen4 hyper-connection chain (fewer launches, better HC GEMVs)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-29
+- **Summary:** Collapse the per-block HC chain (rmsnorm → down GEMV → lo/inject →
+  up GEMV → gated mean, ×81 mixers/token) into as few launches as the dataflow
+  allows and/or make the HC GEMVs efficient at their real shapes; target hc phase
+  4.83 → ≤ 2.5 ms/tok → Qwen4 bench ≥ 44.5 best (stretch 46+).
+- **Description:** The HC phase is ~4.83 ms/token across ~162 tiny GEMV launches
+  (81 hc_up + 81 hc_down: 80 trunk mixers — 2 per block × 40 blocks — plus the head
+  mixer) plus their surrounding small kernels (rmsnorm/inject/gated_mean/combine).
+  Shapes: down_inject Q8_0 [260, 8192] (2.26 MB), up Q8_0 [8192, 256] (2.23 MB) ⇒
+  ~364 MB of HC weights/token (~1.5 ms at the 240 GB/s roofline, so the GEMVs run
+  ~2.5x below roofline and the launch gaps add ~0.3-0.8 ms). gufo (same hardware)
+  runs a one-launch 4×2048 HC mixer inside a captured graph and reports fused
+  multi-phase single-grid mixers worth +3.6-4.6%. Dependencies are sacred: res_hc
+  updates, inject/mixed ordering and hc_combine placement (T-032) must not change —
+  only how the work is launched. Numerics: reduction order may change (T-019/T-033
+  precedent) BUT greedy output must be byte-identical on the captured reference set
+  with screening ON and OFF; any divergence = investigate, report margins, do not
+  ship silently. Dequant stays exact vs refcpu.
+- **Feature flag:** `TEZLLM_QWEN4_HC_FUSED` env var following the T-032/T-034
+  pattern; default ON if all acceptance criteria pass cleanly, kill switch preserved.
+- **Acceptance:** greedy byte-identical on the captured reference set (screening ON
+  and OFF); Qwen3 untouched ("Paris." + bench 59.0-61.5 best); `cargo test
+  --workspace` + `tezllm-hip -- --ignored` green; new fused kernels GPU-tested vs
+  the existing per-launch path on real Qwen4 shapes; Qwen4 bench ≥ 44.5 best with
+  `TEZLLM_PHASES=1` hc-phase before/after; launch-count evidence (before/after,
+  diagnostics removed before commit).
+- **Progress (2026-12-29) — PARTIAL, left open:** the fusion half is done and
+  fully validated; the perf bar is not met, so the flag ships opt-in
+  (`TEZLLM_QWEN4_HC_FUSED=1`; default stays the per-launch chain per the
+  default-ON rule above). Built: `hc_mix_fused_kernel` — one launch per mixer
+  (485 → 81 launches/token, captured via a temporary kernel-side counter test
+  that asserted 80×6+5 vs 81 and was removed before commit), 4 work-stealing
+  phases in one 160×256 grid (gufo counter idiom, no co-residency needed),
+  every phase repeating its replaced kernel verbatim. Tuning: publishing phase
+  completion once per block instead of per tile (the barrier consumes the
+  running total; release timing is set by the last tile either way) cut the
+  fused kernel 60.5 → 55.6 µs/mixer (p50 55.3, n=1296). Validated: greedy
+  byte-identical on all 8 captured refs (screening ON+OFF × fused/kill-switch);
+  `hc_mix_fused_bit_exact_vs_per_launch` on real shapes (trunk 260×8192 inject
+  + head 256×8192 no-inject, launched twice on one ctl buffer); workspace +
+  `tezllm-hip --ignored` green; Qwen3 untouched ("Paris."; 60.4 best
+  mid-session in the 59.0-61.5 band, and a same-window old-vs-new A/B is
+  identical — HEAD 58.1/57.5 vs T-035 57.7/57.7 best — so the final-binary
+  window's 57.5-58.6 reads are machine drift, not the change). Final
+  stripped binary revalidated: workspace + ignored suite + greedy ×8 refs
+  in all three flag modes (fused/default/kill-switch) all green. Measured
+  (clean window, flash_serve absent): stats-harness token wall 26.90 vs 27.71
+  ms/tok per-launch (−2.9%, alternating F/P/F/P, reproducible); hc phase
+  5.04 ms/tok instrumented (fused 4.50 + combine 0.54) vs the ≤2.5 target;
+  64-tok bench parity-within-noise (balanced 8-run A/B means 40.7 vs 40.75;
+  session drift on identical code is ±3-6%, today's best 42.3 per-launch /
+  41.9 fused vs the 44.5 target — see docs/BENCHMARKS.md "T-035 (partial)").
+  Why the bar misses: the HC GEMVs themselves run ~90 GB/s (4.5 MB/mixer in
+  55.6 µs) — latency-bound at their shapes, consistent with T-033's cold-
+  ceiling finding — and fusion removes the launch floor/gaps (~0.8-1.2
+  ms/tok at harness level) but not GEMV time; the CLI decode path's pipelining
+  already hides most of the per-launch gap, so the −2.9% harness win does not
+  fully transfer to the bench. Remaining work (new lever, not launch
+  orchestration): make the HC GEMVs efficient at their real shapes — split
+  count / vector width / occupancy; any split change moves the reduce order,
+  so greedy identity must be re-verified against the same reference set
+  before the default flips.

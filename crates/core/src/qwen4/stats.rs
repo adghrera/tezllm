@@ -37,7 +37,11 @@ pub const S_ATTN_OUT: usize = 13;
 pub const S_HEAD: usize = 14;
 pub const S_PLE: usize = 15;
 pub const S_TOKEN: usize = 16;
-pub const N_SLOTS: usize = 17;
+/// T-035: the single-launch fused HC mixer (rmsnorm+down+up+mean in one
+/// launch). Only recorded when TEZLLM_QWEN4_HC_FUSED is on; when it is, the
+/// hc down/up slots stay empty (the work has no separate launches anymore).
+pub const S_HC_FUSED: usize = 17;
+pub const N_SLOTS: usize = 18;
 
 pub const NAMES: [&str; N_SLOTS] = [
     "moe router_gemv",
@@ -57,11 +61,12 @@ pub const NAMES: [&str; N_SLOTS] = [
     "head output",
     "ple (round trip)",
     "TOKEN step",
+    "hc fused (1 launch)",
 ];
 
 /// Launch sites per decode step (83 hc chains: 41*2 mixers + head; pool
 /// margin on the hc slots since the head mixer adds one).
-const PER_TOKEN: [usize; N_SLOTS] = [41, 41, 41, 41, 41, 41, 30, 30, 30, 88, 88, 82, 11, 11, 1, 1, 1];
+const PER_TOKEN: [usize; N_SLOTS] = [41, 41, 41, 41, 41, 41, 30, 30, 30, 88, 88, 82, 11, 11, 1, 1, 1, 88];
 
 const WARMUP_TOKENS: usize = 4;
 const COLLECT_TOKENS: usize = 16;

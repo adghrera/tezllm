@@ -467,6 +467,17 @@ extern "C" {
         e: i32, hc: i32, inv_hc: f32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn tezllm_hc_mix_fused(
+        x: *const f32, norm_w: *const f32, xn: *mut f32,
+        down_w: *const c_void, down_rows: i32, down_cols: i32, down_splits: i32,
+        lo_inject: *mut f32, inject: *mut f32,
+        n_lo: i32, want_inject: i32,
+        up_w: *const c_void, up_rows: i32, up_cols: i32, inv: f32,
+        gate: *mut f32, mixed: *mut f32,
+        e: i32, hc: i32, eps: f32, inv_hc: f32,
+        ctl: *mut c_void, grid: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     fn tezllm_hc_combine(
         res: *mut f32, block_out: *const f32, inject: *const f32,
         e: i32, hc: i32,
@@ -1145,6 +1156,31 @@ pub unsafe fn hc_gated_mean(
     e: usize, hc: usize, inv_hc: f32,
 ) -> Result<()> {
     finish(tezllm_hc_gated_mean(xn, gate, mixed, e as i32, hc as i32, inv_hc))
+}
+
+/// T-035: the whole hyper-connection mixer in ONE launch — grouped RMSNorm,
+/// down split-K GEMV (+ deterministic reduce + inject split), up silu GEMV
+/// and gated mean. Bit-exact against the six-launch chain it replaces (see
+/// `hc_mix_fused_kernel`); Q8_0 only, shapes guarded by the caller. `ctl` is
+/// a zeroed 32-byte control buffer (reset by the kernel itself for the next
+/// launch); `grid` the block count.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hc_mix_fused(
+    x: *const f32, norm_w: *const f32, xn: *mut f32,
+    down_w: *const c_void, down_rows: usize, down_cols: usize, down_splits: usize,
+    lo_inject: *mut f32, inject: *mut f32,
+    n_lo: usize, want_inject: bool,
+    up_w: *const c_void, up_rows: usize, up_cols: usize, inv: f32,
+    gate: *mut f32, mixed: *mut f32,
+    e: usize, hc: usize, eps: f32, inv_hc: f32,
+    ctl: *mut c_void, grid: usize,
+) -> Result<()> {
+    finish(tezllm_hc_mix_fused(
+        x, norm_w, xn, down_w, down_rows as i32, down_cols as i32,
+        down_splits as i32, lo_inject, inject, n_lo as i32, want_inject as i32,
+        up_w, up_rows as i32, up_cols as i32, inv, gate, mixed,
+        e as i32, hc as i32, eps, inv_hc, ctl, grid as i32,
+    ))
 }
 
 /// T-032: hyper-connection residual combine — `res[c*e + d] += block_out[d] *
@@ -4970,6 +5006,120 @@ mod tests {
         }
         assert_eq!(got2, got, "hc_combine not deterministic across launches");
         eprintln!("hc_combine: bit-exact vs host on {} elements", hc * e);
+    }
+
+    /// T-035: the fused single-launch HC mixer (`hc_mix_fused`) must be
+    /// bit-for-bit identical to the six-launch chain it replaces
+    /// (hc_rmsnorm -> splitk down gemv + reduce -> hc_inject ->
+    /// gemv_q8_0_silu -> hc_gated_mean) on the real Qwen4 shapes: trunk
+    /// down [260, 8192] with inject split, head down [256, 8192] without,
+    /// up [8192, 256], e=2048, hc=4, n_lo=256. Also runs the fused launch
+    /// twice on one control buffer to prove the kernel's counter reset.
+    #[test]
+    #[ignore]
+    fn hc_mix_fused_bit_exact_vs_per_launch() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let e = 2048usize;
+        let hc = 4usize;
+        let n_lo = 256usize;
+        let eps = 1e-5f32;
+        let inv_hc = 1.0 / hc as f32;
+        let up_rows = 8192usize;
+        let up_cols = n_lo;
+        let down_cols = hc * e;
+        let mut seed = 0x7c035u64;
+
+        for &(down_rows, want_inject) in &[(260usize, true), (256usize, false)] {
+            // launch_splitk's choice for this shape (rows < 2048):
+            // (320+rows-1)/rows clamped to [2, 8] -> 2 for both 260 and 256.
+            let splits = 2usize;
+
+            let x = random_f32s(hc * e, &mut seed);
+            let norm_w = random_f32s(hc * e, &mut seed);
+            let down_w = make_matrix(refcpu::Q8_0, down_rows, down_cols, &mut seed);
+            let up_w = make_matrix(refcpu::Q8_0, up_rows, up_cols, &mut seed);
+            let x_b = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+            let nw_b = Buffer::upload(&f32s_to_bytes(&norm_w)).unwrap();
+            let dw_b = Buffer::upload(&down_w).unwrap();
+            let uw_b = Buffer::upload(&up_w).unwrap();
+
+            // --- Per-launch chain (exactly what DevHc::run_chain ran before
+            // T-035: gemv dispatches Q8_0 [260/256, 8192] to splitk). ---
+            let xn1 = Buffer::alloc(hc * e * 4).unwrap();
+            let lo1 = Buffer::alloc(down_rows * 4).unwrap();
+            let inj1 = Buffer::alloc(hc * 4).unwrap();
+            let gate1 = Buffer::alloc(up_rows * 4).unwrap();
+            let mix1 = Buffer::alloc(e * 4).unwrap();
+            inj1.memset_zero().unwrap();
+            unsafe {
+                hc_rmsnorm(
+                    x_b.ptr().cast(), nw_b.ptr().cast(), xn1.ptr().cast(), e, hc, eps,
+                )
+                .unwrap();
+                gemv(dw_b.ptr(), refcpu::Q8_0, down_rows, down_cols, xn1.ptr().cast(), lo1.ptr().cast())
+                    .unwrap();
+                if want_inject {
+                    hc_inject(lo1.ptr().cast(), inj1.ptr().cast(), n_lo, hc, inv_hc).unwrap();
+                }
+                gemv_q8_0_silu(uw_b.ptr(), up_rows, up_cols, lo1.ptr().cast(), gate1.ptr().cast(), inv_hc)
+                    .unwrap();
+                hc_gated_mean(xn1.ptr().cast(), gate1.ptr().cast(), mix1.ptr().cast(), e, hc, inv_hc)
+                    .unwrap();
+            }
+            Device::synchronize().unwrap();
+
+            // --- Fused single launch, twice on one control buffer (the
+            // kernel must self-reset the counters for the second launch). ---
+            let xn2 = Buffer::alloc(hc * e * 4).unwrap();
+            let lo2 = Buffer::alloc(down_rows * 4).unwrap();
+            let inj2 = Buffer::alloc(hc * 4).unwrap();
+            let gate2 = Buffer::alloc(up_rows * 4).unwrap();
+            let mix2 = Buffer::alloc(e * 4).unwrap();
+            let ctl = Buffer::alloc(32).unwrap();
+            ctl.memset_zero().unwrap();
+            // Zero both inject buffers: with want_inject=false neither path
+            // writes inject, so the comparison then proves the fused kernel
+            // leaves it untouched.
+            inj2.memset_zero().unwrap();
+            for _ in 0..2 {
+                unsafe {
+                    hc_mix_fused(
+                        x_b.ptr().cast(), nw_b.ptr().cast(), xn2.ptr().cast(),
+                        dw_b.ptr(), down_rows, down_cols, splits,
+                        lo2.ptr().cast(), inj2.ptr().cast(),
+                        n_lo, want_inject,
+                        uw_b.ptr(), up_rows, up_cols, inv_hc,
+                        gate2.ptr().cast(), mix2.ptr().cast(),
+                        e, hc, eps, inv_hc,
+                        ctl.ptr(), 160,
+                    )
+                    .unwrap();
+                }
+                Device::synchronize().unwrap();
+            }
+
+            // --- Bit-exact comparison of every output. ---
+            let dl = |b: &Buffer, n: usize| bytes_to_f32s(&b.download_partial(n * 4).unwrap());
+            let cmp = |a: &[f32], b: &[f32], what: &str| {
+                assert_eq!(a.len(), b.len(), "{what}: length mismatch");
+                for i in 0..a.len() {
+                    assert_eq!(
+                        a[i].to_bits(), b[i].to_bits(),
+                        "{what}: mismatch at {i} (per-launch {:?} vs fused {:?})",
+                        a[i], b[i]
+                    );
+                }
+            };
+            let tag = format!("down {down_rows}x{down_cols}");
+            cmp(&dl(&xn1, hc * e), &dl(&xn2, hc * e), &format!("{tag} xn"));
+            cmp(&dl(&lo1, down_rows), &dl(&lo2, down_rows), &format!("{tag} lo_inject"));
+            cmp(&dl(&inj1, hc), &dl(&inj2, hc), &format!("{tag} inject"));
+            cmp(&dl(&gate1, up_rows), &dl(&gate2, up_rows), &format!("{tag} gate"));
+            cmp(&dl(&mix1, e), &dl(&mix2, e), &format!("{tag} mixed"));
+            eprintln!(
+                "hc_mix_fused: bit-exact vs per-launch chain (down {down_rows}x{down_cols}, inject={want_inject})"
+            );
+        }
     }
 
     /// `moe_router` must agree bit-for-bit with the host router path it

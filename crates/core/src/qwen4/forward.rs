@@ -587,6 +587,54 @@ impl DevSsm {
 // device-resident hyper-connection mixer (GPU path)
 // ---------------------------------------------------------------------------
 
+/// T-035: the single-launch fused HC mixer (`TEZLLM_QWEN4_HC_FUSED=1` opts
+/// in; the per-launch chain stays the default until the task's perf bar is
+/// met — see the T-035 note in docs/TASKS.md. `=0` forces the chain back.)
+static HC_FUSED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn hc_fused_enabled() -> bool {
+    *HC_FUSED_ON.get_or_init(|| {
+        std::env::var("TEZLLM_QWEN4_HC_FUSED")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// T-035: block count of the fused mixer launch. The phases are work-stealing
+/// take loops, so any grid is correct; this sizes the dominant up-GEMV phase
+/// (~1024 8-warp tiles) with a few blocks per CU on the 40-CU gfx1151.
+const HC_FUSED_GRID: usize = 160;
+
+/// T-035: the split-K split count `launch_splitk` would choose for a down
+/// shape, or `None` when the plain GEMV path handles it instead or the fused
+/// kernel's tile guards do not qualify. Mirrors `launch_splitk` exactly so
+/// the fused kernel chunks and reduces in the same order; on top of that the
+/// 8-warp tile must hold whole rows and the split count must divide the tile.
+fn hc_fused_down_splits(rows: usize, cols: usize) -> Option<usize> {
+    if (cols & 127) != 0 {
+        return None;
+    }
+    let n_chunks = cols >> 7;
+    if n_chunks < 2 {
+        return None;
+    }
+    let splits = if rows >= 65536 {
+        2
+    } else if rows > 2048 {
+        return None;
+    } else {
+        (320 + rows - 1) / rows
+    };
+    if splits < 2 {
+        return None;
+    }
+    let splits = splits.min(8).min(n_chunks);
+    if splits < 2 || !matches!(splits, 2 | 4 | 8) || (rows * splits) % 8 != 0 {
+        return None;
+    }
+    Some(splits)
+}
+
 /// Scratch + norm weights for the device `hc_mix`: one H2D upload of
 /// `res_hc`, then rmsnorm → down GEMV → lo split → up GEMV → gated mean all
 /// on device, one D2H download. `TEZLLM_DEV_HC=0` falls back to the host
@@ -611,6 +659,9 @@ struct DevHc {
     /// (sized for the larger input, `hc * e`).
     qx: Buffer,
     qxs: Buffer,
+    /// T-035: zeroed 32-byte control counters for the fused mixer launch
+    /// (the kernel resets them for the next launch).
+    ctl: Buffer,
     in_pin: Pinned,
     out_pin: Pinned,
     inject_pin: Pinned,
@@ -621,10 +672,34 @@ struct DevHc {
 }
 
 impl DevHc {
+    /// T-035: split count for the fused single-launch mixer on this
+    /// (down, up) shape pair, or `None` when the shape does not qualify —
+    /// the caller then runs the per-launch chain unchanged. Q8_0 only; the
+    /// down shape must qualify for `launch_splitk` with a tile-divisible
+    /// split count, the up shape must be whole 8-warp tiles, and the up
+    /// input vector (`up.cols`) must fit the down output (`lo_inject`).
+    fn fused_mixer_splits(&self, down: &HostTensor, up: &HostTensor) -> Option<usize> {
+        if down.dtype != tezllm_hip::refcpu::Q8_0 || up.dtype != tezllm_hip::refcpu::Q8_0 {
+            return None;
+        }
+        if (up.cols & 127) != 0 || (up.rows & 7) != 0 || (self.e & 255) != 0 {
+            return None;
+        }
+        if up.cols > down.rows {
+            return None;
+        }
+        hc_fused_down_splits(down.rows, down.cols)
+    }
+
     /// Kernel chain only (no upload/download): grouped RMSNorm -> down GEMV
     /// -> up GEMV -> gated mean, all on device. Shared by [`Self::run`] (host
     /// round trip) and [`Self::run_from_device`] (device-resident); identical
     /// kernels and scratch buffers give identical bits.
+    ///
+    /// T-035: when the shape qualifies and `TEZLLM_QWEN4_HC_FUSED=1` opts
+    /// in, the whole chain runs as ONE fused launch
+    /// ([`hc_mix_fused`](tezllm_hip::hc_mix_fused)) instead of the six
+    /// per-launch kernels; bits are identical either way.
     #[allow(clippy::too_many_arguments)]
     fn run_chain(
         &mut self,
@@ -634,6 +709,44 @@ impl DevHc {
         up: &HostTensor,
         want_inject: bool,
     ) -> Result<()> {
+        // T-035: fused single-launch mixer (opt-in: TEZLLM_QWEN4_HC_FUSED=1).
+        if hc_fused_enabled() {
+            if let Some(splits) = self.fused_mixer_splits(down, up) {
+                let dg = down.gpu.as_ref().unwrap();
+                let ug = up.gpu.as_ref().unwrap();
+                let inv_hc = 1.0 / self.hc as f32;
+                stats::begin(stats::S_HC_FUSED);
+                unsafe {
+                    tezllm_hip::hc_mix_fused(
+                        res_dev,
+                        norm_ptr,
+                        self.xn.ptr().cast::<f32>(),
+                        dg.w.ptr(),
+                        down.rows,
+                        down.cols,
+                        splits,
+                        self.lo_inject.ptr().cast::<f32>(),
+                        self.inject.ptr().cast::<f32>(),
+                        self.n_lo,
+                        want_inject,
+                        ug.w.ptr(),
+                        up.rows,
+                        up.cols,
+                        inv_hc,
+                        self.gate.ptr().cast::<f32>(),
+                        self.mixed.ptr().cast::<f32>(),
+                        self.e,
+                        self.hc,
+                        self.eps,
+                        inv_hc,
+                        self.ctl.ptr(),
+                        HC_FUSED_GRID,
+                    )?;
+                }
+                stats::end(stats::S_HC_FUSED);
+                return Ok(());
+            }
+        }
         unsafe {
             tezllm_hip::hc_rmsnorm(
                 res_dev,
@@ -1182,6 +1295,11 @@ impl Qwen4Forward {
                 mixed: Buffer::alloc(e * 4)?,
                 qx: Buffer::alloc(hc * e)?,
                 qxs: Buffer::alloc(hc * e / 32 * 4)?,
+                ctl: {
+                    let b = Buffer::alloc(32)?;
+                    b.memset_zero()?;
+                    b
+                },
                 in_pin: Pinned::alloc(hc * e * 4)?,
                 out_pin: Pinned::alloc(e * 4)?,
                 inject_pin: Pinned::alloc(hc * 4)?,

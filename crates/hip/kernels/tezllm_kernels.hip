@@ -2494,6 +2494,211 @@ __global__ void hc_gated_mean_kernel(const float* __restrict__ xn,
 }
 
 // ---------------------------------------------------------------------------
+// T-035: the whole hyper-connection mixer in ONE launch — grouped RMSNorm,
+// down split-K GEMV (+ deterministic reduce + inject split), up silu GEMV
+// and gated mean — replacing the six-launch chain (hc_rmsnorm_kernel,
+// gemv_splitk_kernel, gemv_splitk_reduce_kernel, hc_inject_kernel,
+// gemv_q8_0_silu_warp_kernel, hc_gated_mean_kernel) that runs 81x per
+// decode token (80 trunk mixers + the head mixer).
+//
+// Phase model (the fused-mixer idiom gufo validated on this hardware):
+// every phase is a list of items the running blocks take from a counter;
+// a phase starts once the previous phase's done count is complete. Only a
+// running block ever holds an item, so the launch needs neither co-resident
+// blocks nor can it deadlock behind other work, and the last block to exit
+// zeroes every counter for the next launch.
+//
+// Bit-exact against the per-launch chain it replaces: each item repeats its
+// kernel's lane mapping, FMA operands and reduction order verbatim —
+// rmsnorm via wave_block_sum2 (same sums as wave_block_sum, one extra
+// barrier so back-to-back calls are race-free), the down split-K keeps
+// launch_splitk's chunk ranges and the reduce kernel's fixed split order
+// (partials in shared memory instead of a global round trip), and the up
+// GEMV / gated mean are element-identical copies. Q8_0 only; the host
+// guards the shapes: down cols%128==0 with launch_splitk-qualifying rows
+// (splits in {2,4,8}, 8-warp tiles of whole rows), up cols%128==0,
+// up rows%8==0, e%256==0.
+// ---------------------------------------------------------------------------
+struct HcFusedCtl {
+    unsigned taken[4]; ///< items taken per phase
+    unsigned done[3];  ///< phase completions: rmsnorm streams, down rows, up tiles
+    unsigned exited;   ///< blocks finished
+};
+
+// Waits for `count` done items, then reads their writes from L2.
+TEZLLM_DEV __forceinline__ void hc_fused_wait(unsigned* counter, unsigned count) {
+    if (threadIdx.x == 0) {
+        while (__hip_atomic_load(counter, __ATOMIC_ACQUIRE,
+                                 __HIP_MEMORY_SCOPE_AGENT) < count) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+
+// Publishes this block's writes, then counts `n` of its items done.
+TEZLLM_DEV __forceinline__ void hc_fused_done(unsigned* counter, unsigned n) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __hip_atomic_fetch_add(counter, n, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+__global__ void hc_mix_fused_kernel(const float* __restrict__ x,
+                                    const float* __restrict__ norm_w,
+                                    float* __restrict__ xn,
+                                    const uint8_t* __restrict__ down_w,
+                                    int down_rows, long long down_rb,
+                                    int down_nchunks, int down_splits,
+                                    float* __restrict__ lo_inject,
+                                    float* __restrict__ inject,
+                                    int n_lo, int want_inject,
+                                    const uint8_t* __restrict__ up_w,
+                                    int up_rows, long long up_rb,
+                                    int up_cols, float inv,
+                                    float* __restrict__ gate,
+                                    float* __restrict__ mixed,
+                                    int e, int hc, float eps, float inv_hc,
+                                    HcFusedCtl* __restrict__ ctl) {
+    __shared__ float s_red[256];
+    __shared__ float s_part[64]; // 8 warps x up to 8 splits
+    __shared__ unsigned s_item;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int w = tid >> 5;
+
+    const int rms_total = hc;
+    const int down_tiles = (down_rows * down_splits) >> 3;
+    const int rows_per_tile = 8 / down_splits;
+    const int up_tiles = up_rows >> 3;
+    const int mean_total = e >> 8;
+
+    // --- Phase 0: grouped RMSNorm, one item per stream (hc_rmsnorm_kernel
+    // verbatim, with the repeated-call-safe block sum). ---
+    for (;;) {
+        __syncthreads();
+        if (tid == 0) s_item = atomicAdd(&ctl->taken[0], 1u);
+        __syncthreads();
+        if ((int)s_item >= rms_total) break;
+        const float* xr = x + (long long)s_item * e;
+        float* yr = xn + (long long)s_item * e;
+        float acc = 0.f;
+        for (int i = tid; i < e; i += 256) {
+            float v = xr[i];
+            acc += v * v;
+        }
+        float ss = wave_block_sum2<256>(acc, s_red);
+        float scale = rsqrtf(ss / (float)e + eps);
+        for (int i = tid; i < e; i += 256) {
+            yr[i] = xr[i] * scale * norm_w[(long long)s_item * e + i];
+        }
+        hc_fused_done(&ctl->done[0], 1u);
+    }
+
+    // --- Phase 1: down split-K GEMV + reduce + inject split. One item is an
+    // 8-warp tile = rows_per_tile rows x down_splits split-warps, the same
+    // warp->(row, split) mapping as gemv_splitk_kernel; the reduce repeats
+    // gemv_splitk_reduce_kernel's fixed split order from shared memory. ---
+    hc_fused_wait(&ctl->done[0], (unsigned)rms_total);
+    for (;;) {
+        __syncthreads();
+        if (tid == 0) s_item = atomicAdd(&ctl->taken[1], 1u);
+        __syncthreads();
+        if ((int)s_item >= down_tiles) break;
+        // g = global warp item; 8*tile % down_splits == 0 (splits divide the
+        // tile), so row/split reduce to the warp's own indices.
+        const int g = (int)s_item * 8 + w;
+        const int row = g / down_splits;
+        const int s = g % down_splits;
+        // Balanced chunk ranges, exactly as gemv_splitk_kernel computes them.
+        const int chunk0 = (int)((long long)s * down_nchunks / down_splits);
+        const int chunk1 = (int)((long long)(s + 1) * down_nchunks / down_splits);
+        const uint8_t* wrow = down_w + (long long)row * down_rb;
+        float acc = q8_warp_row_acc_range(wrow, xn, chunk0, chunk1, lane);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+        if (lane == 0) s_part[w] = acc;
+        __syncthreads();
+        if (w < rows_per_tile) {
+            // Reduce one row: lane k holds split k's partial (zeros above),
+            // fixed-order butterfly — bit-identical to the reduce kernel.
+            const int rrow = (int)s_item * rows_per_tile + w;
+            float v = (lane < down_splits) ? s_part[w * down_splits + lane] : 0.f;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, v, off);
+            if (lane == 0) {
+                lo_inject[rrow] = v;
+                if (want_inject && rrow >= n_lo) {
+                    inject[rrow - n_lo] = v * inv_hc;
+                }
+            }
+        }
+        hc_fused_done(&ctl->done[1], (unsigned)rows_per_tile);
+    }
+
+    // --- Phase 2: up silu GEMV, one warp per row (gemv_q8_0_silu_warp_kernel
+    // verbatim; the input is the reduced lo_inject read back through L2).
+    // Completion is published once per block instead of once per tile: the
+    // phase-3 barrier only consumes the running total, and its release is
+    // set by the last tile either way, while the per-tile __threadfence is
+    // this phase's dominant protocol cost. The flush runs before the
+    // phase-3 wait, so done[2] still reaches up_tiles before any block
+    // proceeds (and the last block out resets it for the next launch). ---
+    hc_fused_wait(&ctl->done[1], (unsigned)down_rows);
+    unsigned pending = 0;
+    for (;;) {
+        __syncthreads();
+        if (tid == 0) s_item = atomicAdd(&ctl->taken[2], 1u);
+        __syncthreads();
+        if ((int)s_item >= up_tiles) break;
+        const int urow = (int)s_item * 8 + w;
+        float acc = q8_warp_row_acc_silu(
+            up_w + (long long)urow * up_rb, lo_inject, up_cols, lane, inv);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);
+        if (lane == 0) gate[urow] = acc;
+        pending++;
+    }
+    if (pending) hc_fused_done(&ctl->done[2], pending);
+
+    // --- Phase 3: gated mean (hc_gated_mean_kernel verbatim, element-wise;
+    // xn and gate are complete by the phase-2 wait). ---
+    hc_fused_wait(&ctl->done[2], (unsigned)up_tiles);
+    for (;;) {
+        __syncthreads();
+        if (tid == 0) s_item = atomicAdd(&ctl->taken[3], 1u);
+        __syncthreads();
+        if ((int)s_item >= mean_total) break;
+        const int d = (int)s_item * 256 + tid;
+        if (d < e) {
+            float sum = 0.f;
+            for (int c = 0; c < hc; ++c) {
+                int idx = c * e + d;
+                sum += xn[idx] * dev_sigmoid(gate[idx]);
+            }
+            mixed[d] = sum * inv_hc;
+        }
+    }
+
+    // Last block out resets every counter for the next launch.
+    __syncthreads();
+    if (tid == 0) {
+        unsigned old = atomicAdd(&ctl->exited, 1u);
+        if (old == gridDim.x - 1) {
+            ctl->taken[0] = ctl->taken[1] = ctl->taken[2] = ctl->taken[3] = 0;
+            ctl->done[0] = ctl->done[1] = ctl->done[2] = 0;
+            ctl->exited = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // T-032: hyper-connection residual combine, device-resident decode path.
 // res[c*e + d] += block_out[d] * w  with  w = 2 * sigmoid(inject[c]).
 // Bit-exact against the host loop it replaces (`2.0 * sigmoid(inject[c])`,
@@ -4535,6 +4740,34 @@ int32_t tezllm_hc_gated_mean(const float* xn, const float* gate, float* mixed,
                              int32_t e, int32_t hc, float inv_hc) {
     dim3 grid((unsigned)((e + 255) / 256)), block(256);
     hc_gated_mean_kernel<<<grid, block>>>(xn, gate, mixed, e, hc, inv_hc);
+    return launch_ok();
+}
+
+// T-035: the whole hyper-connection mixer in one launch
+// (hc_mix_fused_kernel); `ctl` is a zeroed HcFusedCtl device buffer,
+// `grid` the block count. Bit-exact against the six-launch chain.
+int32_t tezllm_hc_mix_fused(const float* x, const float* norm_w, float* xn,
+                            const void* down_w, int32_t down_rows,
+                            int32_t down_cols, int32_t down_splits,
+                            float* lo_inject, float* inject,
+                            int32_t n_lo, int32_t want_inject,
+                            const void* up_w, int32_t up_rows,
+                            int32_t up_cols, float inv,
+                            float* gate, float* mixed,
+                            int32_t e, int32_t hc, float eps, float inv_hc,
+                            void* ctl, int32_t grid) {
+    long long d_rb = row_bytes_of(8, down_cols);
+    long long u_rb = row_bytes_of(8, up_cols);
+    if (d_rb < 0 || u_rb < 0) return -1;
+    int down_nchunks = down_cols >> 7;
+    dim3 g((unsigned)grid), block(256);
+    hc_mix_fused_kernel<<<g, block>>>(
+        x, norm_w, xn,
+        (const uint8_t*)down_w, down_rows, d_rb, down_nchunks, down_splits,
+        lo_inject, inject, n_lo, want_inject,
+        (const uint8_t*)up_w, up_rows, u_rb, up_cols, inv,
+        gate, mixed, e, hc, eps, inv_hc,
+        (HcFusedCtl*)ctl);
     return launch_ok();
 }
 

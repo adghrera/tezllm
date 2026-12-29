@@ -1092,3 +1092,63 @@ green; `tezllm-hip --ignored` **45/45** serial, incl. two new Qwen4-shape tests
 248320x2048 with the cap lifted to the row count). Qwen3-4B unchanged: "The
 capital of France is Paris." with `--gemv-mmvq --head-screen`, bench **59.4
 best** (59.0-61.5 band).
+
+## 2026-12-29 — T-035 Qwen4 fused hyper-connection mixer (partial)
+
+The per-launch HC chain cost 485 launches/token (80 trunk mixers x 6: rmsnorm,
+down split-K main+reduce, inject, up silu GEMV, gated mean; + the head mixer x
+5). T-035 collapses each mixer into ONE launch (`hc_mix_fused_kernel`, 485 ->
+81): four work-stealing phases — rmsnorm, down split-K GEMV + shared-memory
+reduce + inject split, up silu GEMV, gated mean — in a single 160x256 grid
+with the gufo-style counter protocol (take loops via `atomicAdd`, done-count
+barriers, last block out resets; no co-residency needed). Every phase repeats
+the kernel it replaces verbatim (lane mappings, chunk ranges, reduce
+butterfly), so the fused path is bit-exact by construction. Host guards
+mirror `launch_splitk` exactly (Q8_0, splits in {2,4,8}, tile-fit rules);
+shapes that do not qualify fall back to the chain. Opt-in behind
+`TEZLLM_QWEN4_HC_FUSED=1` (default stays the chain until the perf bar below
+is met; `=0` forces it back).
+
+Tuning that mattered: phase completion was published per tile (a
+`__threadfence` + atomic each) — the dominant protocol cost. The phase-3
+barrier only consumes the running total and its release is set by the last
+tile either way, so publish once per block instead: fused kernel **60.5 ->
+55.6 us/mixer** (p50 55.3, p90 57.2, n=1296; 4.50 ms/tok).
+
+Measurements (2026-12-29, clean window — flash_serve absent, MemAvailable
+118 GB; sclk 602 idle -> 1609 boost):
+
+- Stats harness (`TEZLLM_T033_STATS=1`, 32 tok, alternating F/P/F/P, same
+  binary): token wall **26.90 vs 27.71 ms/tok per-launch (-2.9%)**,
+  reproducible. hc slots: fused 4.50 + combine 0.54 ms/tok vs per-launch
+  down 2.03 + up 2.03 + combine 0.53 plus ~1.2 ms/tok of rmsnorm/inject/mean
+  kernel time and launch gaps (uninstrumented+gaps 3.57 -> 2.37).
+- 64-tok bench (`TEZLLM_PHASES=1`): parity within noise. Balanced 8-run A/B
+  means 40.7 (per-launch) vs 40.75 (fused); sustained 128x4 pairs read
+  41.3/41.4 vs 40.6/40.7; identical code swung 39.3-42.3 across the session
+  (DVFS drift exceeds the effect). Today's best: 42.3 per-launch, 41.9 fused.
+- Qwen3-4B unchanged: "The capital of France is Paris."; **60.4 best** with
+  `--gemv-mmvq --fuse-qk --head-screen` mid-session (59.0-61.5 band). The
+  final-binary revalidation read 57.5-58.6 best in a later window ~3-4%
+  slower; a same-window old-vs-new A/B is identical (HEAD 58.1/57.5 vs
+  T-035 57.7/57.7 best), so the band miss is machine drift, not the change
+  (cf. the T-034 machine-state note).
+
+Why the task bars (hc phase <= 2.5 ms/tok, bench >= 44.5 best) are NOT met:
+the HC GEMVs themselves run ~90 GB/s (4.5 MB/mixer in 55.6 us) — latency-bound
+at their shapes, consistent with T-033's cold-ceiling finding — and fusion
+removes the launch floor/gaps (~0.8-1.2 ms/tok at harness level) but not GEMV
+time. The CLI decode path's pipelining already hides most of the per-launch
+gap, so the -2.9% harness win does not fully transfer to the bench. The
+remaining lever is GEMV efficiency at the real shapes (split count / vector
+width / occupancy) — a separate exercise, since split changes move the reduce
+order and greedy identity must be re-verified. T-035 stays open with that
+note; the fused path is bit-exact and ready to default-on once the bar moves.
+
+Correctness: greedy byte-identical on all 8 captured refs (smoke/CRT/coding/
+Rome x screening ON/OFF) with the fused path live AND with the kill switch;
+`hc_mix_fused_bit_exact_vs_per_launch` on real Qwen4 shapes (trunk 260x8192
+inject + head 256x8192 no-inject, two launches on one ctl buffer to prove the
+counter reset); `cargo test --workspace` green; `tezllm-hip --ignored` green
+serially. Launch-count evidence (485 vs 81) captured via a temporary
+kernel-side counter + asserting test, removed before commit.
