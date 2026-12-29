@@ -423,6 +423,24 @@ extern "C" {
         xn: *const f32, gate: *const f32, mixed: *mut f32,
         e: i32, hc: i32, inv_hc: f32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn tezllm_hc_combine(
+        res: *mut f32, block_out: *const f32, inject: *const f32,
+        e: i32, hc: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn tezllm_moe_router(
+        logits: *const f32, x: *const f32, shexp_gate: *const f32,
+        gate_w: *const c_void, up_w: *const c_void, down_w: *const c_void,
+        sh_gate_w: *const c_void, sh_up_w: *const c_void, sh_down_w: *const c_void,
+        gu_y: *mut f32, dn_y: *mut f32, act: *const f32,
+        ids: *mut i32, wgt: *mut f32, descs: *mut GemvMultiDesc,
+        gu_cum: *mut i32, dn_cum: *mut i32,
+        n_expert: i32, n_used: i32, ff: i32, e: i32,
+        rb_ge: i64, rb_de: i64, rb_shg: i64, rb_shd: i64,
+        mode_ge: i32, nb_ge: i32, mode_de: i32, nb_de: i32, mode_sh: i32,
+    ) -> i32;
+    fn tezllm_dev_expf(x: *const f32, out: *mut u32, n: i32) -> i32;
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,6 +1087,47 @@ pub unsafe fn hc_gated_mean(
     e: usize, hc: usize, inv_hc: f32,
 ) -> Result<()> {
     finish(tezllm_hc_gated_mean(xn, gate, mixed, e as i32, hc as i32, inv_hc))
+}
+
+/// T-032: hyper-connection residual combine — `res[c*e + d] += block_out[d] *
+/// (2 * sigmoid(inject[c]))`, glibc-bit-exact against the host loop (see
+/// `hc_combine_kernel`).
+pub unsafe fn hc_combine(
+    res: *mut f32, block_out: *const f32, inject: *const f32,
+    e: usize, hc: usize,
+) -> Result<()> {
+    finish(tezllm_hc_combine(res, block_out, inject, e as i32, hc as i32))
+}
+
+/// T-032: device-side MoE router for one layer — softmax + top-k + gate
+/// scaling + shared gate + the `gemv_multi` descriptors for the gate/up and
+/// down batches, all in one launch. Bit-exact against the host router math
+/// (see `moe_router_kernel`). `descs` holds `(2*n_used + 2) + (n_used + 1)`
+/// entries; `gu_cum` / `dn_cum` are the row prefix sums for the two batches.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_router(
+    logits: *const f32, x: *const f32, shexp_gate: *const f32,
+    gate_w: *const c_void, up_w: *const c_void, down_w: *const c_void,
+    sh_gate_w: *const c_void, sh_up_w: *const c_void, sh_down_w: *const c_void,
+    gu_y: *mut f32, dn_y: *mut f32, act: *const f32,
+    ids: *mut i32, wgt: *mut f32, descs: *mut GemvMultiDesc,
+    gu_cum: *mut i32, dn_cum: *mut i32,
+    n_expert: usize, n_used: usize, ff: usize, e: usize,
+    rb_ge: usize, rb_de: usize, rb_shg: usize, rb_shd: usize,
+    mode_ge: i32, nb_ge: i32, mode_de: i32, nb_de: i32, mode_sh: i32,
+) -> Result<()> {
+    finish(tezllm_moe_router(
+        logits, x, shexp_gate, gate_w, up_w, down_w, sh_gate_w, sh_up_w, sh_down_w,
+        gu_y, dn_y, act, ids, wgt, descs, gu_cum, dn_cum,
+        n_expert as i32, n_used as i32, ff as i32, e as i32,
+        rb_ge as i64, rb_de as i64, rb_shg as i64, rb_shd as i64,
+        mode_ge, nb_ge, mode_de, nb_de, mode_sh,
+    ))
+}
+
+/// T-032 test hook: `dev_expf_glibc` over `n` floats (bit-exactness sweep).
+pub unsafe fn dev_expf(x: *const f32, out: *mut u32, n: usize) -> Result<()> {
+    finish(tezllm_dev_expf(x, out, n as i32))
 }
 
 /// NeoX-style RoPE in place over `n_heads` rows of `head_dim` at position `pos`.
@@ -3928,4 +3987,367 @@ mod tests {
             eprintln!("[attn-timing] pos {pos:5}  {ms:.3} ms  {gb:.1} GB/s");
         }
     }
+
+    // -----------------------------------------------------------------------
+    // T-032: bit-exactness tests for the device-resident decode kernels.
+    // -----------------------------------------------------------------------
+
+    /// `dev_expf_glibc` must agree bit-for-bit with host glibc expf over the
+    /// full adversarial input space: dense sweep, randoms, every threshold
+    /// neighborhood and the specials.
+    #[test]
+    #[ignore]
+    fn dev_expf_bit_exact_vs_host() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut xs: Vec<f32> = Vec::new();
+        // Dense sweep of the meaningful range.
+        let mut v = -110.0f32;
+        while v <= 92.0 {
+            xs.push(v);
+            v += 1e-3;
+        }
+        // Randoms across a wider range.
+        let mut seed = 0x51edu64;
+        for _ in 0..500_000 {
+            xs.push((xorshift(&mut seed) as f64 / u64::MAX as f64 * 220.0 - 120.0) as f32);
+        }
+        // Threshold neighborhoods (float spacing around each boundary).
+        let thresholds = [
+            f32::from_bits(0x42b00000), // top12(88.0)
+            88.0f32,
+            -88.0f32,
+            f32::from_bits(0x42b1ffff),
+            f32::from_bits(0x42b00001),
+            6.2347425e1f32,   // 0x1.62e42ep6 overflow boundary
+            -6.2347420e1f32,  // -0x1.9fe368p6 underflow boundary
+            -103.99999f32,
+            -104.0f32,
+            0.0f32,
+            -0.0f32,
+        ];
+        for &t in &thresholds {
+            for k in -8..=8 {
+                xs.push(f32::from_bits(t.to_bits().wrapping_add(k as u32)));
+            }
+        }
+        // Specials.
+        xs.push(f32::INFINITY);
+        xs.push(f32::NEG_INFINITY);
+        xs.push(f32::NAN);
+
+        let n = xs.len();
+        let xb = f32s_to_bytes(&xs);
+        let xbuf = Buffer::upload(&xb).unwrap();
+        let ob = Buffer::alloc(n * 4).unwrap();
+        unsafe { dev_expf(xbuf.ptr().cast(), ob.ptr().cast(), n) }.unwrap();
+        Device::synchronize().unwrap();
+        let got = bytes_to_f32s(&ob.download().unwrap());
+
+        let mut diffs = 0usize;
+        let mut first = None;
+        for i in 0..n {
+            if got[i].to_bits() != xs[i].exp().to_bits() {
+                diffs += 1;
+                if first.is_none() {
+                    first = Some((xs[i], xs[i].exp(), got[i]));
+                }
+            }
+        }
+        assert!(
+            diffs == 0,
+            "dev_expf_glibc differs from host expf on {diffs} of {n} inputs; first: {first:?}"
+        );
+        eprintln!("dev_expf_glibc: bit-exact on {n} inputs");
+    }
+
+    /// `hc_combine` must agree bit-for-bit with the host residual loop it
+    /// replaces: `w = 2 * sigmoid(inject[c])`, `res += block_out * w` with no
+    /// FMA contraction.
+    #[test]
+    #[ignore]
+    fn hc_combine_bit_exact_vs_host() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let e = 2048usize;
+        let hc = 4usize;
+        let mut seed = 0x7331u64;
+        let res0 = random_f32s(hc * e, &mut seed);
+        let block_out = random_f32s(e, &mut seed);
+        let inject = random_f32s(hc, &mut seed);
+        // Extend the inject range to near-zero (sigmoid saturation corners).
+        let mut inject2 = inject.clone();
+        for v in inject2.iter_mut() {
+            *v *= 40.0;
+        }
+
+        // Host oracle (mirrors the replaced host loop exactly).
+        let host = |res: &[f32], out: &[f32]| -> Vec<f32> {
+            let mut r = res.to_vec();
+            for c in 0..hc {
+                let x = inject2[c];
+                let w = 2.0 * (1.0f32 / (1.0f32 + (-x).exp()));
+                for d in 0..e {
+                    r[c * e + d] += out[d] * w;
+                }
+            }
+            r
+        };
+        let want = host(&res0, &block_out);
+
+        let run = |res_in: &[f32]| -> Vec<f32> {
+            let rb = Buffer::upload(&f32s_to_bytes(res_in)).unwrap();
+            let bb = Buffer::upload(&f32s_to_bytes(&block_out)).unwrap();
+            let ib = Buffer::upload(&f32s_to_bytes(&inject2)).unwrap();
+            unsafe { hc_combine(rb.ptr().cast(), bb.ptr().cast(), ib.ptr().cast(), e, hc) }
+                .unwrap();
+            Device::synchronize().unwrap();
+            bytes_to_f32s(&rb.download().unwrap())
+        };
+        let got = run(&res0);
+        let got2 = run(&res0);
+
+        for i in 0..hc * e {
+            assert_eq!(got[i].to_bits(), want[i].to_bits(), "hc_combine mismatch at {i}");
+        }
+        assert_eq!(got2, got, "hc_combine not deterministic across launches");
+        eprintln!("hc_combine: bit-exact vs host on {} elements", hc * e);
+    }
+
+    /// `moe_router` must agree bit-for-bit with the host router path it
+    /// replaces: softmax (index-order sum, fdiv), top-k with ties to the
+    /// lower index, weight clamp/fdiv in slot order, the sequential shared
+    /// gate, and the exact gemv_multi descriptors the host builds.
+    #[test]
+    #[ignore]
+    fn moe_router_bit_exact_vs_host() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let n_expert = 256usize;
+        let n_used = 8usize;
+        let ff = 512usize;
+        let e = 2048usize;
+        let n_slots = n_used + 1;
+        let n_gu = 2 * n_used + 2;
+        let n_dn = n_used + 1;
+        let n_desc = n_gu + n_dn;
+
+        // Weight geometry mirrors the real tensors: gate/up are Q4_K [ff, e]
+        // (rows=ff, cols=e), down is Q5_K [e, ff] (rows=e, cols=ff), the shared
+        // expert is Q8_0. row_bytes / n_blocks use the same formulas as the
+        // host gemv_batch path (n_blocks = cols/256 for K-quants with
+        // cols%256==0, else 0).
+        let rb_ge = refcpu::row_bytes(refcpu::Q4_K, e).unwrap();
+        let rb_de = refcpu::row_bytes(refcpu::Q5_K, ff).unwrap();
+        let rb_shg = refcpu::row_bytes(refcpu::Q8_0, e).unwrap();
+        let rb_shd = refcpu::row_bytes(refcpu::Q8_0, ff).unwrap();
+        let mode_ge = 5i32; // Q4_K
+        let mode_de = 8i32; // Q5_K
+        let mode_sh = 4i32; // Q8_0
+        let nb_ge = (e / 256) as i32;  // gate/up cols = e = 2048 -> 8
+        let nb_de = (ff / 256) as i32; // down cols = ff = 512 (512%256==0) -> 2
+
+        // Expert tensors are only dereferenced by pointer arithmetic here, so
+        // one small backing buffer per weight stands in for the 3D layout.
+        let mut seed = 0x4a2bu64;
+        let mut logits = random_f32s(n_expert, &mut seed);
+        // Inject exact ties to exercise the tie-break (lower index wins).
+        logits[37] = logits[199];
+        logits[199] = logits[37].max(logits[199]);
+        let x = random_f32s(e, &mut seed);
+        let shexp_gate = random_f32s(e, &mut seed);
+
+        // --- host oracle ---
+        let probs: Vec<f32> = {
+            let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut out: Vec<f32> = logits.iter().map(|&v| (v - mx).exp()).collect();
+            let mut s = 0.0f32;
+            for p in out.iter() {
+                s += *p;
+            }
+            for p in out.iter_mut() {
+                *p /= s;
+            }
+            out
+        };
+        let mut order: Vec<usize> = (0..n_expert).collect();
+        order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+        let top: Vec<usize> = order[..n_used].to_vec();
+        let mut wsum = 0.0f32;
+        for &t in &top {
+            wsum += probs[t];
+        }
+        let wsum_c = if wsum > 6.103515625e-5 { wsum } else { 6.103515625e-5 };
+        let mut wgt_host = vec![0.0f32; n_slots];
+        for (s, &t) in top.iter().enumerate() {
+            wgt_host[s] = probs[t] / wsum_c;
+        }
+        let mut acc = 0.0f32;
+        for i in 0..e {
+            acc += shexp_gate[i] * x[i];
+        }
+        wgt_host[n_used] = 1.0 / (1.0 + (-acc).exp());
+
+        let mut gu_cum_host = vec![0i32; n_gu + 1];
+        for g in 1..=n_gu {
+            gu_cum_host[g] = g as i32 * ff as i32;
+        }
+        let mut dn_cum_host = vec![0i32; n_dn + 1];
+        for g in 1..=n_dn {
+            dn_cum_host[g] = g as i32 * e as i32;
+        }
+
+        // --- device run ---
+        let lb = Buffer::upload(&f32s_to_bytes(&logits)).unwrap();
+        let xb = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let gb = Buffer::upload(&f32s_to_bytes(&shexp_gate)).unwrap();
+        // Weight stand-ins: distinct pointers, real size not needed.
+        let wgate = Buffer::alloc(64).unwrap();
+        let wup = Buffer::alloc(64).unwrap();
+        let wdown = Buffer::alloc(64).unwrap();
+        let wshg = Buffer::alloc(64).unwrap();
+        let wshu = Buffer::alloc(64).unwrap();
+        let wshd = Buffer::alloc(64).unwrap();
+        let guyb = Buffer::alloc(n_gu * ff * 4).unwrap();
+        let dnyb = Buffer::alloc(n_dn * e * 4).unwrap();
+        let actb = Buffer::alloc(n_used * ff * 4).unwrap();
+        let idsb = Buffer::alloc(n_used * 4).unwrap();
+        let wgtb = Buffer::alloc(n_slots * 4).unwrap();
+        let descsb = Buffer::alloc(n_desc * std::mem::size_of::<GemvMultiDesc>()).unwrap();
+        let gucumb = Buffer::alloc((n_gu + 1) * 4).unwrap();
+        let dncumb = Buffer::alloc((n_dn + 1) * 4).unwrap();
+
+        unsafe {
+            moe_router(
+                lb.ptr().cast(),
+                xb.ptr().cast(),
+                gb.ptr().cast(),
+                wgate.ptr(),
+                wup.ptr(),
+                wdown.ptr(),
+                wshg.ptr(),
+                wshu.ptr(),
+                wshd.ptr(),
+                guyb.ptr().cast(),
+                dnyb.ptr().cast(),
+                actb.ptr().cast(),
+                idsb.ptr().cast(),
+                wgtb.ptr().cast(),
+                descsb.ptr().cast(),
+                gucumb.ptr().cast(),
+                dncumb.ptr().cast(),
+                n_expert,
+                n_used,
+                ff,
+                e,
+                rb_ge,
+                rb_de,
+                rb_shg,
+                rb_shd,
+                mode_ge,
+                nb_ge,
+                mode_de,
+                nb_de,
+                mode_sh,
+            )
+        }
+        .unwrap();
+        Device::synchronize().unwrap();
+
+        let ids = bytes_to_i32s(&idsb.download().unwrap(), n_used);
+        let top_i: Vec<i32> = top.iter().map(|&x| x as i32).collect();
+        assert_eq!(ids, top_i, "top-k ids differ (tie-break or order)");
+        let wgt = bytes_to_f32s(&wgtb.download().unwrap());
+        for s in 0..n_slots {
+            assert_eq!(
+                wgt[s].to_bits(),
+                wgt_host[s].to_bits(),
+                "gate weight {s} differs: {:?} vs {:?}",
+                wgt[s],
+                wgt_host[s]
+            );
+        }
+        assert_eq!(
+            bytes_to_i32s(&gucumb.download().unwrap(), n_gu + 1),
+            gu_cum_host,
+            "gu row cum differs"
+        );
+        assert_eq!(
+            bytes_to_i32s(&dncumb.download().unwrap(), n_dn + 1),
+            dn_cum_host,
+            "dn row cum differs"
+        );
+
+        // Descriptors: compare field-by-field against the host-built values.
+        let descs = bytes_to_descs(&descsb.download().unwrap(), n_desc);
+        for gi in 0..n_gu {
+            let slot = gi / 2;
+            let is_up = gi % 2 == 1;
+            let d = &descs[gi];
+            assert_eq!(d.rows as usize, ff, "gu rows");
+            assert_eq!(d.cols as usize, e, "gu cols");
+            assert_eq!(d.x as usize, xb.ptr() as usize, "gu x ptr");
+            assert_eq!(
+                d.y as usize,
+                (guyb.ptr() as usize) + gi * ff * 4,
+                "gu y ptr at group {gi}"
+            );
+            if slot < n_used {
+                assert_eq!(d.row_bytes as usize, rb_ge, "gu expert row_bytes");
+                assert_eq!(d.mode, mode_ge, "gu expert mode");
+                assert_eq!(d.n_blocks, nb_ge, "gu expert n_blocks");
+                let base = if is_up { wup.ptr() } else { wgate.ptr() };
+                // Host offset is r0 * row_bytes with r0 = e_id * ff (rows per
+                // expert), mirroring GemvReq { r0: e_id * ff, .. }.
+                let want = (base as usize) + top[slot] * ff * rb_ge;
+                assert_eq!(d.w as usize, want, "gu w base group {gi}");
+            } else {
+                let base = if is_up { wshu.ptr() } else { wshg.ptr() };
+                assert_eq!(d.w as usize, base as usize, "gu shared w base group {gi}");
+                assert_eq!(d.row_bytes as usize, rb_shg, "gu shared row_bytes");
+                assert_eq!(d.mode, mode_sh, "gu shared mode");
+                assert_eq!(d.n_blocks, 0, "gu shared n_blocks");
+            }
+        }
+        for g in 0..n_dn {
+            let d = &descs[n_gu + g];
+            assert_eq!(d.rows as usize, e, "dn rows");
+            assert_eq!(d.cols as usize, ff, "dn cols");
+            assert_eq!(d.row_bytes as usize, if g < n_used { rb_de } else { rb_shd }, "dn row_bytes");
+            assert_eq!(d.mode, if g < n_used { mode_de } else { mode_sh }, "dn mode");
+            assert_eq!(d.n_blocks, if g < n_used { nb_de } else { 0 }, "dn n_blocks");
+            assert_eq!(
+                d.x as usize,
+                (actb.ptr() as usize) + g * ff * 4,
+                "dn x ptr group {g}"
+            );
+            assert_eq!(
+                d.y as usize,
+                (dnyb.ptr() as usize) + g * e * 4,
+                "dn y ptr group {g}"
+            );
+            if g < n_used {
+                // Host offset is r0 * row_bytes with r0 = e_id * e (rows per
+                // expert), mirroring GemvReq { r0: e_id * e, .. }.
+                let want = (wdown.ptr() as usize) + top[g] * e * rb_de;
+                assert_eq!(d.w as usize, want, "dn w base group {g}");
+            } else {
+                assert_eq!(d.w as usize, wshd.ptr() as usize, "dn shared w base");
+            }
+        }
+        eprintln!("moe_router: bit-exact vs host (ids, weights, cums, {n_desc} descs)");
+    }
+
+    fn bytes_to_i32s(b: &[u8], n: usize) -> Vec<i32> {
+        let mut out = vec![0i32; n];
+        for i in 0..n {
+            out[i] = i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        out
+    }
+
+    fn bytes_to_descs(b: &[u8], n: usize) -> Vec<GemvMultiDesc> {
+        let sz = std::mem::size_of::<GemvMultiDesc>();
+        (0..n)
+            .map(|i| unsafe { std::ptr::read_unaligned(b[i * sz..].as_ptr().cast::<GemvMultiDesc>()) })
+            .collect()
+    }
+
 }

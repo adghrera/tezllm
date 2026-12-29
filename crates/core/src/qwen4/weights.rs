@@ -425,6 +425,40 @@ impl HostTensor {
         Ok(bytes_to_f32_slice(&g.y_pin.borrow().take(self.rows * 4)))
     }
 
+    /// T-032: `y = W·x` where both `x` and `y` are device buffers — no host
+    /// round trip. Mirrors [`Self::gpu_gemv_inner`]'s kernel selection exactly
+    /// (same `gemm_fast` check with plain-GEMV fallback) over the full row
+    /// range, so the bits match the host-input path for identical input
+    /// values. `y_dev` is the caller's device buffer (`rows` floats).
+    pub fn gemv_dev_to_dev(&self, x_dev: *const f32, y_dev: *mut f32) -> Result<()> {
+        let g = self.gpu.as_ref().ok_or_else(|| {
+            CoreError::Config("gemv_dev_to_dev: tensor has no device backing".into())
+        })?;
+        let rows = self.rows;
+        if gemm_fast_enabled(self.dtype, self.cols) {
+            // Fast sudot4 path (T-021) via the B=1 GEMM kernel; fall back
+            // to the plain GEMV on any error.
+            let fast = unsafe {
+                tezllm_hip::gemm_fast(
+                    g.w.ptr(),
+                    self.dtype,
+                    rows,
+                    self.cols,
+                    x_dev,
+                    y_dev,
+                    1,
+                    g.qx.ptr().cast::<i8>(),
+                    g.qxs.ptr().cast::<f32>(),
+                )
+            };
+            if fast.is_ok() {
+                return Ok(());
+            }
+        }
+        unsafe { tezllm_hip::gemv(g.w.ptr(), self.dtype, rows, self.cols, x_dev, y_dev) }
+            .map_err(CoreError::Hip)
+    }
+
     /// Upload this tensor's weights to the device and allocate the scratch
     /// input/output buffers. After this, [`Self::gemv`] / [`Self::gemv_rows`]
     /// run the HIP GEMV kernels instead of the CPU path.

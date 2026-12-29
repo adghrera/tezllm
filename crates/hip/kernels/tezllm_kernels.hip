@@ -2264,6 +2264,70 @@ __global__ void hc_rmsnorm_kernel(const float* __restrict__ x,
 TEZLLM_DEV __forceinline__ float dev_sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
 TEZLLM_DEV __forceinline__ float dev_softplus(float x) { return x > 20.f ? x : log1pf(__expf(x)); }
 
+// ---------------------------------------------------------------------------
+// T-032: glibc-bit-exact transcendentals for the device-resident decode path.
+//
+// dev_expf_glibc is a direct port of glibc's expf (sysdeps/ieee754/flt-32/
+// e_expf.c + e_exp2f_data.c). The host path (Rust f32::exp == glibc expf on
+// this toolchain) is the oracle for the kernels that replace host arithmetic
+// (hc_combine, the MoE router), so those kernels must agree bit-for-bit:
+// every step uses the exact glibc operation order, with __fma_rn where glibc
+// relies on FMA contraction and explicit __dmul_rn/__dadd_rn/__dsub_rn
+// elsewhere. Verified bit-identical to host expf over a dense sweep of
+// [-110, 92], 2M random values in [-120, 100] and all threshold/special
+// neighborhoods (0 diffs). dev_sigmoid_glibc mirrors the host
+// `1.0 / (1.0 + (-x).exp())` composition (single add + div, no contraction).
+// ---------------------------------------------------------------------------
+__constant__ uint64_t c_exp2f_tab[32] = {
+    0x3ff0000000000000ULL, 0x3fefd9b0d3158574ULL, 0x3fefb5586cf9890fULL,
+    0x3fef9301d0125b51ULL, 0x3fef72b83c7d517bULL, 0x3fef54873168b9aaULL,
+    0x3fef387a6e756238ULL, 0x3fef1e9df51fdee1ULL, 0x3fef06fe0a31b715ULL,
+    0x3feef1a7373aa9cbULL, 0x3feedea64c123422ULL, 0x3feece086061892dULL,
+    0x3feebfdad5362a27ULL, 0x3feeb42b569d4f82ULL, 0x3feeab07dd485429ULL,
+    0x3feea47eb03a5585ULL, 0x3feea09e667f3bcdULL, 0x3fee9f75e8ec5f74ULL,
+    0x3feea11473eb0187ULL, 0x3feea589994cce13ULL, 0x3feeace5422aa0dbULL,
+    0x3feeb737b0cdc5e5ULL, 0x3feec49182a3f090ULL, 0x3feed503b23e255dULL,
+    0x3feee89f995ad3adULL, 0x3feeff76f2fb5e47ULL, 0x3fef199bdd85529cULL,
+    0x3fef3720dcef9069ULL, 0x3fef5818dcfba487ULL, 0x3fef7c97337b9b5fULL,
+    0x3fefa4afa2a490daULL, 0x3fefd0765b6e4540ULL,
+};
+
+TEZLLM_DEV __forceinline__ float dev_expf_glibc(float x) {
+    uint32_t abstop = (__float_as_uint(x) >> 20) & 0x7ffu;
+    if (abstop >= 0x42bu) { // top12(88.0f): |x| >= 88 or inf/nan
+        if (__float_as_uint(x) == 0xff800000u) return 0.0f; // -inf
+        if (abstop >= 0x7f8u) return x + x;                 // +inf / nan
+        if (x > 0x1.62e42ep6) return __int_as_float(0x7f800000); // overflow -> +inf
+        if (x < -0x1.9fe368p6) return 0.0f;                 // underflow -> +0
+    }
+    double xd = (double)x;
+    const double invln2_scaled = 0x1.71547652b82fep+5; // log2(e) * 32
+    const double shift = 0x1.8p+52;                    // 1.5 * 2^52
+    double z = __dmul_rn(invln2_scaled, xd);
+    // Magic-number rounding: ties-to-even round of z (glibc math_narrow_eval).
+    double kd = __dadd_rn(z, shift);
+    uint64_t ki = (uint64_t)__double_as_longlong(kd);
+    kd = __dsub_rn(kd, shift);
+    double r = __dsub_rn(z, kd);
+    uint64_t t = c_exp2f_tab[ki & 31];
+    t += ki << 47; // 52 - EXP2F_TABLE_BITS
+    double s = __longlong_as_double((int64_t)t);
+    const double c0 = 0x1.c6af84b912394p-20; // poly_scaled[0]
+    const double c1 = 0x1.ebfce50fac4f3p-13; // poly_scaled[1] (p-3/N/N, N=32)
+    const double c2 = 0x1.62e42ff0c52d6p-6;  // poly_scaled[2]
+    // glibc compiles these three as FMA (default -ffp-contract=fast).
+    double zp = __fma_rn(c0, r, c1);
+    double r2 = __dmul_rn(r, r);
+    double y = __fma_rn(c2, r, 1.0);
+    y = __fma_rn(zp, r2, y);
+    y = __dmul_rn(y, s);
+    return (float)y;
+}
+
+TEZLLM_DEV __forceinline__ float dev_sigmoid_glibc(float x) {
+    return __fdiv_rn(1.0f, __fadd_rn(1.0f, dev_expf_glibc(-x)));
+}
+
 // Depthwise causal conv1d + state shift, one thread per channel. Reads the
 // (k-1) history slots and the current input, writes silu(sum) to `out`, then
 // shifts this channel's history slots left and appends the current input.
@@ -2429,6 +2493,30 @@ __global__ void hc_gated_mean_kernel(const float* __restrict__ xn,
     mixed[d] = sum * inv_hc;
 }
 
+// ---------------------------------------------------------------------------
+// T-032: hyper-connection residual combine, device-resident decode path.
+// res[c*e + d] += block_out[d] * w  with  w = 2 * sigmoid(inject[c]).
+// Bit-exact against the host loop it replaces (`2.0 * sigmoid(inject[c])`,
+// then mul-then-add with no FMA): glibc expf sigmoid, explicit __fmul_rn /
+// __fadd_rn so hipcc cannot contract the multiply into the add.
+// Grid (hc, ceil(e/256)), block 256.
+// ---------------------------------------------------------------------------
+__global__ void hc_combine_kernel(float* __restrict__ res,
+                                  const float* __restrict__ block_out,
+                                  const float* __restrict__ inject,
+                                  int e, int hc) {
+    __shared__ float wsh;
+    if (threadIdx.x == 0) {
+        wsh = __fmul_rn(2.0f, dev_sigmoid_glibc(inject[blockIdx.x]));
+    }
+    __syncthreads();
+    int d = blockIdx.y * blockDim.x + threadIdx.x;
+    if (d < e) {
+        int idx = blockIdx.x * e + d;
+        res[idx] = __fadd_rn(res[idx], __fmul_rn(block_out[d], wsh));
+    }
+}
+
 // MoE down weighted sum on device: out[d] = Σ_slot w[slot] * dn[slot*e + d].
 // `dn` holds one [e] down-projection output per slot (experts, then shared
 // expert); `w` holds the matching weights (expert weights, then shared gate).
@@ -2443,6 +2531,235 @@ __global__ void moe_reduce_kernel(const float* __restrict__ dn,
         sum = fmaf(w[s], dn[(long long)s * e + d], sum);
     }
     out[d] = sum;
+}
+
+// ---------------------------------------------------------------------------
+// T-032: device-side MoE router — softmax, top-k, gate scaling, the shared
+// gate and the batched-GEMV descriptors for one MoE layer, in one launch
+// (one block, 256 threads; n_expert <= 256).
+//
+// Bit-exact against the host path it replaces (the reference forward):
+//   - softmax: max fold (exact, order-independent), glibc expf of (v - max),
+//     left-fold sum in INDEX order from 0.0, per-element fdiv;
+//   - top-k: k passes of an ascending-index scan with strict `>`, so ties go
+//     to the lower index — identical to Rust's stable descending sort;
+//   - weight sum: left fold over the k slots in SORT order (not index order),
+//     clamped at 2^-14, per-element fdiv;
+//   - shared gate: strictly sequential (no-FMA) dot of ffn_gate_inp_shexp
+//     with x, then the glibc sigmoid;
+//   - descriptors: the exact GemvMultiDesc / row_cum values the host-built
+//     plain gemv_batch path produces (same weight base + r0*row_bytes, same
+//     mode / n_blocks / rows / cols, y at the row_cum prefix offsets).
+// The arithmetic-sensitive parts keep their exact serial order (sum, weight
+// fold, shared-gate dot) on thread 0; the order-free parts (exp, max,
+// top-k selection, products, descriptor build) use the whole block.
+// ---------------------------------------------------------------------------
+__global__ void moe_router_kernel(const float* __restrict__ logits,
+                                  const float* __restrict__ x,
+                                  const float* __restrict__ shexp_gate,
+                                  const uint8_t* __restrict__ gate_w,
+                                  const uint8_t* __restrict__ up_w,
+                                  const uint8_t* __restrict__ down_w,
+                                  const uint8_t* __restrict__ sh_gate_w,
+                                  const uint8_t* __restrict__ sh_up_w,
+                                  const uint8_t* __restrict__ sh_down_w,
+                                  float* __restrict__ gu_y,
+                                  float* __restrict__ dn_y,
+                                  const float* __restrict__ act,
+                                  int* __restrict__ ids,
+                                  float* __restrict__ wgt,
+                                  GemvMultiDesc* __restrict__ descs,
+                                  int* __restrict__ gu_cum,
+                                  int* __restrict__ dn_cum,
+                                  int n_expert, int n_used, int ff, int e,
+                                  long long rb_ge, long long rb_de,
+                                  long long rb_shg, long long rb_shd,
+                                  int mode_ge, int nb_ge,
+                                  int mode_de, int nb_de,
+                                  int mode_sh) {
+    __shared__ float sprob[256];  // exp(v - max), then probs
+    __shared__ float smax[8];     // per-32-lane-group maxes
+    __shared__ float ssum;
+    __shared__ unsigned staken[8]; // selected-expert bits (n_expert <= 256)
+    __shared__ float sv[8];        // per-warp top-k candidates (T-032 fast path)
+    __shared__ int sidx[8];
+    __shared__ float sprod[2048];  // shared-gate dot products (e <= 2048)
+    int t = threadIdx.x;
+
+    // 1) max over the logits (exact: max has no rounding). 32-lane groups
+    //    reduce by shuffle; the 8 group maxes fold on thread 0.
+    float m = (t < n_expert) ? logits[t] : -INFINITY;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, m, off);
+        if (o > m) m = o;
+    }
+    if ((t & 31) == 0) smax[t >> 5] = m;
+    __syncthreads();
+    if (t == 0) {
+        float bm = smax[0];
+        for (int grp = 1; grp < 8; ++grp) {
+            if (smax[grp] > bm) bm = smax[grp];
+        }
+        smax[0] = bm;
+    }
+    __syncthreads();
+    const float maxv = smax[0];
+
+    // 2) per-element exp(v - max), glibc-bit-exact.
+    if (t < n_expert) sprob[t] = dev_expf_glibc(__fsub_rn(logits[t], maxv));
+    __syncthreads();
+
+    // 3) sum: left fold in index order (matches `out.iter().sum()`), then
+    //    probs = exp / sum (fdiv).
+    if (t == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < n_expert; ++i) s = __fadd_rn(s, sprob[i]);
+        ssum = s;
+    }
+    __syncthreads();
+    if (t < n_expert) sprob[t] = __fdiv_rn(sprob[t], ssum);
+    __syncthreads();
+
+    // 4) top-k + weights + shared gate. Bit-exact vs the serial original:
+    //    - top-k picks the lexicographic max of (prob desc, index asc), a
+    //      total order, so any reduction tree reproduces the serial
+    //      "first strict max wins ties" scan exactly (no arithmetic).
+    //    - the shared-gate dot keeps the exact serial left fold; only the
+    //      elementwise products (independent __fmul_rn) move to parallel
+    //      strided loads staged through shared memory.
+    if (t < 8) staken[t] = 0u;
+    __syncthreads();
+    float wsum = 0.0f;
+    for (int slot = 0; slot < n_used; ++slot) {
+        bool live = (t < n_expert) && ((staken[t >> 5] >> (t & 31)) & 1u) == 0;
+        float v = live ? sprob[t] : -INFINITY;
+        int idx = live ? t : 0x7fffffff;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, v, off);
+            int oi = __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, idx, off);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if ((t & 31) == 0) {
+            sv[t >> 5] = v;
+            sidx[t >> 5] = idx;
+        }
+        __syncthreads();
+        if (t == 0) {
+            float bv = sv[0];
+            int best = sidx[0];
+            for (int grp = 1; grp < 8; ++grp) {
+                if (sv[grp] > bv || (sv[grp] == bv && sidx[grp] < best)) {
+                    bv = sv[grp];
+                    best = sidx[grp];
+                }
+            }
+            staken[best >> 5] |= 1u << (best & 31);
+            ids[slot] = best;
+            wgt[slot] = bv;
+            wsum = __fadd_rn(wsum, bv); // left fold in SORT order
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        const float CLAMP = 6.103515625e-5f; // 2^-14
+        float wc = wsum > CLAMP ? wsum : CLAMP;
+        for (int slot = 0; slot < n_used; ++slot) {
+            wgt[slot] = __fdiv_rn(wgt[slot], wc);
+        }
+    }
+    // shared gate: products in parallel (coalesced strided loads), then the
+    // exact left fold on thread 0 from shared memory (no FMA, glibc order).
+    for (int i = t; i < e; i += blockDim.x) {
+        sprod[i] = __fmul_rn(shexp_gate[i], x[i]);
+    }
+    __syncthreads();
+    if (t == 0) {
+        float acc = 0.0f;
+        int i = 0;
+        for (; i + 8 <= e; i += 8) {
+            float p0 = sprod[i],     p1 = sprod[i + 1];
+            float p2 = sprod[i + 2], p3 = sprod[i + 3];
+            float p4 = sprod[i + 4], p5 = sprod[i + 5];
+            float p6 = sprod[i + 6], p7 = sprod[i + 7];
+            acc = __fadd_rn(acc, p0);
+            acc = __fadd_rn(acc, p1);
+            acc = __fadd_rn(acc, p2);
+            acc = __fadd_rn(acc, p3);
+            acc = __fadd_rn(acc, p4);
+            acc = __fadd_rn(acc, p5);
+            acc = __fadd_rn(acc, p6);
+            acc = __fadd_rn(acc, p7);
+        }
+        for (; i < e; ++i) acc = __fadd_rn(acc, sprod[i]);
+        wgt[n_used] = dev_sigmoid_glibc(acc);
+    }
+    __syncthreads(); // ids[] visible to the descriptor build below
+
+    // 5) row prefix-sums: every gu group has ff rows, every dn group e rows,
+    //    so cum[g] = g * rows (monotonic, as gemv_multi_warp_kernel requires).
+    int n_gu = 2 * n_used + 2;
+    int n_dn = n_used + 1;
+    for (int g = t; g <= n_gu; g += blockDim.x) gu_cum[g] = g * ff;
+    for (int g = t; g <= n_dn; g += blockDim.x) dn_cum[g] = g * e;
+
+    // 6) descriptors. Groups 0..n_gu-1 are the gate/up batch (all reading x);
+    //    groups n_gu..n_gu+n_dn-1 are the down batch (reading the SwiGLU
+    //    activations slot by slot). Expert row bases mirror the host's
+    //    `w_base + r0 * row_bytes` with r0 = id * rows.
+    for (int gi = t; gi < n_gu + n_dn; gi += blockDim.x) {
+        GemvMultiDesc d;
+        if (gi < n_gu) {
+            int slot = gi >> 1;
+            bool is_up = (gi & 1) != 0;
+            d.rows = ff;
+            d.cols = e;
+            d.x = x;
+            d.y = gu_y + (long long)gi * ff;
+            if (slot < n_used) {
+                long long r0 = (long long)ids[slot] * ff;
+                d.w = (is_up ? up_w : gate_w) + r0 * rb_ge;
+                d.mode = mode_ge;
+                d.n_blocks = nb_ge;
+                d.row_bytes = rb_ge;
+            } else {
+                d.w = is_up ? sh_up_w : sh_gate_w;
+                d.mode = mode_sh;
+                d.n_blocks = 0;
+                d.row_bytes = rb_shg;
+            }
+        } else {
+            int g = gi - n_gu;
+            d.rows = e;
+            d.cols = ff;
+            d.x = act + (long long)g * ff;
+            d.y = dn_y + (long long)g * e;
+            if (g < n_used) {
+                long long r0 = (long long)ids[g] * e;
+                d.w = down_w + r0 * rb_de;
+                d.mode = mode_de;
+                d.n_blocks = nb_de;
+                d.row_bytes = rb_de;
+            } else {
+                d.w = sh_down_w;
+                d.mode = mode_sh;
+                d.n_blocks = 0;
+                d.row_bytes = rb_shd;
+            }
+        }
+        descs[gi] = d;
+    }
+}
+
+// T-032 test hook: dev_expf_glibc over `n` inputs (bit-exactness sweep vs
+// host glibc expf; see the ignored GPU tests in lib.rs).
+__global__ void dev_expf_kernel(const float* __restrict__ x, unsigned* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float_as_uint(dev_expf_glibc(x[i]));
 }
 
 // ---------------------------------------------------------------------------
@@ -4129,6 +4446,39 @@ int32_t tezllm_hc_gated_mean(const float* xn, const float* gate, float* mixed,
                              int32_t e, int32_t hc, float inv_hc) {
     dim3 grid((unsigned)((e + 255) / 256)), block(256);
     hc_gated_mean_kernel<<<grid, block>>>(xn, gate, mixed, e, hc, inv_hc);
+    return launch_ok();
+}
+
+// T-032: device-resident decode path kernels.
+int32_t tezllm_hc_combine(float* res, const float* block_out, const float* inject,
+                          int32_t e, int32_t hc) {
+    dim3 grid((unsigned)hc, (unsigned)((e + 255) / 256)), block(256);
+    hc_combine_kernel<<<grid, block>>>(res, block_out, inject, e, hc);
+    return launch_ok();
+}
+
+int32_t tezllm_moe_router(const float* logits, const float* x, const float* shexp_gate,
+                          const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
+                          const uint8_t* sh_gate_w, const uint8_t* sh_up_w, const uint8_t* sh_down_w,
+                          float* gu_y, float* dn_y, const float* act,
+                          int32_t* ids, float* wgt, GemvMultiDesc* descs,
+                          int32_t* gu_cum, int32_t* dn_cum,
+                          int32_t n_expert, int32_t n_used, int32_t ff, int32_t e,
+                          int64_t rb_ge, int64_t rb_de, int64_t rb_shg, int64_t rb_shd,
+                          int32_t mode_ge, int32_t nb_ge, int32_t mode_de, int32_t nb_de,
+                          int32_t mode_sh) {
+    dim3 grid(1), block(256);
+    moe_router_kernel<<<grid, block>>>(
+        logits, x, shexp_gate, gate_w, up_w, down_w, sh_gate_w, sh_up_w, sh_down_w,
+        gu_y, dn_y, act, ids, wgt, descs, gu_cum, dn_cum,
+        n_expert, n_used, ff, e, rb_ge, rb_de, rb_shg, rb_shd,
+        mode_ge, nb_ge, mode_de, nb_de, mode_sh);
+    return launch_ok();
+}
+
+int32_t tezllm_dev_expf(const float* x, unsigned* out, int32_t n) {
+    dim3 grid((unsigned)((n + 255) / 256)), block(256);
+    dev_expf_kernel<<<grid, block>>>(x, out, n);
     return launch_ok();
 }
 

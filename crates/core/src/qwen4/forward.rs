@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use tezllm_hip::{Buffer, Pinned};
+use tezllm_hip::{Buffer, GemvMultiDesc, Pinned};
 
 use crate::qwen4::weights::{
     self, bytes_to_f32_slice, f32_slice_to_bytes, GemvReq, HostTensor, Q4Layer, Qwen4Weights,
@@ -523,6 +523,39 @@ impl DevSsm {
         Ok(self.normed.ptr().cast::<f32>())
     }
 
+    /// T-032: run one SSM step when `self.input` is already filled on device
+    /// (the qkvz/ba gemv_multi writes `[qkv | z | ba]` straight into it). No
+    /// upload; returns the gated-norm output `[d_inner]` device pointer.
+    fn step_ptr_from_device(&mut self, slot: usize) -> Result<*const f32> {
+        let l = &self.layers[slot];
+        let input_ptr = self.input.ptr().cast::<f32>();
+        let z_ptr = unsafe { input_ptr.add(self.channels) };
+        let ba_ptr = unsafe { input_ptr.add(self.channels + self.d_inner) };
+        unsafe {
+            tezllm_hip::ssm_step(
+                input_ptr,
+                z_ptr,
+                ba_ptr,
+                l.conv_state.ptr().cast::<f32>(),
+                l.state.ptr().cast::<f32>(),
+                l.conv_w.ptr().cast::<f32>(),
+                l.norm_w.ptr().cast::<f32>(),
+                l.dt.ptr().cast::<f32>(),
+                self.conv_out.ptr().cast::<f32>(),
+                self.normed.ptr().cast::<f32>(),
+                self.channels,
+                self.d_inner,
+                self.d_state,
+                self.n_k_heads,
+                self.n_v_heads,
+                self.k,
+                self.eps,
+                self.scale,
+            )
+        }?;
+        Ok(self.normed.ptr().cast::<f32>())
+    }
+
     /// Run one SSM step and download the gated-norm output `[d_inner]`.
     fn step(&mut self, slot: usize, qkvz: &[f32], ba: &[f32]) -> Result<Vec<f32>> {
         self.step_ptr(slot, qkvz, ba)?;
@@ -586,23 +619,22 @@ struct DevHc {
 }
 
 impl DevHc {
-    /// Run one `hc_mix` (or head mixer when `want_inject` is false) on device.
-    /// `norm_ptr` is the device norm buffer for this mixer; `down`/`up` are
-    /// GPU-backed tensors. Returns `(mixed, inject)`; `inject` is empty for
-    /// the head mixer.
-    fn run(
+    /// Kernel chain only (no upload/download): grouped RMSNorm -> down GEMV
+    /// -> up GEMV -> gated mean, all on device. Shared by [`Self::run`] (host
+    /// round trip) and [`Self::run_from_device`] (device-resident); identical
+    /// kernels and scratch buffers give identical bits.
+    #[allow(clippy::too_many_arguments)]
+    fn run_chain(
         &mut self,
-        res_hc: &[f32],
+        res_dev: *const f32,
         norm_ptr: *const f32,
         down: &HostTensor,
         up: &HostTensor,
         want_inject: bool,
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.in_pin.store(&f32_slice_to_bytes(res_hc))?;
-        self.res.copy_from_pinned(&self.in_pin, res_hc.len() * 4)?;
+    ) -> Result<()> {
         unsafe {
             tezllm_hip::hc_rmsnorm(
-                self.res.ptr().cast::<f32>(),
+                res_dev,
                 norm_ptr,
                 self.xn.ptr().cast::<f32>(),
                 self.e,
@@ -727,6 +759,25 @@ impl DevHc {
                 1.0 / self.hc as f32,
             )?;
         }
+        Ok(())
+    }
+
+    /// Run one `hc_mix` (or head mixer when `want_inject` is false) on device
+    /// with a host round trip: upload `res_hc`, run [`Self::run_chain`], then
+    /// download `mixed` (+ `inject`). `norm_ptr` is the device norm buffer for
+    /// this mixer; `down`/`up` are GPU-backed tensors. Returns `(mixed,
+    /// inject)`; `inject` is empty for the head mixer.
+    fn run(
+        &mut self,
+        res_hc: &[f32],
+        norm_ptr: *const f32,
+        down: &HostTensor,
+        up: &HostTensor,
+        want_inject: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.in_pin.store(&f32_slice_to_bytes(res_hc))?;
+        self.res.copy_from_pinned(&self.in_pin, res_hc.len() * 4)?;
+        self.run_chain(self.res.ptr().cast::<f32>(), norm_ptr, down, up, want_inject)?;
         self.mixed.download_to_pinned(&mut self.out_pin, self.e * 4)?;
         let mixed = bytes_to_f32_slice(&self.out_pin.take(self.e * 4));
         let inject = if want_inject {
@@ -736,6 +787,30 @@ impl DevHc {
             Vec::new()
         };
         Ok((mixed, inject))
+    }
+
+    /// T-032: run one `hc_mix` fully device-resident. `res_dev` is the
+    /// persistent `[hc*e]` residual (already on device, kept current by the
+    /// device `hc_combine`). The kernel chain is identical to [`Self::run`],
+    /// but `mixed` and `inject` stay on device and are returned as pointers
+    /// (no download); `inject` is null for the head mixer.
+    fn run_from_device(
+        &mut self,
+        res_dev: *const f32,
+        norm_ptr: *const f32,
+        down: &HostTensor,
+        up: &HostTensor,
+        want_inject: bool,
+    ) -> Result<(*const f32, *const f32)> {
+        self.run_chain(res_dev, norm_ptr, down, up, want_inject)?;
+        Ok((
+            self.mixed.ptr().cast::<f32>(),
+            if want_inject {
+                self.inject.ptr().cast::<f32>()
+            } else {
+                std::ptr::null()
+            },
+        ))
     }
 }
 
@@ -756,6 +831,54 @@ struct DevMoe {
     wgt: Buffer,
     wgt_pin: Pinned,
     out_pin: Pinned,
+    // --- T-032 device-resident router outputs (built by `moe_router_kernel`) ---
+    /// Per-trunk-layer shared-expert gate rows `ffn_gate_inp_shexp` `[e]`,
+    /// uploaded once; layer `il` lives at offset `il * e`.
+    shexp_gates: Buffer,
+    /// top-k expert ids `[n_used]` (device), written by the router kernel.
+    ids: Buffer,
+    /// `gemv_multi` descriptors for the gu batch `(2*n_used + 2)` then the dn
+    /// batch `(n_used + 1)`, written by the router kernel.
+    descs: Buffer,
+    /// row prefix sums for the gu batch `[n_gu + 1]` (device).
+    gu_cum: Buffer,
+    /// row prefix sums for the dn batch `[n_dn + 1]` (device).
+    dn_cum: Buffer,
+    /// router logits `[n_expert]` (device): `ffn_gate_inp @ ffn_in`, the
+    /// router kernel's input.
+    router_logits: Buffer,
+}
+
+// ---------------------------------------------------------------------------
+// T-032: device-resident decode orchestration
+// ---------------------------------------------------------------------------
+
+/// Persistent device state for the fully device-resident decode step
+/// ([`Qwen4Forward::forward_token_dev_res`]): the residual stream never
+/// leaves the device between mixers, so the only host↔device traffic per
+/// token is one initial residual upload, the PLE round trip, one qkv
+/// download + one attn_out upload per full-attention layer, and the final
+/// logits + residual downloads. Active only when the SSM/HC/MoE device
+/// paths are all present and `TEZLLM_DEV_RES` is not `0`.
+struct DevRes {
+    /// Persistent residual `[hc*e]` (stream-major) — the decode-time source
+    /// of truth for `res_hc`, kept current by the device `hc_combine`.
+    res: Buffer,
+    /// Download/upload scratch for `res` (PLE round trip + final handoff).
+    res_pin: Pinned,
+    /// Shared attention qkv output `[q_full + 2*kv_dim]` floats (one buffer,
+    /// reused by every full-attention layer; consumed within the layer).
+    qkv: Buffer,
+    /// Download scratch for the qkv slice the host attention needs.
+    qkv_pin: Pinned,
+    /// H2D scratch for the host-computed attention output `[n_head*head_dim]`.
+    attn_in: Buffer,
+    attn_in_pin: Pinned,
+    /// Shared block output `[e]` (ssm_out / wo target) feeding `hc_combine`.
+    blk_out: Buffer,
+    /// Head logits `[vocab]` (device) + download scratch.
+    logits: Buffer,
+    logits_pin: Pinned,
 }
 
 /// Parallel GQA attention job: worker `w` handles heads `w, w+n, …`, each
@@ -854,10 +977,14 @@ pub struct Qwen4Forward {
     /// Device scratch for the MoE gate/up → SwiGLU → down chain (GPU path
     /// only; `None` on the CPU path or when `TEZLLM_DEV_MOE=0`).
     dev_moe: std::cell::RefCell<Option<DevMoe>>,
+    /// T-032: device-resident decode orchestration (GPU path only; `None`
+    /// when any of the SSM/HC/MoE device paths is unavailable or
+    /// `TEZLLM_DEV_RES=0`).
+    dev_res: std::cell::RefCell<Option<DevRes>>,
 }
 
 impl Qwen4Forward {
-    pub fn new(w: Qwen4Weights, cfg: Qwen4Config, n_trunk: usize) -> Result<Self> {
+    pub fn new(mut w: Qwen4Weights, cfg: Qwen4Config, n_trunk: usize) -> Result<Self> {
         // M-RoPE (text): all position components equal, so it reduces to a
         // standard RoPE with theta_P = pos * freq_base^(-2P/n_dims), applied
         // NEOX-style to pairs (P, P + n_dims/2) within the first n_dims dims.
@@ -1046,18 +1173,70 @@ impl Qwen4Forward {
         {
             let ff = cfg.expert_ffn;
             let n_used = cfg.expert_used;
+            let e = cfg.n_embd;
+            // Shared-expert gate rows for every trunk layer, uploaded once
+            // (the router kernel reads layer `il` at offset `il * e`).
+            let mut shexp = vec![0.0f32; n_trunk * e];
+            for (i, l) in w.layers.iter().enumerate().take(n_trunk) {
+                shexp[i * e..(i + 1) * e].copy_from_slice(&l.ffn_gate_inp_shexp);
+            }
+            let n_gu = 2 * n_used + 2;
+            let n_dn = n_used + 1;
             Some(DevMoe {
                 gu: Buffer::alloc((2 * n_used + 2) * ff * 4)?,
                 act: Buffer::alloc((n_used + 1) * ff * 4)?,
-                dn: Buffer::alloc((n_used + 1) * cfg.n_embd * 4)?,
-                out: Buffer::alloc(cfg.n_embd * 4)?,
+                dn: Buffer::alloc((n_used + 1) * e * 4)?,
+                out: Buffer::alloc(e * 4)?,
                 wgt: Buffer::alloc((n_used + 1) * 4)?,
                 wgt_pin: Pinned::alloc((n_used + 1) * 4)?,
-                out_pin: Pinned::alloc(cfg.n_embd * 4)?,
+                out_pin: Pinned::alloc(e * 4)?,
+                shexp_gates: Buffer::upload(&f32_slice_to_bytes(&shexp))?,
+                ids: Buffer::alloc(n_used * 4)?,
+                descs: Buffer::alloc((n_gu + n_dn) * std::mem::size_of::<GemvMultiDesc>())?,
+                gu_cum: Buffer::alloc((n_gu + 1) * 4)?,
+                dn_cum: Buffer::alloc((n_dn + 1) * 4)?,
+                router_logits: Buffer::alloc(cfg.expert_count * 4)?,
             })
         } else {
             None
         };
+
+        // T-032: device-resident decode orchestration — only when all three
+        // device paths are present (the orchestration chains their kernels)
+        // and not disabled.
+        let dev_res = if dev_ssm.is_some() && dev_hc.is_some() && dev_moe.is_some()
+            && std::env::var("TEZLLM_DEV_RES").map(|v| v != "0").unwrap_or(true)
+        {
+            let e = cfg.n_embd;
+            let hc = cfg.hc_count;
+            let q_full = cfg.n_head * 2 * cfg.head_dim;
+            let kv_dim = cfg.n_head_kv * cfg.head_dim;
+            Some(DevRes {
+                res: Buffer::alloc(hc * e * 4)?,
+                res_pin: Pinned::alloc(hc * e * 4)?,
+                qkv: Buffer::alloc((q_full + 2 * kv_dim) * 4)?,
+                qkv_pin: Pinned::alloc((q_full + 2 * kv_dim) * 4)?,
+                attn_in: Buffer::alloc(cfg.n_head * cfg.head_dim * 4)?,
+                attn_in_pin: Pinned::alloc(cfg.n_head * cfg.head_dim * 4)?,
+                blk_out: Buffer::alloc(e * 4)?,
+                logits: Buffer::alloc(cfg.vocab_size * 4)?,
+                logits_pin: Pinned::alloc(cfg.vocab_size * 4)?,
+            })
+        } else {
+            None
+        };
+
+        // T-032: the keep-awake heartbeat exists for the hybrid path, where
+        // the GPU idles between host-driven GEMVs and pays a post-idle wake
+        // penalty on every launch. The device-resident orchestration keeps
+        // the device busy with back-to-back kernels instead, and the
+        // heartbeat's ~1 launch per 25µs then queue-serializes against
+        // decode — measured ~2.7ms/token of wasted GPU time on Qwen4-35B
+        // (heartbeat-off decode is faster). Stop it whenever the device path
+        // is active; `TEZLLM_HEARTBEAT` still controls the fallback path.
+        if dev_res.is_some() {
+            drop(w.heartbeat.take());
+        }
 
         Ok(Self {
             w,
@@ -1072,6 +1251,7 @@ impl Qwen4Forward {
             dev_ssm: std::cell::RefCell::new(dev_ssm),
             dev_hc: std::cell::RefCell::new(dev_hc),
             dev_moe: std::cell::RefCell::new(dev_moe),
+            dev_res: std::cell::RefCell::new(dev_res),
         })
     }
 
@@ -1608,13 +1788,6 @@ impl Qwen4Forward {
         pos: usize,
         dump: &mut DumpSink,
     ) -> Result<Vec<f32>> {
-        let cfg = &self.cfg;
-
-        let n_head = cfg.n_head; // 16
-        let n_head_kv = cfg.n_head_kv; // 2
-        let head_dim = cfg.head_dim; // 256
-        let kv_dim = n_head_kv * head_dim;
-
         // q (gated: 2*head_dim per head), k, v all share the input x → one
         // batched launch (all Q8_0).
         let q_t = layer.attn_q.as_ref().unwrap();
@@ -1626,6 +1799,37 @@ impl Qwen4Forward {
         let q_full = &qkv[0]; // [n_head * 2 * head_dim]
         let k_cur = &qkv[1]; // [kv_dim]
         let v_cur = &qkv[2]; // [kv_dim]
+
+        let attn_out =
+            self.attn_core(il, layer, q_full, k_cur, v_cur, k_cache, v_cache, pos, dump);
+        let wo = layer.attn_output.as_ref().unwrap().gemv(&attn_out);
+        dump.dump(&format!("{il}.wo_out"), &wo);
+        Ok(wo)
+    }
+
+    /// Host-side attention math shared by [`Self::attn_layer_cache`] and the
+    /// T-032 device path: per-head q/k norms, RoPE, KV-cache write, parallel
+    /// causal attention and the sigmoid gate. Takes the projected q/k/v
+    /// (host slices) and returns the gated attention output
+    /// `[n_head * head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_core(
+        &self,
+        il: usize,
+        layer: &Q4Layer,
+        q_full: &[f32],
+        k_cur: &[f32],
+        v_cur: &[f32],
+        k_cache: &mut Vec<f32>,
+        v_cache: &mut Vec<f32>,
+        pos: usize,
+        dump: &mut DumpSink,
+    ) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let n_head = cfg.n_head; // 16
+        let n_head_kv = cfg.n_head_kv; // 2
+        let head_dim = cfg.head_dim; // 256
+        let kv_dim = n_head_kv * head_dim;
 
         // per-head q norm (rms over head_dim) on the query half; gate is the
         // second half. The norm weight is shared across heads ([head_dim]).
@@ -1706,9 +1910,7 @@ impl Qwen4Forward {
             attn_out[i] *= sigmoid(gate[i]);
         }
         dump.dump(&format!("{il}.attn_gated"), &attn_out);
-        let wo = layer.attn_output.as_ref().unwrap().gemv(&attn_out);
-        dump.dump(&format!("{il}.wo_out"), &wo);
-        Ok(wo)
+        attn_out
     }
 
     /// Batched full-attention block: q/k/v projections via GEMM, then
@@ -2227,6 +2429,11 @@ impl Qwen4Forward {
         state: &mut Qwen4State,
         dump: &mut DumpSink,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        // T-032: fully device-resident decode when all device paths are live
+        // (and not disabled with TEZLLM_DEV_RES=0).
+        if self.dev_res.borrow().is_some() {
+            return self.forward_token_dev_res(token, state, dump);
+        }
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_count;
 
@@ -2317,6 +2524,438 @@ impl Qwen4Forward {
         };
         dump.dump("logits", &logits);
         Ok((logits, res_hc))
+    }
+
+    /// T-032: fully device-resident decode step. Same math as
+    /// [`Self::forward_token_h`] — identical kernels in identical order, so
+    /// greedy output is bit-identical — but `res_hc` never leaves the device
+    /// between mixers. Per-token host↔device traffic: one residual upload,
+    /// the PLE round trip, one qkv download + one attn_out upload per
+    /// full-attention layer, and the final logits + residual downloads
+    /// (~27 syncs/token vs ~160 on the round-trip path). Per-layer dumps are
+    /// dropped on this path (they would each cost a download); use
+    /// `TEZLLM_DEV_RES=0` for the dump-complete round-trip path.
+    fn forward_token_dev_res(
+        &mut self,
+        token: usize,
+        state: &mut Qwen4State,
+        dump: &mut DumpSink,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_count;
+
+        // embedding → hc identical streams (host; uploaded once below)
+        let emb = self.w.token_embd.row(token)?;
+        let mut res_hc = vec![0.0f32; hc * e];
+        for c in 0..hc {
+            res_hc[c * e..(c + 1) * e].copy_from_slice(&emb);
+        }
+        // PLE token window: the current token lands at the last index
+        state.ple_tokens.push(token as i32);
+
+        dump.dump("tok_embd", &emb);
+        dump.dump("hc_init", &res_hc);
+
+        let pos = state.n_tok;
+        // A fresh sequence (pos 0) resets the device-resident SSM state.
+        if pos == 0 {
+            if let Some(d) = self.dev_ssm.borrow().as_ref() {
+                d.reset()?;
+            }
+        }
+
+        // Upload the initial residual; `res` is the source of truth from here.
+        {
+            let mut dr = self.dev_res.borrow_mut();
+            let dr = dr.as_mut().unwrap();
+            dr.res_pin.store(&f32_slice_to_bytes(&res_hc))?;
+            dr.res.copy_from_pinned(&dr.res_pin, hc * e * 4)?;
+        }
+        let res_dev = {
+            let dr = self.dev_res.borrow();
+            dr.as_ref().unwrap().res.ptr().cast::<f32>()
+        };
+
+        for il in 0..self.n_trunk {
+            // PLE runs on host over the residual: one round trip around it.
+            if self.is_ple[il] {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_PLE);
+                {
+                    let mut dr = self.dev_res.borrow_mut();
+                    let dr = dr.as_mut().unwrap();
+                    dr.res.download_to_pinned(&mut dr.res_pin, hc * e * 4)?;
+                }
+                let mut res_host = {
+                    let dr = self.dev_res.borrow();
+                    bytes_to_f32_slice(&dr.as_ref().unwrap().res_pin.take(hc * e * 4))
+                };
+                self.ple(il, &mut res_host, token, state, dump)?;
+                dump.dump(&format!("{il}.ple_out"), &res_host);
+                {
+                    let mut dr = self.dev_res.borrow_mut();
+                    let dr = dr.as_mut().unwrap();
+                    dr.res_pin.store(&f32_slice_to_bytes(&res_host))?;
+                    dr.res.copy_from_pinned(&dr.res_pin, hc * e * 4)?;
+                }
+            }
+
+            // --- attn mixer on device: rmsnorm → down → lo → up → gated mean
+            let (mixed_dev, inject_a_dev) = {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
+                let layer = &self.w.layers[il];
+                let norm_ptr = {
+                    let dh = self.dev_hc.borrow();
+                    dh.as_ref().unwrap().norms[il].0.ptr().cast::<f32>()
+                };
+                let mut dh = self.dev_hc.borrow_mut();
+                let r = dh.as_mut()
+                    .unwrap()
+                    .run_from_device(
+                        res_dev,
+                        norm_ptr,
+                        &layer.hc_attn_down_inject,
+                        &layer.hc_attn_up,
+                        true,
+                    )?;
+                r
+            };
+
+            // --- block: SSM recurrence or attention, device-in/device-out
+            let blk_out_dev = if self.cfg.is_full_attn(il) {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_ATTN);
+                let r = self.attn_block_dev(il, mixed_dev, state, pos, dump)?;
+                r
+            } else {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_SSM);
+                let r = self.ssm_block_dev(il, mixed_dev)?;
+                r
+            };
+
+            // --- hc_combine: res += block_out * 2*sigmoid(inject), on device
+            {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
+                unsafe {
+                    tezllm_hip::hc_combine(res_dev as *mut f32, blk_out_dev, inject_a_dev, e, hc)?;
+                }
+            }
+
+            // --- ffn mixer on device
+            let (ffn_in_dev, inject_f_dev) = {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
+                let layer = &self.w.layers[il];
+                let norm_ptr = {
+                    let dh = self.dev_hc.borrow();
+                    dh.as_ref().unwrap().norms[il].1.ptr().cast::<f32>()
+                };
+                let mut dh = self.dev_hc.borrow_mut();
+                let r = dh.as_mut()
+                    .unwrap()
+                    .run_from_device(
+                        res_dev,
+                        norm_ptr,
+                        &layer.hc_ffn_down_inject,
+                        &layer.hc_ffn_up,
+                        true,
+                    )?;
+                r
+            };
+
+            // --- MoE on device: router gemv → router kernel → gu/dn batches
+            {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_MOE);
+                self.moe_block_dev(il, ffn_in_dev)?;
+            }
+
+            // --- hc_combine for the FFN branch (MoE output is DevMoe.out)
+            {
+                let _t = PhaseTimer::start(weights::PROFILE_COMP_HC);
+                let moe_out_dev = {
+                    let dm = self.dev_moe.borrow();
+                    dm.as_ref().unwrap().out.ptr().cast::<f32>()
+                };
+                unsafe {
+                    tezllm_hip::hc_combine(res_dev as *mut f32, moe_out_dev, inject_f_dev, e, hc)?;
+                }
+            }
+        }
+        state.n_tok += 1;
+
+        // --- head: mixer + output projection, on device
+        let head_out_dev = {
+            let _t = PhaseTimer::start(weights::PROFILE_COMP_HEAD);
+            let head = &self.w.head;
+            let norm_ptr = {
+                let dh = self.dev_hc.borrow();
+                dh.as_ref().unwrap().head_norm.ptr().cast::<f32>()
+            };
+            let mut dh = self.dev_hc.borrow_mut();
+            dh.as_mut()
+                .unwrap()
+                .run_from_device(res_dev, norm_ptr, &head.hc_down, &head.hc_up, false)?
+                .0
+        };
+        {
+            let _t = PhaseTimer::start(weights::PROFILE_COMP_HEAD);
+            let logits_dev = {
+                let dr = self.dev_res.borrow();
+                dr.as_ref().unwrap().logits.ptr().cast::<f32>()
+            };
+            self.w.head.output.gemv_dev_to_dev(head_out_dev, logits_dev)?;
+        }
+
+        // Final downloads: logits (sampler) + residual (MTP draft handoff).
+        let (logits, res_out) = {
+            let mut dr = self.dev_res.borrow_mut();
+            let dr = dr.as_mut().unwrap();
+            dr.logits.download_to_pinned(&mut dr.logits_pin, self.cfg.vocab_size * 4)?;
+            let logits = bytes_to_f32_slice(&dr.logits_pin.take(self.cfg.vocab_size * 4));
+            dr.res.download_to_pinned(&mut dr.res_pin, hc * e * 4)?;
+            let res_out = bytes_to_f32_slice(&dr.res_pin.take(hc * e * 4));
+            (logits, res_out)
+        };
+        Ok((logits, res_out))
+    }
+
+    /// T-032: SSM block, fully on device: qkvz/ba batched GEMV straight into
+    /// the SSM input buffer, conv + recurrence + gated norm on the resident
+    /// state, then `ssm_out` into the shared block-output buffer. Returns the
+    /// device pointer of that buffer (`[e]` floats).
+    fn ssm_block_dev(&mut self, il: usize, x_dev: *const f32) -> Result<*const f32> {
+        let layer = &self.w.layers[il];
+        let slot = self.ssm_slot[il];
+
+        // qkvz + ba in one device-in/device-out batched launch into the SSM
+        // input buffer (`[qkv | z | ba]` layout, as `step_ptr_from_device`
+        // expects). Descriptors are constant per layer → desc-cache hit.
+        {
+            let qkvz_t = layer.attn_qkv_gate.as_ref().unwrap();
+            let ba_t = layer.ssm_beta_alpha.as_ref().unwrap();
+            let input_dev = {
+                let ds = self.dev_ssm.borrow();
+                ds.as_ref().unwrap().input.ptr().cast::<f32>()
+            };
+            self.w.gemv_batch_to_device_from_device(
+                &[GemvReq::full(qkvz_t), GemvReq::full(ba_t)],
+                &[x_dev, x_dev],
+                input_dev,
+            )?;
+        }
+
+        // conv + recurrence + gated norm on the resident state; the normed
+        // output feeds ssm_out directly.
+        let normed_dev = {
+            let mut ds = self.dev_ssm.borrow_mut();
+            ds.as_mut().unwrap().step_ptr_from_device(slot)?
+        };
+
+        let blk_dev = {
+            let dr = self.dev_res.borrow();
+            dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
+        };
+        layer.ssm_out.as_ref().unwrap().gemv_dev_to_dev(normed_dev, blk_dev)?;
+        let out = {
+            let dr = self.dev_res.borrow();
+            dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
+        };
+        Ok(out)
+    }
+
+    /// T-032: full-attention block. qkv projection on device, the
+    /// norm/RoPE/KV-write/attention/gate math on host (it reads the host KV
+    /// caches and runs on the worker pool — [`Self::attn_core`]), then the wo
+    /// projection on device. One qkv download + one attn_out upload per
+    /// layer. Returns the device pointer of the shared block-output buffer.
+    fn attn_block_dev(
+        &mut self,
+        il: usize,
+        x_dev: *const f32,
+        state: &mut Qwen4State,
+        pos: usize,
+        dump: &mut DumpSink,
+    ) -> Result<*const f32> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let slot = self.kv_slot[il];
+
+        let n_head = cfg.n_head;
+        let n_head_kv = cfg.n_head_kv;
+        let head_dim = cfg.head_dim;
+        let kv_dim = n_head_kv * head_dim;
+        let q_full = n_head * 2 * head_dim;
+
+        // q/k/v projection: device-in/device-out into the shared qkv buffer.
+        {
+            let q_t = layer.attn_q.as_ref().unwrap();
+            let k_t = layer.attn_k.as_ref().unwrap();
+            let v_t = layer.attn_v.as_ref().unwrap();
+            let qkv_dev = {
+                let dr = self.dev_res.borrow();
+                dr.as_ref().unwrap().qkv.ptr().cast::<f32>()
+            };
+            self.w.gemv_batch_to_device_from_device(
+                &[GemvReq::full(q_t), GemvReq::full(k_t), GemvReq::full(v_t)],
+                &[x_dev, x_dev, x_dev],
+                qkv_dev,
+            )?;
+        }
+
+        // Download the qkv slice (36 KiB) and run the exact host attention
+        // math over it.
+        let mut attn_out = vec![0.0f32; n_head * head_dim];
+        {
+            let mut dr = self.dev_res.borrow_mut();
+            let dr = dr.as_mut().unwrap();
+            dr.qkv
+                .download_to_pinned(&mut dr.qkv_pin, (q_full + 2 * kv_dim) * 4)?;
+            let qkv = bytes_to_f32_slice(&dr.qkv_pin.take((q_full + 2 * kv_dim) * 4));
+            attn_out = self.attn_core(
+                il,
+                layer,
+                &qkv[..q_full],
+                &qkv[q_full..q_full + kv_dim],
+                &qkv[q_full + kv_dim..],
+                &mut state.k_cache[slot],
+                &mut state.v_cache[slot],
+                pos,
+                dump,
+            );
+        }
+
+        // Upload the gated attention output and project on device.
+        let wo_in_dev = {
+            let mut dr = self.dev_res.borrow_mut();
+            let dr = dr.as_mut().unwrap();
+            dr.attn_in_pin.store(&f32_slice_to_bytes(&attn_out))?;
+            dr.attn_in
+                .copy_from_pinned(&dr.attn_in_pin, attn_out.len() * 4)?;
+            dr.attn_in.ptr().cast::<f32>()
+        };
+        let blk_dev = {
+            let dr = self.dev_res.borrow();
+            dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
+        };
+        layer.attn_output.as_ref().unwrap().gemv_dev_to_dev(wo_in_dev, blk_dev)?;
+        let out = {
+            let dr = self.dev_res.borrow();
+            dr.as_ref().unwrap().blk_out.ptr().cast::<f32>()
+        };
+        Ok(out)
+    }
+
+    /// T-032: MoE FFN, fully on device: router GEMV → router kernel
+    /// (softmax + top-k + gate scaling + shared gate + the gu/dn
+    /// `gemv_multi` descriptors) → gate/up batch → SwiGLU → down batch →
+    /// weighted reduce into the shared `out` buffer. The host never sees the
+    /// expert logits or the expert weights' descriptors.
+    fn moe_block_dev(&self, il: usize, x_dev: *const f32) -> Result<()> {
+        let cfg = &self.cfg;
+        let layer = &self.w.layers[il];
+        let n_expert = cfg.expert_count;
+        let n_used = cfg.expert_used;
+        let e = cfg.n_embd;
+        let ff = cfg.expert_ffn;
+
+        // Router logits on device: ffn_gate_inp (F32) @ ffn_in.
+        {
+            let logits_dev = {
+                let dm = self.dev_moe.borrow();
+                dm.as_ref().unwrap().router_logits.ptr().cast::<f32>()
+            };
+            layer.ffn_gate_inp.gemv_dev_to_dev(x_dev, logits_dev)?;
+        }
+
+        // One launch: softmax + top-k + gate scaling + shared gate + the
+        // gu/dn descriptors (bit-exact vs the host router math, see the
+        // `moe_router_bit_exact_vs_host` GPU test).
+        {
+            let dm = self.dev_moe.borrow();
+            let dm = dm.as_ref().unwrap();
+            let ge = layer.ffn_gate_exps.gpu.as_ref().unwrap();
+            let ue = layer.ffn_up_exps.gpu.as_ref().unwrap();
+            let de = layer.ffn_down_exps.gpu.as_ref().unwrap();
+            let shg = layer.ffn_gate_shexp.gpu.as_ref().unwrap();
+            let shu = layer.ffn_up_shexp.gpu.as_ref().unwrap();
+            let shd = layer.ffn_down_shexp.gpu.as_ref().unwrap();
+            let rb = |t: &HostTensor| tezllm_hip::refcpu::row_bytes(t.dtype, t.cols).expect("row_bytes");
+            let mode = |dt: i32| tezllm_hip::gemv_mode_of(dt).expect("gemv mode");
+            unsafe {
+                tezllm_hip::moe_router(
+                    dm.router_logits.ptr().cast::<f32>(),
+                    x_dev,
+                    dm.shexp_gates.ptr().cast::<f32>().add(il * e),
+                    ge.w.ptr(),
+                    ue.w.ptr(),
+                    de.w.ptr(),
+                    shg.w.ptr(),
+                    shu.w.ptr(),
+                    shd.w.ptr(),
+                    dm.gu.ptr().cast::<f32>(),
+                    dm.dn.ptr().cast::<f32>(),
+                    dm.act.ptr().cast::<f32>(),
+                    dm.ids.ptr().cast::<i32>(),
+                    dm.wgt.ptr().cast::<f32>(),
+                    dm.descs.ptr().cast::<GemvMultiDesc>(),
+                    dm.gu_cum.ptr().cast::<i32>(),
+                    dm.dn_cum.ptr().cast::<i32>(),
+                    n_expert,
+                    n_used,
+                    ff,
+                    e,
+                    rb(&layer.ffn_gate_exps),
+                    rb(&layer.ffn_down_exps),
+                    rb(&layer.ffn_gate_shexp),
+                    rb(&layer.ffn_down_shexp),
+                    mode(layer.ffn_gate_exps.dtype),
+                    (layer.ffn_gate_exps.cols / 256) as i32,
+                    mode(layer.ffn_down_exps.dtype),
+                    (layer.ffn_down_exps.cols / 256) as i32,
+                    mode(layer.ffn_gate_shexp.dtype),
+                )?;
+            }
+        }
+
+        // gate/up batch (device-built descs) → SwiGLU → down batch → reduce.
+        {
+            let dm = self.dev_moe.borrow();
+            let dm = dm.as_ref().unwrap();
+            let n_gu = 2 * n_used + 2;
+            let n_dn = n_used + 1;
+            let descs = dm.descs.ptr().cast::<GemvMultiDesc>();
+            unsafe {
+                tezllm_hip::gemv_multi(
+                    descs,
+                    dm.gu_cum.ptr().cast::<i32>(),
+                    n_gu,
+                    n_gu * ff,
+                )?;
+            }
+            unsafe {
+                tezllm_hip::swiglu_multi(
+                    dm.gu.ptr().cast::<f32>(),
+                    dm.act.ptr().cast::<f32>(),
+                    n_used + 1,
+                    ff,
+                )?;
+            }
+            unsafe {
+                tezllm_hip::gemv_multi(
+                    descs.add(n_gu),
+                    dm.dn_cum.ptr().cast::<i32>(),
+                    n_dn,
+                    n_dn * e,
+                )?;
+            }
+            unsafe {
+                tezllm_hip::moe_reduce(
+                    dm.dn.ptr().cast::<f32>(),
+                    dm.wgt.ptr().cast::<f32>(),
+                    dm.out.ptr().cast::<f32>(),
+                    n_used + 1,
+                    e,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Forward several tokens through the trunk in one batched pass.

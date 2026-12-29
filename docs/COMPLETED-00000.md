@@ -449,3 +449,51 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   per-launch host gaps were never the bottleneck; GEMV DRAM bandwidth is.
   Kept behind the flag as a verified no-op; the real lever is GEMV bandwidth
   (see T-019). Also landed: residual adds fused into RMSNorm (`rmsnorm_add`).
+
+### T-032 · Qwen4 device-resident decode (kill per-layer D2H round trips)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-29
+- **Summary:** Make Qwen4-35B-A3B decode fully device-resident — no per-layer
+  host↔device round trips — raising decode from 29.8 best / 29.6 mean tok/s
+  toward ≥45 tok/s best (stretch 55+), with byte-identical greedy output.
+- **Description:** Profiling shows Qwen4 decode is serialization-bound: ~160
+  host↔device syncs/token (MoE wall ~12 ms/token vs ~4.4 ms of kernel time),
+  while the per-token GEMV traffic (~3.07 GB at the 240–247 GB/s roofline)
+  implies a ~12.5–13 ms/token kernel floor. Scope: (1) device-resident
+  `res_hc` — the hyper-connection residual never leaves the device (no
+  per-layer D2H of res_hc/mixed/inject); (2) device-side `hc_combine` (new
+  kernel if needed); (3) device-side MoE router — softmax/top-8 over 256
+  experts, clamped-sum weights and the shared-expert sigmoid gate computed on
+  device (a fused one-launch router+top-k+gate-scale kernel is allowed), the
+  host never sees expert logits; (4) launch reduction only where cheap. Out of
+  scope: HIP graph capture, screened head for Qwen4, Qwen3 kernel work, MTP
+  revival. Acceptance: greedy output byte-identical before/after (`--temp 0`;
+  FP re-association is NOT acceptable — if a kernel change alters rounding,
+  stop and report); new kernels need `#[ignore]` GPU tests vs refcpu/CPU; the
+  `TEZLLM_DEV_SSM=0` / `TEZLLM_DEV_HC=0` / `TEZLLM_DEV_MOE=0` kill switches
+  keep working (device path default-on, fallback preserved); Qwen3-4B must not
+  regress.
+- **Completed:** 2026-12-29
+- **Done note:** Device-resident decode orchestration (`forward_token_dev_res`,
+  gated on dev_ssm+dev_hc+dev_moe and `TEZLLM_DEV_RES!=0`): `res_hc` stays on
+  device between mixers; new bit-exact kernels `hc_combine_kernel` and a fused
+  one-launch `moe_router_kernel` (softmax/top-8/clamped weights/shared gate +
+  the gu/dn `gemv_multi` descriptors, host never sees expert logits), with
+  `dev_expf_glibc` (glibc-expf-bit-exact device exp) behind both; attention
+  keeps its host math via a shared `attn_core` (KV cache stays host). Per-token
+  syncs ~160 → ~27. The router kernel's first cut was 8x too slow (179 us/launch:
+  serial top-k + serial shared-gate dot); rewritten as a parallel
+  lexicographic-max top-k reduction + product-parallel dot keeping the exact
+  serial left folds → 21.8 us, still bit-exact. The hybrid-path keep-awake
+  heartbeat (~1 launch/25 us queue-serializing against decode, ~2.7 ms/token)
+  is now dropped whenever the device path is active. Result: Qwen4-35B decode
+  **35.2 best / 34.9 mean tok/s** vs 29.8/29.6 baseline (+18%; short of the
+  >=45 bar — the remainder is GPU-bandwidth-bound: ssm 6.9 + moe 10.4 + hc 4.8 +
+  attn 2.6 + head 2.5 ms/token of a ~29.5 ms GPU-bound token, see BENCHMARKS.md).
+  Greedy byte-identical on 3 prompts; all 4 kill switches
+  (`TEZLLM_DEV_RES/MOE/HC/SSM=0`) fall back to the round-trip path with
+  identical output; 38/38 hip `--ignored` GPU tests pass serially (two
+  tolerance tests flake under parallel load, pass alone — pre-existing);
+  Qwen3-4B unchanged (59.9 best, "Paris.").

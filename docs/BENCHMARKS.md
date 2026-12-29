@@ -952,3 +952,53 @@ GPU saving plus the smaller D2H (607 KB -> ~50 KB) and host argmax
 drift-dominated (within-pair thermal drift ~0.4-0.5 ms/token), so the
 probe numbers are the record. `bench` 32-token decode with
 `--gemv-mmvq --fuse-qk --head-screen`: 56.4 tok/s.
+
+## 2026-12-29 — T-032 Qwen4 device-resident decode
+
+`res_hc` now stays on the device for the whole decode step: one residual
+upload at token start, the PLE round trip (layer 1), one qkv download +
+attn_out upload per full-attn layer (the KV cache is host-resident, so
+attention math stays host — extracted as `attn_core`, shared with the
+round-trip path so the bits cannot diverge), and the final logits +
+residual downloads. ~27 syncs/token vs ~160. New bit-exact kernels:
+`hc_combine_kernel` (res += block_out * 2*sigmoid(inject)) and a fused
+one-launch `moe_router_kernel` — softmax, top-8 of 256, clamped-sum
+weights, shared-gate sigmoid, and the gu/dn `gemv_multi` descriptors —
+so the host never sees expert logits; `dev_expf_glibc` (constant-table
+expf, bit-exact vs glibc on 702k adversarial inputs) backs both. The
+hybrid-path keep-awake heartbeat (~1 launch/25 us, ~1360/token) is now
+dropped whenever the device path is active — it queue-serialized against
+decode for ~2.7 ms/token.
+
+First cut was SLOWER than baseline (27.0 vs 30.6 best, heartbeat on):
+GPU-timeline span == wall (event-pair timers, 640-deep pool) proved the
+step GPU-bound, and per-phase attribution put 17.7 ms/token in MoE —
+`moe_router_kernel` alone was 179 us/launch (stage bisect: 173 us in the
+serial top-k scan + serial shared-gate dot). Rewritten bit-exactly:
+top-k as a parallel lexicographic-max reduction over (prob desc, index
+asc) — a total order, so any tree reproduces the serial tie-break — and
+the dot's products parallelized into shared memory with the exact left
+fold kept on thread 0: 179 -> 21.8 us/launch, `moe_router_bit_exact_vs_host`
+still clean (ids/tie-break, weights, cums, all 27 descriptors).
+
+Qwen4-35B-A3B, 64-token greedy decode, best/mean of 3 (heartbeat gating
+on by default now):
+  baseline (round-trip path)   29.8 / 29.6
+  device path, pre-fix         27.0 / 26.9   (heartbeat on; 29.2 with it off)
+  device path, final           35.2 / 34.9   (+18%)
+Post-fix GPU phase attribution (ms/token, TEZLLM_T032_STATS during
+diagnosis; span ~= wall, so all of it is kernel time):
+  ssm 6.97 | moe 10.41 (gu 3.54, dn 2.94, router_gemv 1.23,
+  router_kern 1.41, swiglu 0.24, reduce 0.29) | hc 4.83 (82 mixers,
+  ~6 launches each) | attn 2.60 | head 2.54 | ple 0.66 | combine 0.63
+Honest gap: the >=45 bar is not met. The remaining token is dominated by
+bandwidth-bound GEMVs (gu ~122, dn ~89, ssm_out/qkvz ~150 GB/s in
+sequence) and the hc chain's launch count — kernel-bandwidth work
+(T-021 territory), not orchestration; the ~41 tok/s ceiling estimate
+from the phase budget holds. Correctness: greedy byte-identical on 3
+prompts (96 tokens, temp 0) and on all 4 kill-switch configs
+(TEZLLM_DEV_RES/MOE/HC/SSM=0 -> round-trip path, identical text);
+38/38 hip --ignored GPU tests pass serially (gemv/gemv_mmvq tolerance
+tests flake under parallel load, pass alone — pre-existing). Qwen3-4B
+unchanged: 59.9 best with --gemv-mmvq --fuse-qk --head-screen,
+"The capital of France is Paris."
