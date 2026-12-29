@@ -74,6 +74,24 @@ fn mmvq_2warp_enabled() -> bool {
     *ONCE.get_or_init(|| std::env::var("TEZLLM_MMVQ_2WARP").is_ok())
 }
 
+/// Weight read-ahead on a side stream (T-030). Default off.
+fn readahead_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("TEZLLM_READAHEAD").is_ok())
+}
+
+/// Read-ahead slice size in MiB (T-030); default 12 (gufo's best of 4/8/12
+/// with a 32 MB L2).
+fn readahead_mb() -> usize {
+    static ONCE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        std::env::var("TEZLLM_READAHEAD_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12)
+    })
+}
+
 /// Persistent Q4_K GEMV (T-028 fallback). Default off.
 fn persistent_enabled() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -271,6 +289,8 @@ pub struct GpuBackend {
     /// token, so re-uploading them per group costs a sync copy each time.
     mmvq_desc_cache: Vec<u8>,
     mmvq_cum_cache: Vec<i32>,
+    /// Dummy scratch for the read-ahead kernel (T-030).
+    readahead_dummy: Buffer,
     // Batched-prefill scratch (T-015): [MAX_BATCH][...] row-major matrices.
     // Only used when TEZLLM_PREFILL_GEMM is set; the single-token path never
     // touches them, so disabling the flag restores the old behaviour exactly.
@@ -342,6 +362,7 @@ impl GpuBackend {
             mmvq_cum: Buffer::alloc(5 * 4)?,
             mmvq_desc_cache: Vec::new(),
             mmvq_cum_cache: Vec::new(),
+            readahead_dummy: Buffer::alloc(4)?,
             xb: Buffer::alloc(MAX_BATCH * e * 4)?,
             hb: Buffer::alloc(MAX_BATCH * e * 4)?,
             qkvb: Buffer::alloc(MAX_BATCH * (qdim + 2 * kvdim) * 4)?,
@@ -516,6 +537,25 @@ impl GpuBackend {
                     (lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, v),
                 ],
             )?;
+            // Weight read-ahead (T-030): warm layer l's gate/up weights
+            // on the side stream while attention + o-proj (latency-bound
+            // at short context) run on the main stream.
+            if readahead_enabled() {
+                let budget = readahead_mb() << 20;
+                let gate_b = lw.ffn_gate.buf.size();
+                let up_b = lw.ffn_up.buf.size();
+                let d = self.readahead_dummy.ptr().cast::<f32>();
+                unsafe {
+                    let n_gate = budget.min(gate_b) & !7usize;
+                    if n_gate > 0 {
+                        hip::readahead(lw.ffn_gate.ptr(), n_gate, d)?;
+                    }
+                    let n_up = budget.saturating_sub(gate_b).min(up_b) & !7usize;
+                    if n_up > 0 {
+                        hip::readahead(lw.ffn_up.ptr(), n_up, d)?;
+                    }
+                }
+            }
             unsafe {
                 if fuse_qk_enabled() {
                     // Fused front-end (T-025): norm + RoPE + cache writes

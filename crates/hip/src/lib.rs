@@ -73,6 +73,10 @@ pub struct MmvqGroupDesc {
 
 extern "C" {
     fn hipStreamCreate(stream: *mut *mut c_void) -> i32;
+    fn hipStreamCreateWithFlags(stream: *mut *mut c_void, flags: u32) -> i32;
+    fn tezllm_readahead(
+        w: *const c_void, bytes: i64, dummy: *mut f32, stream: *mut c_void,
+    ) -> i32;
     fn hipStreamDestroy(stream: *mut c_void) -> i32;
     fn hipStreamBeginCapture(stream: *mut c_void, mode: i32) -> i32;
     fn hipStreamEndCapture(stream: *mut c_void, graph: *mut *mut c_void) -> i32;
@@ -737,6 +741,45 @@ pub unsafe fn stream_create() -> Result<u64> {
 
 pub unsafe fn stream_destroy(stream: u64) -> Result<()> {
     check(hipStreamDestroy(stream as usize as *mut c_void))
+}
+
+/// Lazy singleton stream for weight read-ahead (T-030). Never destroyed;
+/// read-ahead kernels only read weights, so they need no synchronization
+/// with the main stream.
+static READAHEAD_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub unsafe fn readahead_stream() -> Result<u64> {
+    let cur = READAHEAD_STREAM.load(Ordering::Relaxed);
+    if cur != 0 {
+        return Ok(cur);
+    }
+    // Non-blocking: the legacy default stream must not synchronize with
+    // this stream (a blocking stream would serialize every main-stream
+    // kernel behind the prefetch, turning it into pure overhead).
+    let mut stream: *mut c_void = std::ptr::null_mut();
+    check(hipStreamCreateWithFlags(&mut stream, 1 /* hipStreamNonBlocking */))?;
+    let stream = stream as usize as u64;
+    match READAHEAD_STREAM.compare_exchange(0, stream, Ordering::SeqCst, Ordering::Relaxed) {
+        Ok(_) => Ok(stream),
+        Err(prev) => {
+            let _ = stream_destroy(stream);
+            Ok(prev)
+        }
+    }
+}
+
+/// Warm `bytes` of `w` into L2 on the read-ahead stream (T-030).
+/// `dummy` must be a live device float; the kernel only writes it in an
+/// unreachable branch (to keep the loads alive).
+pub unsafe fn readahead(w: *const c_void, bytes: usize, dummy: *mut f32) -> Result<()> {
+    // During HIP-graph capture the wrappers run on the capture stream;
+    // a side stream cannot be captured alongside it, so read-ahead is
+    // simply skipped (graph mode then runs without it).
+    if CURRENT_STREAM.load(Ordering::Relaxed) != 0 {
+        return Ok(());
+    }
+    let stream = readahead_stream()? as usize as *mut c_void;
+    finish(tezllm_readahead(w, bytes as i64, dummy, stream))
 }
 
 pub unsafe fn graph_begin_capture(stream: u64) -> Result<()> {

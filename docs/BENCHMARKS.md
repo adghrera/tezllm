@@ -889,3 +889,16 @@ cooperative kernel was not built. The fallback persistent Q4_K GEMV
 amortization was not the bottleneck. Campaign result: fuse-qk is the
 only end-to-end win (+2.5 tok/s); group/2warp/persistent are neutral
 and stay flag-off.
+
+
+## 2026-12-28 — T-030 weight read-ahead (negative)
+
+gufo-inspired read-ahead (one word per 64-byte line, non-blocking side
+stream) behind `--readahead` / `TEZLLM_READAHEAD=1`, default off. A
+blocking stream serialized the pipeline behind the prefetch (44 tok/s);
+non-blocking fixed that but no slice size beat the baseline in
+interleaved runs (54.7/50.8/49.0 vs 51.3/48.5/49.2 at 4 MiB; 1-12 MiB
+all level or slower). tezllm's idle DRAM windows are fragmented across
+~10 kernel boundaries per layer and the prefetch contends with the
+bandwidth-bound QKV/o GEMVs. Keep off; T-029 (sketch-screened head,
+which reduces bytes instead of overlapping them) is the better fit.

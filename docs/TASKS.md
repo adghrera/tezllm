@@ -694,6 +694,64 @@ Unless told otherwise, work the highest-priority incomplete task first.
   decode: 56.4 with 2warp+mmvq+fuse-qk vs 56.3 mmvq+fuse-qk. The pair
   split does not lift Q4_K gate/up end-to-end; kept behind the flag.
 
+### T-030 · Weight read-ahead on a second stream (gufo-inspired)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Warm the next big weight into L2 while latency-bound kernels run,
+  on a side HIP stream, as gufo does (+2.4-3.0% AR decode there).
+- **Description:** tezllm's decode reads ~64 MB/layer of weights but takes ~507
+  us/layer, i.e. only ~53% of the DRAM roofline; the idle windows are the
+  latency-bound elementwise kernels (norms, fused front-end, attention at short
+  context, swiglu) plus launch gaps. gufo's retained fix launches a "read-ahead"
+  kernel on a second stream that touches one word per 64-byte cache line (one
+  load in flight per thread, ~6 blocks, ~12 MiB chunks) so DRAM starts streaming
+  the next weight while the current compute runs. Transfer: right after the QKV
+  group of layer `l`, prefetch a slice of layer `l`'s gate+up weights (the
+  biggest per-layer read, 28 MB) on a side stream, overlapping attention +
+  o-proj + rmsnorm. Slice size tunable (`TEZLLM_READAHEAD_MB`, default 12;
+  gufo found 12 MiB best of 4/8/12 with a 32 MB L2). Prefetch kernels only read
+  weights and write a dummy scratch, so no synchronization with the main stream
+  is needed; correctness is unaffected (read-read overlap). Do NOT prefetch
+  beside bandwidth-bound kernels (gufo rejected that: contention).
+- **Feature flag:** `TEZLLM_READAHEAD=1` env var (plus `--readahead` CLI flag);
+  **default off**. Qwen3-only. `TEZLLM_READAHEAD_MB` sizes the slice.
+- **Landed 2026-12-28 (negative, kept flag-off):** `readahead_kernel` (one
+  word per 64-byte line, one load in flight per thread, 6 blocks) +
+  non-blocking side stream + `--readahead`. First attempt used a blocking
+  stream and serialized the whole pipeline behind the prefetch (44 vs 52
+  tok/s); with `hipStreamNonBlocking` the interference went away but no
+  size won: interleaved A/B, 64-token decode, baseline 54.7/50.8/49.0 vs
+  read-ahead 51.3/48.5/49.2 (4 MiB; 1/2/6/8/12 MiB all level or slower).
+  Unlike gufo, whose sparse-attention layers give long DRAM-idle windows,
+  tezllm's per-layer idle time is fragmented across ~10 short kernel
+  boundaries, and the prefetch mostly contends with the bandwidth-bound
+  QKV/o GEMVs. Rejected for Qwen3 decode; code kept behind the flag.
+
+### T-029 · Screened greedy output head (gufo-inspired sketch)
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-28
+- **Summary:** Bound every lm_head logit row from a 2-bit dithered sketch
+  (2.25 bits/value) and compute exact logits only for rows that can still win
+  greedy selection.
+- **Description:** The Q6_K lm_head (151936x2560, 319 MB) is the single biggest
+  GEMV of the token (~1.3 ms). gufo's screened head (head_sketch.hpp) stores a
+  per-32-value-block scale plus 2-bit dithered codes: c = floor(1.5(w/s + 1) +
+  u_j) with a fixed per-column dither u_j, so a row's sketch error is a sum of
+  independent sub-Gaussian terms; z = 8.3256 gives a slack bound that fails with
+  probability <= 2^-50 per row. Greedy top-1: scan the sketch (S_r, slack_r),
+  Lmax = max lower bound; candidates = rows with upper bound >= Lmax; compute
+  exact logits only for candidates (the true argmax is provably among them);
+  argmax. gufo: greedy head 1,244 -> 653 us, AR +2.9-6.9% end-to-end. tezllm:
+  sketch scan ~109 MB (~0.55 ms) vs 319 MB full (~1.3 ms), saving ~0.6 ms/token
+  (~3%). Greedy-only, no penalties/logprobs; falls back to the full GEMV
+  otherwise. Sketch built at load time behind the flag (~109 MB extra VRAM).
+- **Feature flag:** `TEZLLM_HEAD_SCREEN=1` env var (plus `--head-screen` CLI
+  flag); **default off**. Qwen3-only, greedy path only.
+
 ### T-028 · Persistent Qwen3 decode layer kernel
 
 - **Priority:** Medium

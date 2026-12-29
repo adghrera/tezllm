@@ -129,6 +129,12 @@ enum Cmd {
         #[arg(long)]
         gemv_group: bool,
 
+        /// Weight read-ahead on a side stream (T-030, Qwen3 only):
+        /// warm the next gate/up weight into L2 while attention runs.
+        /// Same as TEZLLM_READAHEAD=1. Off by default.
+        #[arg(long)]
+        readahead: bool,
+
         /// HIP graphs (T-016): capture one decode step and replay it per
         /// token. Same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
@@ -231,6 +237,12 @@ enum Cmd {
         #[arg(long)]
         gemv_group: bool,
 
+        /// Weight read-ahead on a side stream (T-030, Qwen3 only):
+        /// warm the next gate/up weight into L2 while attention runs.
+        /// Same as TEZLLM_READAHEAD=1. Off by default.
+        #[arg(long)]
+        readahead: bool,
+
         /// HIP graphs (T-016): same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
         hip_graphs: bool,
@@ -292,6 +304,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             gemv_mmvq,
             fuse_qk,
             gemv_group,
+            readahead,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -312,6 +325,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if gemv_group {
                 std::env::set_var("TEZLLM_GEMV_GROUP", "1");
+            }
+            if readahead {
+                std::env::set_var("TEZLLM_READAHEAD", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
@@ -377,6 +393,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             gemv_mmvq,
             fuse_qk,
             gemv_group,
+            readahead,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -397,6 +414,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if gemv_group {
                 std::env::set_var("TEZLLM_GEMV_GROUP", "1");
+            }
+            if readahead {
+                std::env::set_var("TEZLLM_READAHEAD", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");

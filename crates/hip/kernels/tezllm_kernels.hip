@@ -3740,6 +3740,40 @@ int32_t tezllm_cache_write_fp16(uint16_t* cache, const float* src, const int* po
     return launch_ok();
 }
 
+// Weight read-ahead (T-030, gufo-inspired): touch one word per 64-byte
+// cache line, one load in flight per thread, so DRAM starts streaming a
+// weight into L2 while latency-bound kernels run on the main stream.
+// The result word is written to a dummy scratch so the loads are not
+// eliminated; the scratch is never read.
+__global__ void readahead_kernel(const uint8_t* __restrict__ w,
+                                 float* __restrict__ dummy,
+                                 long long bytes) {
+    long long lines = bytes >> 6;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    uint32_t acc = 0;
+    for (long long line = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         line < lines; line += stride) {
+        acc ^= *reinterpret_cast<const uint32_t*>(w + (line << 6));
+    }
+    if (acc == 0xDEADBEEFu) dummy[0] = 1.f;  // never true; defeats DCE
+}
+
+// Read-ahead of `bytes` of `w` on an explicit stream (T-030).
+int32_t tezllm_readahead(const void* w, long long bytes, float* dummy,
+                         hipStream_t stream) {
+    if (bytes <= 0) return -1;
+    // ~6 blocks of 256 threads (gufo's retained shape): enough requests in
+    // flight to keep DRAM busy without starving the concurrent GEMV.
+    int threads = 256;
+    long long lines = bytes >> 6;
+    int blocks = (int)((lines + threads - 1) / threads);
+    if (blocks > 6) blocks = 6;
+    if (blocks < 1) blocks = 1;
+    readahead_kernel<<<dim3((unsigned)blocks), dim3((unsigned)threads), 0, stream>>>(
+        (const uint8_t*)w, dummy, bytes);
+    return launch_ok();
+}
+
 int32_t tezllm_qk_norm_rope_cache(float* q, const float* wq, float* k, const float* wk,
                                    const float* v, float* k_cache, float* v_cache,
                                    const int* pos_ptr, int32_t n_head, int32_t n_kv,
