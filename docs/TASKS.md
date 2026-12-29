@@ -945,4 +945,86 @@ Unless told otherwise, work the highest-priority incomplete task first.
   orchestration): make the HC GEMVs efficient at their real shapes — split
   count / vector width / occupancy; any split change moves the reduce order,
   so greedy identity must be re-verified against the same reference set
-  before the default flips.
+  before the default flips. (T-036 pursued this lever to its conclusion: the
+  GEMVs are at the bandwidth floor for this design and the bar is
+  unreachable for any shippable kernel — see the T-036 note below; the fused
+  path stays opt-in.)
+
+### T-036 · HC GEMV efficiency at real shapes (finish T-035: flip fused default)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-29
+- **Summary:** Make the Qwen4 hyper-connection GEMVs (trunk down [260, 8192]
+  Q8_0 + up [8192, 256] Q8_0, per mixer ~4.5 MB) efficient at their real
+  shapes — split count / vector width / occupancy / work distribution inside
+  `hc_mix_fused_kernel` and the per-launch kernels — target hc phase
+  5.04 → ≤ 3.5 ms/tok and a reproducible ≥ 3% token-wall gain, then flip
+  `TEZLLM_QWEN4_HC_FUSED` default ON and close T-035+T-036 together.
+- **Description:** T-035 fused the HC chain into one launch per mixer (485 →
+  81 launches/token, bit-exact) but the HC phase is still ~5.04 ms/token
+  (fused 4.50 + combine 0.54) because the GEMVs themselves run ~90 GB/s
+  (4.5 MB/mixer in 55.6 µs) — latency-bound at 256-260 output rows against
+  40 CUs. Diagnose first (standalone async-cold bandwidth at the real shapes
+  vs in-fused effective rate; grid-too-small vs VGPR occupancy cliffs
+  96/120/144/192/240 vs vector-width stalls vs phase serialization), then
+  tune: split counts, vector width, occupancy, work distribution. Changes
+  must land in BOTH the fused kernel and the per-launch kernels (the
+  kill-switch path stays correct and benefits). Numerics: split/reduction
+  order changes are allowed (T-019/T-033 precedent) BUT greedy output must be
+  byte-identical on the full reference set (/tmp/opencode/t035_refs, RUNBOOK)
+  in every shipping mode (fused default / opt-in / kill-switch × screening
+  ON/OFF); any divergence = find the flipped logit + margin, report, do not
+  ship silently. Dequant stays exact vs refcpu.
+- **Acceptance:** (1) hc phase ≤ 3.5 ms/tok on the fused path (phase/stats
+  evidence, alternating A/B); (2) reproducible token-wall gain ≥ 3% vs the
+  per-launch default path (same-window alternation, ≥ 3 pairs); (3) greedy
+  byte-identical on the full reference set in all modes; (4) workspace +
+  `tezllm-hip -- --ignored` tests green (hc_mix_fused_bit_exact_vs_per_launch
+  kept, extended if shapes/splits change); (5) Qwen3 untouched ("Paris." +
+  bench 57.5-61.5 best); (6) bench sanity ≥ 44.5 best in a good window
+  (stretch, not a hard gate if 1-2 are reproducibly met); (7) if all pass:
+  flip `TEZLLM_QWEN4_HC_FUSED` default ON and archive T-035+T-036; otherwise
+  ship what won with honest notes (T-033/T-035 precedent).
+- **Progress (2026-12-29) — PARTIAL, left open; default stays OFF:** two
+  bit-exact kernel wins landed (shared by the fused and per-launch paths),
+  but gates 1-2 are mathematically unreachable for any shippable kernel —
+  analysis below; per acceptance rule 7 the fused path ships opt-in and both
+  tasks stay open. Landed (both bit-exact vs per-launch on trunk 260x8192 +
+  head 256x8192; FMA order pinned): (stage 1) combined uint32 payload load
+  (`q8_load_payload4`) + 2-pair software-pipelined load-ahead in
+  `q8_warp_row_acc_range`/`_silu` — fused regs 87→72, no-split down warp
+  +57% standalone; (stage 2) silu hoist — the fused P1 reduce epilogue
+  stores `silu(v * inv)` into `lo_inject`, P2 runs plain
+  `q8_warp_row_acc` — fused regs 72→52;
+  `hc_mix_fused_bit_exact_vs_per_launch` extended for the hoisted silu
+  (hc_lo_kernel as oracle). Validated: workspace + `tezllm-hip --ignored`
+  green (46/46 serial); greedy 24/24 byte-identical vs the T-035 refs
+  (default/fused/kill-switch × screening ON/OFF × 4 prompts). Measured
+  (stats harness, contested window — `flash_serve` resident): hc 5.04 →
+  4.58 ms/tok (fused 4.04 @ ~50 µs/mix mean + combine 0.54); token wall
+  26.50 vs per-launch 27.03 ms/tok (−1.97%, 1 clean pair — gate 2's ≥3% not
+  reproducibly met). All T-036 diagnostic scaffolding (probe test, diag
+  FFI, grid/splits env overrides) removed before commit. Why the bar
+  misses (clean-window standalone probes, cold roofline ~187 GB/s):
+  (a) the fused kernel is at its bandwidth floor — P1 down GEMV = 180 GB/s
+  (96% of roofline); the take protocol costs only ~5 µs of a 36.6 µs launch
+  (skip-ALL residual 11.7 µs = publishes + spin-waits + launch); phase
+  marginals P0 4.6 / P1 12.6 / P2 9.3 / P3 ~0 µs. (b) Gate 1 needs fused
+  ≤ 36.5 µs/mix in production (3.5 ms = fused×81 + combine 0.54); the best
+  work-stealing config (splits 4, grid 160) is 38.8 µs standalone — above
+  the bar with a ZERO production gap, and production is strictly worse
+  (90-105 GB/s in-prod vs 108-135 standalone; 81 small launches vs one big
+  head launch at 124 GB/s). (c) Static-stride assignment (33-36 µs — the
+  only variant that fits under 36.5) deadlocks whenever grid > effective
+  co-residency: 48.5 s hang → device reset → HIP 719; with `flash_serve`
+  co-residency is in [160, 240) vs the theoretical 320. Work-stealing is
+  deadlock-free at ANY grid by design (resident blocks claim all items) and
+  that guarantee is preserved — static is unshippable as a default.
+  (d) Combine-fusion is impossible: `hc_combine` consumes the attention/SSM/
+  MoE block output (the block runs between mixer and combine). (e) Config
+  sweep (splits {2,4} × grid {80,160}) found no production winner; splits=4
+  deprioritized (refs captured at 2 — both paths would move together).
+  Remaining levers are out of scope: smaller HC weight bytes (K-quant/
+  AF4-class compression halves the 4.5 MB/mixer — the only way past the
+  bandwidth floor) or HIP graph capture (excluded by the task).

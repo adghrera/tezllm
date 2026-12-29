@@ -491,13 +491,13 @@ __global__ void gemv_q6k_warp_kernel(const uint8_t* __restrict__ W,
 
 // ---------------------------------------------------------------------------
 // warp-per-row Q8_0 GEMV: one warp (32 lanes) per output row, 8 rows per
-// 256-thread block. A Q8_0 block is 34 bytes (fp16 scale d + 32 int8 values),
-// so the quantized bytes are only 2-byte aligned (34 is even but not 4) ->
-// each lane loads its 4 values as two uint16 (2 values each), like the Q6_K
-// warp kernel's uint16 path. The warp covers 128 values (4 blocks) per
-// iteration; lane l's 4 values sit in block (it*4 + l/8) at offset 4*(l%8),
-// all sharing that block's single scale. The scale is a redundant uint16 load
-// per lane (8 lanes share a block; the duplicate hits the same cache line).
+// 256-thread block. A Q8_0 block is 34 bytes (fp16 scale d + 32 int8 values).
+// The warp covers 128 values (4 blocks) per iteration; lane l's 4 values sit
+// in block (it*4 + l/8) at offset 4*(l%8), all sharing that block's single
+// scale. The scale is a redundant uint16 load per lane (8 lanes share a
+// block; the duplicate hits the same cache line). T-036: the lane's 4 payload
+// bytes are fetched as one (misaligned, RDNA-legal) uint32 inside
+// q8_warp_row_acc_range, which is software-pipelined 2 chunk-pairs deep.
 // x is loaded as aligned float4. Reduction is a 32-lane butterfly shuffle
 // (offsets 16..1 stay inside a 32-lane group under wave32 and wave64).
 // Requires cols % 128 == 0 and 16B-aligned x (hipMalloc buffers are 256B).
@@ -1614,42 +1614,108 @@ struct GemvMultiDesc {
 // Q8_0 warp row dot over the 128-value iteration range [it0, it1). Two
 // independent accumulators break the serial fmaf chain (ILP); the split-K
 // kernel calls this with a K-chunk range and reduces partials deterministically.
+// T-036: the two adjacent uint16 payloads of a lane's 4 values (bytes
+// 2+r0 and 4+r0 of the 34-byte block) are fetched as ONE uint32 — identical
+// bytes, one load instruction instead of two. The address is 2-mod-4 for
+// half the blocks (34-byte stride); unaligned global dwords are legal on
+// RDNA and the single sector-crossing window per wavefront dedups in L1, so
+// DRAM traffic is unchanged.
+TEZLLM_DEV __forceinline__ uint32_t q8_load_payload4(
+    const uint8_t* __restrict__ blk, int r4) {
+    return *(const uint32_t*)(blk + 2 + r4);
+}
+
+// T-036: software-pipelined Q8_0 warp row dot over the chunk range
+// [it0, it1). One chunk = 128 values = 4 Q8_0 blocks; lane `l` owns the 4
+// values at v0 = (it<<7) + (l<<2), i.e. byte offset (l&7)*4 + 2 of its
+// 32-value block, sharing that block's fp16 scale. The pair loop keeps the
+// NEXT chunk pair's loads in flight while the current pair's FMAs run (gufo:
+// 2-4 iterations in flight is the win range for HC-sized M=1 tiles; the
+// unpipelined loop at ~29 VGPRs was latency-bound at ~half the DRAM roof).
+// FMA order is pinned to the unpipelined version — acc0 accumulates the
+// even chunks, acc1 the odd ones, result acc0 + acc1 — so the result is
+// bit-identical (the build uses no fast-math, so nothing reassociates).
 TEZLLM_DEV __forceinline__ float q8_warp_row_acc_range(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
     int it0, int it1, int lane) {
     float acc0 = 0.f, acc1 = 0.f;
+    const int r4 = (lane & 7) << 2;
     int it = it0;
-    for (; it + 1 < it1; it += 2) {
-        #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            int v0 = ((it + k) << 7) + (lane << 2);
-            int b = v0 >> 5;
-            int r0 = v0 & 31;
-            const uint8_t* blk = wrow + (long long)b * 34;
-            float d = fp16_to_fp32(*(const uint16_t*)blk);
-            uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
-            uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
-            float4 xv = *reinterpret_cast<const float4*>(x + v0);
-            float& acc = (k == 0) ? acc0 : acc1;
-            acc = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc);
-            acc = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc);
-            acc = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc);
-            acc = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc);
+    if (it + 1 < it1) {
+        // Prologue: load the first chunk pair.
+        uint16_t sc0 = 0, sc1 = 0;
+        uint32_t q0 = 0, q1 = 0;
+        float4 xv0, xv1;
+        {
+            int v0 = (it << 7) + (lane << 2);
+            const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+            sc0 = *(const uint16_t*)blk;
+            q0 = q8_load_payload4(blk, r4);
+            xv0 = *reinterpret_cast<const float4*>(x + v0);
         }
+        {
+            int v0 = ((it + 1) << 7) + (lane << 2);
+            const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+            sc1 = *(const uint16_t*)blk;
+            q1 = q8_load_payload4(blk, r4);
+            xv1 = *reinterpret_cast<const float4*>(x + v0);
+        }
+        for (; it + 3 < it1; it += 2) {
+            // Issue the next pair's loads before consuming the current pair.
+            uint16_t nsc0, nsc1;
+            uint32_t nq0, nq1;
+            float4 nxv0, nxv1;
+            {
+                int v0 = ((it + 2) << 7) + (lane << 2);
+                const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+                nsc0 = *(const uint16_t*)blk;
+                nq0 = q8_load_payload4(blk, r4);
+                nxv0 = *reinterpret_cast<const float4*>(x + v0);
+            }
+            {
+                int v0 = ((it + 3) << 7) + (lane << 2);
+                const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+                nsc1 = *(const uint16_t*)blk;
+                nq1 = q8_load_payload4(blk, r4);
+                nxv1 = *reinterpret_cast<const float4*>(x + v0);
+            }
+            float d0 = fp16_to_fp32(sc0);
+            float d1 = fp16_to_fp32(sc1);
+            acc0 = fmaf((float)(int8_t)(q0 & 0xFF) * d0, xv0.x, acc0);
+            acc0 = fmaf((float)(int8_t)(q0 >> 8) * d0, xv0.y, acc0);
+            acc0 = fmaf((float)(int8_t)(q0 >> 16) * d0, xv0.z, acc0);
+            acc0 = fmaf((float)(int8_t)(q0 >> 24) * d0, xv0.w, acc0);
+            acc1 = fmaf((float)(int8_t)(q1 & 0xFF) * d1, xv1.x, acc1);
+            acc1 = fmaf((float)(int8_t)(q1 >> 8) * d1, xv1.y, acc1);
+            acc1 = fmaf((float)(int8_t)(q1 >> 16) * d1, xv1.z, acc1);
+            acc1 = fmaf((float)(int8_t)(q1 >> 24) * d1, xv1.w, acc1);
+            sc0 = nsc0; q0 = nq0; xv0 = nxv0;
+            sc1 = nsc1; q1 = nq1; xv1 = nxv1;
+        }
+        // Consume the last full pair.
+        float d0 = fp16_to_fp32(sc0);
+        float d1 = fp16_to_fp32(sc1);
+        acc0 = fmaf((float)(int8_t)(q0 & 0xFF) * d0, xv0.x, acc0);
+        acc0 = fmaf((float)(int8_t)(q0 >> 8) * d0, xv0.y, acc0);
+        acc0 = fmaf((float)(int8_t)(q0 >> 16) * d0, xv0.z, acc0);
+        acc0 = fmaf((float)(int8_t)(q0 >> 24) * d0, xv0.w, acc0);
+        acc1 = fmaf((float)(int8_t)(q1 & 0xFF) * d1, xv1.x, acc1);
+        acc1 = fmaf((float)(int8_t)(q1 >> 8) * d1, xv1.y, acc1);
+        acc1 = fmaf((float)(int8_t)(q1 >> 16) * d1, xv1.z, acc1);
+        acc1 = fmaf((float)(int8_t)(q1 >> 24) * d1, xv1.w, acc1);
+        it += 2;
     }
+    // Tail: the pair loop leaves at most one chunk.
     for (; it < it1; ++it) {
         int v0 = (it << 7) + (lane << 2);
-        int b = v0 >> 5;
-        int r0 = v0 & 31;
-        const uint8_t* blk = wrow + (long long)b * 34;
+        const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
         float d = fp16_to_fp32(*(const uint16_t*)blk);
-        uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
-        uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
+        uint32_t q = q8_load_payload4(blk, r4);
         float4 xv = *reinterpret_cast<const float4*>(x + v0);
-        acc0 = fmaf((float)(int8_t)(q01 & 0xFF) * d, xv.x, acc0);
-        acc0 = fmaf((float)(int8_t)(q01 >> 8) * d, xv.y, acc0);
-        acc0 = fmaf((float)(int8_t)(q23 & 0xFF) * d, xv.z, acc0);
-        acc0 = fmaf((float)(int8_t)(q23 >> 8) * d, xv.w, acc0);
+        acc0 = fmaf((float)(int8_t)(q & 0xFF) * d, xv.x, acc0);
+        acc0 = fmaf((float)(int8_t)(q >> 8) * d, xv.y, acc0);
+        acc0 = fmaf((float)(int8_t)(q >> 16) * d, xv.z, acc0);
+        acc0 = fmaf((float)(int8_t)(q >> 24) * d, xv.w, acc0);
     }
     return acc0 + acc1;
 }
@@ -1662,44 +1728,87 @@ TEZLLM_DEV __forceinline__ float q8_warp_row_acc(
 
 // Q8_0 warp row dot with the input transformed on the fly:
 // x'[i] = silu(x[i] * inv). Used by the hc up-projection, whose input is
-// the down GEMV output still needing its silu/inv_hc activation.
+// the down GEMV output still needing its silu/inv_hc activation. Same
+// T-036 pipelined structure and pinned FMA order as q8_warp_row_acc_range;
+// silu is applied at consume time exactly as the unpipelined version did.
 TEZLLM_DEV __forceinline__ float q8_warp_row_acc_silu(
     const uint8_t* __restrict__ wrow, const float* __restrict__ x,
     int cols, int lane, float inv) {
     float acc0 = 0.f, acc1 = 0.f;
+    const int r4 = (lane & 7) << 2;
     int n_iter = cols >> 7;
     int it = 0;
-    for (; it + 1 < n_iter; it += 2) {
-        #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            int v0 = ((it + k) << 7) + (lane << 2);
-            int b = v0 >> 5;
-            int r0 = v0 & 31;
-            const uint8_t* blk = wrow + (long long)b * 34;
-            float d = fp16_to_fp32(*(const uint16_t*)blk);
-            uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
-            uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
-            float4 xv = *reinterpret_cast<const float4*>(x + v0);
-            float& acc = (k == 0) ? acc0 : acc1;
-            acc = fmaf((float)(int8_t)(q01 & 0xFF) * d, dev_silu(xv.x * inv), acc);
-            acc = fmaf((float)(int8_t)(q01 >> 8) * d, dev_silu(xv.y * inv), acc);
-            acc = fmaf((float)(int8_t)(q23 & 0xFF) * d, dev_silu(xv.z * inv), acc);
-            acc = fmaf((float)(int8_t)(q23 >> 8) * d, dev_silu(xv.w * inv), acc);
+    if (it + 1 < n_iter) {
+        uint16_t sc0 = 0, sc1 = 0;
+        uint32_t q0 = 0, q1 = 0;
+        float4 xv0, xv1;
+        {
+            int v0 = (it << 7) + (lane << 2);
+            const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+            sc0 = *(const uint16_t*)blk;
+            q0 = q8_load_payload4(blk, r4);
+            xv0 = *reinterpret_cast<const float4*>(x + v0);
         }
+        {
+            int v0 = ((it + 1) << 7) + (lane << 2);
+            const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+            sc1 = *(const uint16_t*)blk;
+            q1 = q8_load_payload4(blk, r4);
+            xv1 = *reinterpret_cast<const float4*>(x + v0);
+        }
+        for (; it + 3 < n_iter; it += 2) {
+            uint16_t nsc0, nsc1;
+            uint32_t nq0, nq1;
+            float4 nxv0, nxv1;
+            {
+                int v0 = ((it + 2) << 7) + (lane << 2);
+                const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+                nsc0 = *(const uint16_t*)blk;
+                nq0 = q8_load_payload4(blk, r4);
+                nxv0 = *reinterpret_cast<const float4*>(x + v0);
+            }
+            {
+                int v0 = ((it + 3) << 7) + (lane << 2);
+                const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
+                nsc1 = *(const uint16_t*)blk;
+                nq1 = q8_load_payload4(blk, r4);
+                nxv1 = *reinterpret_cast<const float4*>(x + v0);
+            }
+            float d0 = fp16_to_fp32(sc0);
+            float d1 = fp16_to_fp32(sc1);
+            acc0 = fmaf((float)(int8_t)(q0 & 0xFF) * d0, dev_silu(xv0.x * inv), acc0);
+            acc0 = fmaf((float)(int8_t)(q0 >> 8) * d0, dev_silu(xv0.y * inv), acc0);
+            acc0 = fmaf((float)(int8_t)(q0 >> 16) * d0, dev_silu(xv0.z * inv), acc0);
+            acc0 = fmaf((float)(int8_t)(q0 >> 24) * d0, dev_silu(xv0.w * inv), acc0);
+            acc1 = fmaf((float)(int8_t)(q1 & 0xFF) * d1, dev_silu(xv1.x * inv), acc1);
+            acc1 = fmaf((float)(int8_t)(q1 >> 8) * d1, dev_silu(xv1.y * inv), acc1);
+            acc1 = fmaf((float)(int8_t)(q1 >> 16) * d1, dev_silu(xv1.z * inv), acc1);
+            acc1 = fmaf((float)(int8_t)(q1 >> 24) * d1, dev_silu(xv1.w * inv), acc1);
+            sc0 = nsc0; q0 = nq0; xv0 = nxv0;
+            sc1 = nsc1; q1 = nq1; xv1 = nxv1;
+        }
+        float d0 = fp16_to_fp32(sc0);
+        float d1 = fp16_to_fp32(sc1);
+        acc0 = fmaf((float)(int8_t)(q0 & 0xFF) * d0, dev_silu(xv0.x * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q0 >> 8) * d0, dev_silu(xv0.y * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q0 >> 16) * d0, dev_silu(xv0.z * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q0 >> 24) * d0, dev_silu(xv0.w * inv), acc0);
+        acc1 = fmaf((float)(int8_t)(q1 & 0xFF) * d1, dev_silu(xv1.x * inv), acc1);
+        acc1 = fmaf((float)(int8_t)(q1 >> 8) * d1, dev_silu(xv1.y * inv), acc1);
+        acc1 = fmaf((float)(int8_t)(q1 >> 16) * d1, dev_silu(xv1.z * inv), acc1);
+        acc1 = fmaf((float)(int8_t)(q1 >> 24) * d1, dev_silu(xv1.w * inv), acc1);
+        it += 2;
     }
     for (; it < n_iter; ++it) {
         int v0 = (it << 7) + (lane << 2);
-        int b = v0 >> 5;
-        int r0 = v0 & 31;
-        const uint8_t* blk = wrow + (long long)b * 34;
+        const uint8_t* blk = wrow + (long long)(v0 >> 5) * 34;
         float d = fp16_to_fp32(*(const uint16_t*)blk);
-        uint16_t q01 = *(const uint16_t*)(blk + 2 + r0);
-        uint16_t q23 = *(const uint16_t*)(blk + 4 + r0);
+        uint32_t q = q8_load_payload4(blk, r4);
         float4 xv = *reinterpret_cast<const float4*>(x + v0);
-        acc0 = fmaf((float)(int8_t)(q01 & 0xFF) * d, dev_silu(xv.x * inv), acc0);
-        acc0 = fmaf((float)(int8_t)(q01 >> 8) * d, dev_silu(xv.y * inv), acc0);
-        acc0 = fmaf((float)(int8_t)(q23 & 0xFF) * d, dev_silu(xv.z * inv), acc0);
-        acc0 = fmaf((float)(int8_t)(q23 >> 8) * d, dev_silu(xv.w * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q & 0xFF) * d, dev_silu(xv.x * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q >> 8) * d, dev_silu(xv.y * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q >> 16) * d, dev_silu(xv.z * inv), acc0);
+        acc0 = fmaf((float)(int8_t)(q >> 24) * d, dev_silu(xv.w * inv), acc0);
     }
     return acc0 + acc1;
 }
@@ -2139,6 +2248,45 @@ static inline int launch_ok() {
 static float* splitk_partials_buf = nullptr;
 static size_t splitk_cap = 0;
 
+// Split-K launch with an explicit split count (the chunk ranges, partials
+// layout and reduce are identical to launch_splitk's; only the split count
+// is forced instead of derived). Returns 0 on success, -1 when the shape or
+// split count does not qualify.
+static int32_t launch_splitk_with(const uint8_t* w, int mode, int rows, int cols,
+                                  const float* x, float* y, long long row_bytes,
+                                  int splits, hipStream_t stream) {
+    int n_chunks;
+    if (mode == MODE_Q8_0 || mode == MODE_F32) {
+        if ((cols & 127) != 0) return -1;
+        n_chunks = cols >> 7;
+    } else {
+        if ((cols & 255) != 0) return -1;
+        n_chunks = cols >> 8;
+    }
+    if (n_chunks < 2) return -1;
+    if (splits < 2) return -1;
+    if (splits > n_chunks) return -1;
+    size_t need = (size_t)rows * (size_t)splits * sizeof(float);
+    if (need > splitk_cap) {
+        if (splitk_partials_buf) hipFree(splitk_partials_buf);
+        splitk_partials_buf = nullptr;
+        if (hipMalloc(&splitk_partials_buf, need) != 0) return -1;
+        splitk_cap = need;
+    }
+    dim3 grid((unsigned)((rows * splits + 7) / 8)), block(256);
+    switch (mode) {
+        case MODE_Q8_0: gemv_splitk_kernel<MODE_Q8_0><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q4_K: gemv_splitk_kernel<MODE_Q4_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q5_K: gemv_splitk_kernel<MODE_Q5_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_Q6_K: gemv_splitk_kernel<MODE_Q6_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        case MODE_F32:  gemv_splitk_kernel<MODE_F32><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
+        default: return -1;
+    }
+    gemv_splitk_reduce_kernel<<<dim3((unsigned)rows), dim3(32), 0, stream>>>(
+        splitk_partials_buf, y, rows, splits);
+    return launch_ok();
+}
+
 static int32_t launch_splitk(const uint8_t* w, int mode, int rows, int cols,
                              const float* x, float* y, long long row_bytes,
                              hipStream_t stream) {
@@ -2166,25 +2314,7 @@ static int32_t launch_splitk(const uint8_t* w, int mode, int rows, int cols,
     if (splits > 8) splits = 8;
     if (splits > n_chunks) splits = n_chunks;
     if (splits < 2) return -1;
-    size_t need = (size_t)rows * (size_t)splits * sizeof(float);
-    if (need > splitk_cap) {
-        if (splitk_partials_buf) hipFree(splitk_partials_buf);
-        splitk_partials_buf = nullptr;
-        if (hipMalloc(&splitk_partials_buf, need) != 0) return -1;
-        splitk_cap = need;
-    }
-    dim3 grid((unsigned)((rows * splits + 7) / 8)), block(256);
-    switch (mode) {
-        case MODE_Q8_0: gemv_splitk_kernel<MODE_Q8_0><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_Q4_K: gemv_splitk_kernel<MODE_Q4_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_Q5_K: gemv_splitk_kernel<MODE_Q5_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_Q6_K: gemv_splitk_kernel<MODE_Q6_K><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        case MODE_F32:  gemv_splitk_kernel<MODE_F32><<<grid, block, 0, stream>>>(w, x, splitk_partials_buf, rows, row_bytes, n_chunks, splits); break;
-        default: return -1;
-    }
-    gemv_splitk_reduce_kernel<<<dim3((unsigned)rows), dim3(32), 0, stream>>>(
-        splitk_partials_buf, y, rows, splits);
-    return launch_ok();
+    return launch_splitk_with(w, mode, rows, cols, x, y, row_bytes, splits, stream);
 }
 
 // ---------------------------------------------------------------------------
@@ -2513,9 +2643,14 @@ __global__ void hc_gated_mean_kernel(const float* __restrict__ xn,
 // rmsnorm via wave_block_sum2 (same sums as wave_block_sum, one extra
 // barrier so back-to-back calls are race-free), the down split-K keeps
 // launch_splitk's chunk ranges and the reduce kernel's fixed split order
-// (partials in shared memory instead of a global round trip), and the up
-// GEMV / gated mean are element-identical copies. Q8_0 only; the host
-// guards the shapes: down cols%128==0 with launch_splitk-qualifying rows
+// (partials in shared memory instead of a global round trip), and the gated
+// mean is an element-identical copy. The up GEMV's silu activation is
+// hoisted into the down reduce (T-036): phase 1 stores silu(v * inv) into
+// lo_inject[0..up_cols) and phase 2 runs the plain warp dot over it — the
+// same dev_silu on the same values the silu kernel computes inline, so the
+// results stay bit-identical (hc_lo_kernel's lo expression is the oracle).
+// Q8_0 only; the host guards the shapes: down cols%128==0 with
+// launch_splitk-qualifying rows
 // (splits in {2,4,8}, 8-warp tiles of whole rows), up cols%128==0,
 // up rows%8==0, e%256==0.
 // ---------------------------------------------------------------------------
@@ -2632,7 +2767,16 @@ __global__ void hc_mix_fused_kernel(const float* __restrict__ x,
             for (int off = 16; off > 0; off >>= 1)
                 v += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, v, off);
             if (lane == 0) {
-                lo_inject[rrow] = v;
+                // T-036: hoist the up GEMV's activation into the reduce. Rows
+                // below up_cols are read ONLY by phase 2, so storing
+                // silu(v * inv) here — once per row instead of once per
+                // (row, value) in phase 2 — removes up_rows x up_cols
+                // per-value silu evaluations from the hot loop. Bit-identical
+                // to the chain: same dev_silu on the same v (hc_lo_kernel's
+                // lo expression is dev_silu(lo_inject[i] * inv_hc), and
+                // `inv` is that inv_hc). Rows >= up_cols keep the raw down
+                // output, like the chain's lo.
+                lo_inject[rrow] = (rrow < up_cols) ? dev_silu(v * inv) : v;
                 if (want_inject && rrow >= n_lo) {
                     inject[rrow - n_lo] = v * inv_hc;
                 }
@@ -2641,8 +2785,11 @@ __global__ void hc_mix_fused_kernel(const float* __restrict__ x,
         hc_fused_done(&ctl->done[1], (unsigned)rows_per_tile);
     }
 
-    // --- Phase 2: up silu GEMV, one warp per row (gemv_q8_0_silu_warp_kernel
-    // verbatim; the input is the reduced lo_inject read back through L2).
+    // --- Phase 2: up GEMV, one warp per row (gemv_q8_0_silu_warp_kernel's
+    // dot with the silu activation hoisted: phase 1's reduce stored
+    // silu(v * inv) into lo_inject[0..up_cols), so this is the plain warp
+    // dot over the activated input read back through L2 — bit-identical to
+    // the silu kernel, minus up_rows x up_cols per-value silu evaluations).
     // Completion is published once per block instead of once per tile: the
     // phase-3 barrier only consumes the running total, and its release is
     // set by the last tile either way, while the per-tile __threadfence is
@@ -2657,8 +2804,8 @@ __global__ void hc_mix_fused_kernel(const float* __restrict__ x,
         __syncthreads();
         if ((int)s_item >= up_tiles) break;
         const int urow = (int)s_item * 8 + w;
-        float acc = q8_warp_row_acc_silu(
-            up_w + (long long)urow * up_rb, lo_inject, up_cols, lane, inv);
+        float acc = q8_warp_row_acc(
+            up_w + (long long)urow * up_rb, lo_inject, up_cols, lane);
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             acc += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc, off);

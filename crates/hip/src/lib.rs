@@ -5013,8 +5013,11 @@ mod tests {
     /// (hc_rmsnorm -> splitk down gemv + reduce -> hc_inject ->
     /// gemv_q8_0_silu -> hc_gated_mean) on the real Qwen4 shapes: trunk
     /// down [260, 8192] with inject split, head down [256, 8192] without,
-    /// up [8192, 256], e=2048, hc=4, n_lo=256. Also runs the fused launch
-    /// twice on one control buffer to prove the kernel's counter reset.
+    /// up [8192, 256], e=2048, hc=4, n_lo=256. T-036 hoists the up GEMV's
+    /// silu activation into the fused down reduce, so the lo_inject
+    /// comparison uses hc_lo_kernel (the oracle for silu(v * inv_hc)) for
+    /// rows < up_cols. Also runs the fused launch twice on one control
+    /// buffer to prove the kernel's counter reset.
     #[test]
     #[ignore]
     fn hc_mix_fused_bit_exact_vs_per_launch() {
@@ -5112,7 +5115,28 @@ mod tests {
             };
             let tag = format!("down {down_rows}x{down_cols}");
             cmp(&dl(&xn1, hc * e), &dl(&xn2, hc * e), &format!("{tag} xn"));
-            cmp(&dl(&lo1, down_rows), &dl(&lo2, down_rows), &format!("{tag} lo_inject"));
+            // T-036: the fused kernel hoists the up GEMV's silu activation
+            // into the phase-1 reduce, so lo2[0..up_cols] holds
+            // silu(lo1[0..up_cols] * inv_hc) — hc_lo_kernel is the oracle
+            // for that exact expression — while rows >= up_cols keep the raw
+            // down output, like the chain's lo buffer.
+            let lo_act = Buffer::alloc(n_lo * 4).unwrap();
+            unsafe {
+                hc_lo(lo1.ptr().cast(), lo_act.ptr().cast(), inj1.ptr().cast(), n_lo, 0, inv_hc)
+                    .unwrap();
+            }
+            Device::synchronize().unwrap();
+            let l1 = dl(&lo1, down_rows);
+            let l2 = dl(&lo2, down_rows);
+            let la = dl(&lo_act, n_lo);
+            for i in 0..down_rows {
+                let want = if i < up_cols { la[i] } else { l1[i] };
+                assert_eq!(
+                    l2[i].to_bits(), want.to_bits(),
+                    "{tag} lo_inject: mismatch at {i} (expected {:?}, fused {:?})",
+                    want, l2[i]
+                );
+            }
             cmp(&dl(&inj1, hc), &dl(&inj2, hc), &format!("{tag} inject"));
             cmp(&dl(&gate1, up_rows), &dl(&gate2, up_rows), &format!("{tag} gate"));
             cmp(&dl(&mix1, e), &dl(&mix2, e), &format!("{tag} mixed"));

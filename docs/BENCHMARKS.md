@@ -1152,3 +1152,65 @@ inject + head 256x8192 no-inject, two launches on one ctl buffer to prove the
 counter reset); `cargo test --workspace` green; `tezllm-hip --ignored` green
 serially. Launch-count evidence (485 vs 81) captured via a temporary
 kernel-side counter + asserting test, removed before commit.
+
+## 2026-12-29 — T-036 Qwen4 HC GEMV efficiency at real shapes (partial)
+
+T-035 left the fused mixer at ~55.6 us/mixer (~90 GB/s effective, latency-
+bound) with the HC phase at 5.04 ms/tok. T-036 diagnosed the gap at the real
+shapes (trunk down [260, 8192] + up [8192, 256] Q8_0, 4.5 MB/mixer) with
+standalone async-cold probes and landed two bit-exact kernel wins shared by
+the fused and per-launch paths:
+
+- **Stage 1 — pipelined payload loads:** a Q8_0 lane-chunk payload is 2x
+  uint16; combine them into one uint32 load (`q8_load_payload4`) and
+  software-pipeline the chunk loop 2 pairs deep (load-ahead for the next pair
+  while dequanting the current), FMA order pinned. Fused regs 87 -> 72;
+  no-split down warp +57% standalone.
+- **Stage 2 — silu hoist:** the fused P1 (down) reduce epilogue already holds
+  `v * inv`; store `silu(v * inv)` into `lo_inject[0..up_cols)` there so P2
+  (up GEMV) runs the plain `q8_warp_row_acc` with no activation branch. Fused
+  regs 72 -> 52.
+
+Both bit-exact vs the per-launch chain on trunk 260x8192 (inject) and head
+256x8192 (no-inject); `hc_mix_fused_bit_exact_vs_per_launch` extended (the
+`hc_lo` kernel as the silu oracle).
+
+Measurements (2026-12-29, contested window — flash_serve resident, ~4/6 model
+loads OOM; absolutes unreliable, p50/alternating only):
+
+- Stats harness: hc 5.04 -> **4.58 ms/tok** (fused 4.04 @ ~50 us/mix mean +
+  combine 0.54); token wall **26.50 vs 27.03 ms/tok per-launch (-1.97%, 1
+  clean pair)** — gate 2's >= 3% not reproducibly met.
+- Clean-window standalone probes (roofline cold ~187-192 GB/s): work-stealing
+  fused best s4g160 **38.8 us/mix**, s2g160 41.3; static-stride s2g80 33.2,
+  s2g160 36.4. P1 down GEMV = 180 GB/s (96% of the cold roofline). Pure take
+  protocol ~5 us of a 36.6 us launch (skip-ALL residual 11.7 us); phase
+  marginals P0 4.6 / P1 12.6 / P2 9.3 / P3 ~0 us. In-prod HC GEMV 90-105 GB/s
+  vs 108-135 standalone; the one big head launch hits 124 GB/s.
+
+Why the bars (hc <= 3.5 ms/tok, wall >= 3%) are NOT met — gate 1 needs fused
+<= 36.5 us/mix in production (3.5 ms = fused x 81 + combine 0.54):
+
+- The best work-stealing config is 38.8 us standalone — above the bar with a
+  ZERO production gap, and production is strictly worse than standalone.
+- Static-stride assignment (33-36 us, the only variant that fits) deadlocks
+  whenever grid > effective co-residency: 48.5 s hang -> device reset -> HIP
+  719. With flash_serve co-residency is in [160, 240) vs the theoretical 320;
+  grid=160 never crashes, 240/320 crash deterministically even as the first
+  launch. Work-stealing is deadlock-free at ANY grid by design (resident
+  blocks claim all items) — that guarantee is preserved; static is
+  unshippable as a default.
+- Combine-fusion is impossible: `hc_combine` consumes the attention/SSM/MoE
+  block output (the block runs between mixer and combine).
+- Config sweep (splits {2,4} x grid {80,160}) found no production winner.
+
+The kernel is at its bandwidth floor for this design: the only way past it is
+smaller HC weight bytes (K-quant/AF4-class compression halves the 4.5 MB/
+mixer) — a new lever, out of T-036's scope. T-035+T-036 stay open; the fused
+path remains opt-in (`TEZLLM_QWEN4_HC_FUSED=1`), default stays the chain.
+
+Correctness: greedy 24/24 byte-identical vs the T-035 refs (default/fused/
+kill-switch x screening ON/OFF x 4 prompts); `cargo test --workspace` green;
+`tezllm-hip --ignored` 46/46 serial; Qwen3 "Paris." smoke green. All T-036
+diagnostic scaffolding (probe test, diag FFI, grid/splits env overrides)
+removed before commit.
