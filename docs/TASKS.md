@@ -751,6 +751,22 @@ Unless told otherwise, work the highest-priority incomplete task first.
   otherwise. Sketch built at load time behind the flag (~109 MB extra VRAM).
 - **Feature flag:** `TEZLLM_HEAD_SCREEN=1` env var (plus `--head-screen` CLI
   flag); **default off**. Qwen3-only, greedy path only.
+- **Landed 2026-12-28 (+0.4-0.5 ms/token):** gufo's head_sketch design
+  ported: transposed 2-bit codes (word j/16, bits 8*(j%4)+2*((j%16)/4))
+  so the scan extracts one bit-plane per shift and dots it with the
+  quantized x via `sudot4` (unsigned/signed); u8 log-scale codes (steps
+  of 2^18 float bits, base = global peak - 255 steps, zeroed peak buffer
+  for the atomicMax — a recycled-allocation bug caught by the test
+  suite); per-token prep/scan/threshold/candidates/exact kernels with a
+  single device round trip (fixed-grid exact pass with sentinel
+  entries). Greedy-only (no penalties/logprobs), falls back to the full
+  head on candidate overflow (cap 4096). Real-data candidate counts
+  43-6834 of 151936 rows; exact-pass values are bit-identical to the
+  full GEMV (same `mmvq_q6k_row`), so greedy output is identical
+  (96-token diff clean). Alternating A/B forward time (32 tokens):
+  screened wins every pair (542.7/576.9/610.2 vs 569.8/592.0/612.5 ms).
+  Hip test `head_screen_matches_full_argmax` passes standalone and in
+  the suite. Sketch build adds ~0.1-3 s at load (one-time, flag-gated).
 
 ### T-028 · Persistent Qwen3 decode layer kernel
 

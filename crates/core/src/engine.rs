@@ -74,6 +74,12 @@ fn mmvq_2warp_enabled() -> bool {
     *ONCE.get_or_init(|| std::env::var("TEZLLM_MMVQ_2WARP").is_ok())
 }
 
+/// Screened greedy output head (T-029). Default off.
+fn head_screen_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("TEZLLM_HEAD_SCREEN").is_ok())
+}
+
 /// Weight read-ahead on a side stream (T-030). Default off.
 fn readahead_enabled() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -313,6 +319,71 @@ pub struct GpuBackend {
     /// capture/instantiate error so the plain launch path takes over.
     graph_exec: Option<u64>,
     graph_failed: bool,
+    /// Screened greedy output head (T-029), built at load when
+    /// `TEZLLM_HEAD_SCREEN=1` and the (tied) lm_head is Q6_K. `None`
+    /// otherwise; decode then uses the full-head GEMV.
+    head_screen: Option<Box<HeadScreen>>,
+}
+
+/// Device state for the screened output head (T-029).
+struct HeadScreen {
+    sketch: Buffer,   // [rows * (cols/4 + cols/32)] 2-bit dithered sketch
+    u: Buffer,        // [rows] upper bounds
+    best: Buffer,     // [ceil(rows/16)] nomination words
+    prep: Buffer,     // [3 * cols/32] per-token dot coefficients
+    scalars: Buffer,  // [4] threshold, n0, count, overflow
+    list: Buffer,     // [CAP] candidate rows
+    out_rows: Buffer, // [CAP+1] exact-pass row ids
+    out_vals: Buffer, // [CAP+1] exact-pass logits
+    base: u32,
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    n_best: usize,
+}
+
+/// Candidate cap; on overflow the token falls back to the full head.
+const HEAD_SCREEN_CAP: usize = 4096;
+
+impl HeadScreen {
+    /// Build the sketch of a Q6_K matrix (one-time, at load).
+    fn build_q6k(w: *const std::ffi::c_void, rows: usize, cols: usize, row_bytes: usize) -> Result<Self> {
+        // Zeroed: the range kernel seeds an atomicMax from this word.
+        let peak = Buffer::upload(&[0u8; 4])?;
+        unsafe {
+            hip::hs_range_q6k(w, rows, cols, row_bytes, peak.ptr().cast())?;
+        }
+        Device::synchronize()?;
+        let peak_bits = u32::from_ne_bytes(peak.download()?[0..4].try_into().unwrap());
+        // gufo's base math: round the peak up to a scale step, then keep
+        // 255 steps of head-room in a u8 scale code.
+        const STEP: u32 = 1 << 18;
+        let top = peak_bits.div_ceil(STEP) * STEP;
+        if top >= 0x7F80_0000 || top < 0x3000_0000 || top < 255 * STEP {
+            return Err(CoreError::Config("head screen: peak out of range".into()));
+        }
+        let base = top - 255 * STEP;
+        let sketch = Buffer::alloc(rows * (cols / 4 + cols / 32))?;
+        unsafe {
+            hip::hs_encode_q6k(w, rows, cols, row_bytes, base, sketch.ptr())?;
+        }
+        Device::synchronize()?;
+        Ok(Self {
+            u: Buffer::alloc(rows * 4)?,
+            best: Buffer::alloc(rows.div_ceil(16) * 8)?,
+            prep: Buffer::alloc(3 * (cols / 32) * 4)?,
+            scalars: Buffer::alloc(16)?,
+            list: Buffer::alloc(HEAD_SCREEN_CAP * 4)?,
+            out_rows: Buffer::alloc((HEAD_SCREEN_CAP + 1) * 4)?,
+            out_vals: Buffer::alloc((HEAD_SCREEN_CAP + 1) * 4)?,
+            base,
+            rows,
+            cols,
+            row_bytes,
+            n_best: rows.div_ceil(16),
+            sketch,
+        })
+    }
 }
 
 /// Prefill chunk size for the batched (GEMM) path. Chunks are padded to
@@ -340,6 +411,20 @@ impl GpuBackend {
         let kvdim = config.n_head_kv * config.head_dim;
         let ffn = config.n_ffn;
         let vocab = config.vocab_size;
+        // T-029: build the screened-head sketch before the struct literal
+        // moves `weights` (Q6_K tied lm_head only, flag-gated, one-time).
+        let head_screen = {
+            let te = &weights.token_embd;
+            if head_screen_enabled()
+                && te.dtype == 14 // Q6_K
+                && te.cols % 256 == 0
+            {
+                let rb = te.buf.size() / te.rows;
+                Some(Box::new(HeadScreen::build_q6k(te.ptr(), te.rows, te.cols, rb)?))
+            } else {
+                None
+            }
+        };
         Ok(Self {
             weights,
             kv,
@@ -363,6 +448,7 @@ impl GpuBackend {
             mmvq_desc_cache: Vec::new(),
             mmvq_cum_cache: Vec::new(),
             readahead_dummy: Buffer::alloc(4)?,
+            head_screen,
             xb: Buffer::alloc(MAX_BATCH * e * 4)?,
             hb: Buffer::alloc(MAX_BATCH * e * 4)?,
             qkvb: Buffer::alloc(MAX_BATCH * (qdim + 2 * kvdim) * 4)?,
@@ -833,9 +919,145 @@ impl GpuBackend {
     }
 }
 
+impl GpuBackend {
+    /// Full-head greedy argmax (T-029 fallback and the plain path's
+    /// semantics): lm_head GEMV + host argmax with the sampler's
+    /// tie-break (first max wins).
+    fn full_argmax(&mut self, cfg: &Qwen3Config) -> Result<i32> {
+        unsafe {
+            gemv(
+                self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
+                cfg.vocab_size, cfg.n_embd, fp(&self.x), fp(&self.logits),
+            )?;
+        }
+        Device::synchronize()?;
+        let bytes = self.logits.download()?;
+        let lg = bytes_to_f32s(&bytes);
+        let mut best = 0usize;
+        let mut bestv = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() {
+            if v > bestv {
+                bestv = v;
+                best = i;
+            }
+        }
+        Ok(best as i32)
+    }
+
+    /// Greedy decode step with the screened head (T-029): forwards `token`
+    /// at `pos`, then bounds every lm_head row from its 2-bit sketch and
+    /// computes exact logits only for rows that can still win. Returns the
+    /// argmax token; falls back to the full head on any irregularity
+    /// (candidate overflow, unexpected count).
+    fn screened_argmax(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<i32> {
+        if self.head_screen.is_none() {
+            // No sketch (flag off at load, non-Q6_K head): plain full head.
+            if pos >= self.kv.max_seq {
+                return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+            }
+            self.step_graph_or_plain(cfg, token, pos)?;
+            return self.full_argmax(cfg);
+        }
+        if pos >= self.kv.max_seq {
+            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+        }
+        self.step_graph_or_plain(cfg, token, pos)?;
+        let hs = self.head_screen.as_ref().unwrap();
+        let w = self.weights.token_embd.ptr();
+        let dbg = std::env::var("TEZLLM_HS_DEBUG").is_ok();
+        let mut t = std::time::Instant::now();
+        let mut mark = |label: &str, t: &mut std::time::Instant, tot: &mut f64| {
+            let e = t.elapsed().as_secs_f64();
+            *tot += e;
+            if dbg {
+                eprintln!("[hs:{label}] {:+.3} ms", e * 1e3);
+            }
+            *t = std::time::Instant::now();
+        };
+        let (mut t_scan, mut t_cand, mut t_exact, mut t_host) = (0f64, 0f64, 0f64, 0f64);
+        unsafe {
+            let (qx, xs) = (self.qx.ptr().cast::<i8>(), self.xs.ptr().cast::<f32>());
+            hip::quantize_x8(fp(&self.x), qx, xs, hs.cols)?;
+            hip::hs_prep(qx, xs, hs.prep.ptr().cast(), hs.cols)?;
+            hip::hs_scan(
+                hs.sketch.ptr(), hs.base, qx, hs.prep.ptr().cast(),
+                hs.u.ptr().cast(), hs.best.ptr().cast::<u64>(), hs.rows, hs.cols,
+            )?;
+            hip::hs_clear(hs.scalars.ptr().cast())?;
+            hip::hs_threshold(
+                hs.best.ptr().cast::<u64>(), hs.n_best, w, qx, xs,
+                hs.cols, hs.row_bytes, hs.scalars.ptr().cast(),
+            )?;
+            hip::hs_candidates(
+                hs.u.ptr().cast(), hs.scalars.ptr().cast(), hs.rows,
+                hs.list.ptr().cast(), HEAD_SCREEN_CAP,
+            )?;
+            // Fixed-grid exact pass (sentinel entries past the list), so
+            // the whole token needs a single device round trip.
+            hip::hs_exact(
+                w, hs.list.ptr().cast::<std::ffi::c_int>(), hs.scalars.ptr().cast(),
+                self.qx.ptr().cast::<i8>(), self.xs.ptr().cast::<f32>(),
+                hs.cols, hs.row_bytes, HEAD_SCREEN_CAP + 1,
+                hs.out_rows.ptr().cast(), hs.out_vals.ptr().cast(),
+            )?;
+            mark("scan", &mut t, &mut t_scan);
+        }
+        Device::synchronize()?;
+        let sc = hs.scalars.download()?;
+        mark("cand", &mut t, &mut t_cand);
+        let sci: [i32; 4] = core::array::from_fn(|i| i32::from_ne_bytes(sc[i * 4..i * 4 + 4].try_into().unwrap()));
+        let count = sci[2] as usize;
+        if std::env::var("TEZLLM_HS_DEBUG").is_ok() {
+            eprintln!("[hs] count {count} overflow {} pos {pos}", sci[3]);
+        }
+        if sci[3] != 0 || count == 0 || count > HEAD_SCREEN_CAP {
+            // Overflow (or an impossible count): this token pays the full
+            // head once. Rare by the dither bound; exactness is preserved.
+            return self.full_argmax(cfg);
+        }
+        let rows_b = hs.out_rows.download()?;
+        let vals_b = hs.out_vals.download()?;
+        mark("exact", &mut t, &mut t_exact);
+        let ids: &[i32] = unsafe {
+            std::slice::from_raw_parts(rows_b.as_ptr().cast::<i32>(), count + 1)
+        };
+        let vals = bytes_to_f32s(&vals_b)[..count + 1].to_vec();
+        if dbg {
+            eprintln!(
+                "[hs] total scan {t_scan:.3} cand {t_cand:.3} exact {t_exact:.3} host {t_host:.3} ms"
+            );
+        }
+        // Sampler tie-break: first (lowest) index wins on equal logits.
+        let mut best = ids[0];
+        let mut bestv = vals[0];
+        for (i, (&r, &v)) in ids.iter().zip(vals.iter()).enumerate().skip(1) {
+            let _ = i;
+            if v > bestv || (v == bestv && r < best) {
+                bestv = v;
+                best = r;
+            }
+        }
+        mark("host", &mut t, &mut t_host);
+        Ok(best)
+    }
+}
+
 impl Backend for GpuBackend {
     fn weight_bytes(&self) -> usize {
         self.weights.total_bytes()
+    }
+
+    fn has_head_screen(&self) -> bool {
+        self.head_screen.is_some()
+    }
+
+    fn forward_argmax(
+        &mut self,
+        cfg: &Qwen3Config,
+        token: i32,
+        pos: usize,
+    ) -> Result<i32> {
+        self.screened_argmax(cfg, token, pos)
     }
 
     fn ctx_len(&self) -> usize {
@@ -1310,60 +1532,82 @@ impl Engine {
     ) -> Result<()> {
         let mut sampler = Sampler::new(params.seed);
         let want_lp = params.logprobs || params.top_logprobs > 0;
+        // Screened greedy head (T-029): pure greedy with no penalties or
+        // logprobs can take the backend's argmax shortcut (sketch-bounded
+        // lm_head, no full-vocab GEMV or download). Default off.
+        let screen_ok = head_screen_enabled()
+            && self.backend.has_head_screen()
+            && params.temperature < 1e-6
+            && !want_lp
+            && params.logit_bias.is_empty()
+            && params.repetition_penalty == 1.0
+            && params.presence_penalty == 0.0
+            && params.frequency_penalty == 0.0;
+        let mut screened: Option<i32> = None;
         // TEZLLM_PHASES=1: wall-clock breakdown of the decode loop into
         // forward (GPU) vs sample (CPU) vs other (debug aid, cf. TEZLLM_SYNC).
         let phases = std::env::var("TEZLLM_PHASES").is_ok();
         let (mut t_fwd, mut t_smp, t_begin) = (0f64, 0f64, Instant::now());
         while out.len() < params.max_tokens {
-            let mut lg = logits.take().ok_or_else(|| CoreError::Config("missing logits".into()))?;
-            let t_s0 = Instant::now();
-            apply_penalties(&mut lg, params, prompt, out);
-            // logit_bias last: the bias lands on the final distribution the
-            // sampler (and any logprob recording) sees.
-            apply_logit_bias(&mut lg, &params.logit_bias);
-            // Speculative decoding (T-013): greedy-only, n-gram draft
-            // verified in one batched pass. Default off; when no draft is
-            // proposed, fall through to the normal single-token step.
-            let spec_enabled = std::env::var("TEZLLM_SPEC_DECODE").is_ok()
-                && params.temperature < 1e-6
-                && !want_lp
-                && self.backend.supports_batch_prefill();
-            if spec_enabled {
-                if let Some(action) =
-                    self.spec_round(&lg, pos, params, prompt, stop, out, on_token, &mut sampler)?
-                {
-                    match action {
-                        SpecAction::Done => break,
-                        SpecAction::Continue(next_logits, next_pos) => {
-                            logits = next_logits;
-                            pos = next_pos;
-                            continue;
+            let next = if let Some(t) = screened.take() {
+                // Screened step (T-029): the backend's screened head
+                // already selected this token on the previous iteration.
+                t
+            } else {
+                let mut lg = logits
+                    .take()
+                    .ok_or_else(|| CoreError::Config("missing logits".into()))?;
+                let t_s0 = Instant::now();
+                apply_penalties(&mut lg, params, prompt, out);
+                // logit_bias last: the bias lands on the final distribution
+                // the sampler (and any logprob recording) sees.
+                apply_logit_bias(&mut lg, &params.logit_bias);
+                // Speculative decoding (T-013): greedy-only, n-gram draft
+                // verified in one batched pass. Default off; when no draft
+                // is proposed, fall through to the normal single-token step.
+                let spec_enabled = std::env::var("TEZLLM_SPEC_DECODE").is_ok()
+                    && params.temperature < 1e-6
+                    && !want_lp
+                    && self.backend.supports_batch_prefill();
+                if spec_enabled {
+                    if let Some(action) = self.spec_round(
+                        &lg, pos, params, prompt, stop, out, on_token, &mut sampler,
+                    )? {
+                        match action {
+                            SpecAction::Done => break,
+                            SpecAction::Continue(next_logits, next_pos) => {
+                                logits = next_logits;
+                                pos = next_pos;
+                                continue;
+                            }
                         }
                     }
                 }
-            }
-            let next = sampler.sample(&lg, params);
-            t_smp += t_s0.elapsed().as_secs_f64();
+                let next = sampler.sample(&lg, params);
+                t_smp += t_s0.elapsed().as_secs_f64();
+                // Record logprobs from the exact distribution we sampled
+                // from (penalties + temperature + filtering already applied).
+                // Kept 1:1 with `out` (stop tokens break above, before the
+                // push).
+                if want_lp && (next as usize) < lg.len() {
+                    let top = if params.top_logprobs > 0 {
+                        top_logprobs(&lg, params.top_logprobs)
+                            .into_iter()
+                            .map(|(id, l)| (id as i32, l))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    lp.push(TokenLogprob {
+                        token: next,
+                        logprob: log_softmax_at(&lg, next as usize),
+                        top,
+                    });
+                }
+                next
+            };
             if stop.contains(&next) {
                 break;
-            }
-            // Record logprobs from the exact distribution we sampled from
-            // (penalties + temperature + filtering already applied). Kept
-            // 1:1 with `out` (stop tokens break above, before the push).
-            if want_lp && (next as usize) < lg.len() {
-                let top = if params.top_logprobs > 0 {
-                    top_logprobs(&lg, params.top_logprobs)
-                        .into_iter()
-                        .map(|(id, l)| (id as i32, l))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                lp.push(TokenLogprob {
-                    token: next,
-                    logprob: log_softmax_at(&lg, next as usize),
-                    top,
-                });
             }
             out.push(next);
             if !on_token(next) {
@@ -1372,7 +1616,13 @@ impl Engine {
             // Skip the logits GEMV when this is the final token.
             let need_logits = out.len() < params.max_tokens;
             let t_f0 = Instant::now();
-            logits = self.forward(next, pos, need_logits)?;
+            if screen_ok && need_logits {
+                // Screened greedy head (T-029): forward + sketch-bounded
+                // argmax in one round trip; no full-vocab GEMV or download.
+                screened = Some(self.backend.forward_argmax(&self.config, next, pos)?);
+            } else {
+                logits = self.forward(next, pos, need_logits)?;
+            }
             t_fwd += t_f0.elapsed().as_secs_f64();
             pos += 1;
         }

@@ -135,6 +135,13 @@ enum Cmd {
         #[arg(long)]
         readahead: bool,
 
+        /// Screened greedy output head (T-029, Qwen3 only): bound every
+        /// lm_head row from a 2-bit sketch and compute exact logits only
+        /// for rows that can still win greedy selection. Greedy only.
+        /// Same as TEZLLM_HEAD_SCREEN=1. Off by default.
+        #[arg(long)]
+        head_screen: bool,
+
         /// HIP graphs (T-016): capture one decode step and replay it per
         /// token. Same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
@@ -243,6 +250,13 @@ enum Cmd {
         #[arg(long)]
         readahead: bool,
 
+        /// Screened greedy output head (T-029, Qwen3 only): bound every
+        /// lm_head row from a 2-bit sketch and compute exact logits only
+        /// for rows that can still win greedy selection. Greedy only.
+        /// Same as TEZLLM_HEAD_SCREEN=1. Off by default.
+        #[arg(long)]
+        head_screen: bool,
+
         /// HIP graphs (T-016): same as TEZLLM_HIP_GRAPHS=1. Off by default.
         #[arg(long)]
         hip_graphs: bool,
@@ -305,6 +319,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             fuse_qk,
             gemv_group,
             readahead,
+            head_screen,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -328,6 +343,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if readahead {
                 std::env::set_var("TEZLLM_READAHEAD", "1");
+            }
+            if head_screen {
+                std::env::set_var("TEZLLM_HEAD_SCREEN", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");
@@ -394,6 +412,7 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             fuse_qk,
             gemv_group,
             readahead,
+            head_screen,
             hip_graphs,
             mtp,
             qwen4_gemm_fast,
@@ -417,6 +436,9 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
             }
             if readahead {
                 std::env::set_var("TEZLLM_READAHEAD", "1");
+            }
+            if head_screen {
+                std::env::set_var("TEZLLM_HEAD_SCREEN", "1");
             }
             if hip_graphs {
                 std::env::set_var("TEZLLM_HIP_GRAPHS", "1");

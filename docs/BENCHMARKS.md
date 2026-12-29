@@ -902,3 +902,28 @@ all level or slower). tezllm's idle DRAM windows are fragmented across
 ~10 kernel boundaries per layer and the prefetch contends with the
 bandwidth-bound QKV/o GEMVs. Keep off; T-029 (sketch-screened head,
 which reduces bytes instead of overlapping them) is the better fit.
+
+
+## 2026-12-28 — T-029 screened greedy head (gufo sketch)
+
+2-bit dithered sketch of the Q6_K lm_head (151936x2560, 109.4 MB vs
+319 MB full) behind `--head-screen` / `TEZLLM_HEAD_SCREEN=1`, default
+off, greedy only. Scan = transposed codes + sudot4 bit-planes (gufo's
+head_sketch.hpp design); threshold from the best-nominated row's exact
+MMVQ logit; exact pass only for rows whose upper bound reaches it
+(43-6834 of 151936 rows on real prompts; cap 4096 with full-head
+fallback). Single device round trip per token; exact values are
+bit-identical to the full GEMV, so greedy text is unchanged (96-token
+diff clean; chat answers correct).
+
+Alternating A/B (TEZLLM_PHASES forward time, 32 tokens, one pair per
+line, machine drifting ~10% during the session):
+  screened 542.7 / 576.9 / 610.2 ms  vs baseline 569.8 / 592.0 / 612.5
+  screened 539.4 / 568.1 / 577.8 / 590.5 vs baseline 561.8 / 575.6 / 593.6 / 591.6
+Screened wins every pair; mean ~12 ms/32 tok ~= 0.4-0.5 ms/token
+(~+1.5 tok/s at 55). The full path costs ~1.5 ms/token (lm_head GEMV
+~1.37 + 607 KB D2H + host argmax); the screened path ~0.9 (scan
+~0.55-0.6 ms for 109 MB + threshold/candidates/exact + one sync).
+Earlier scalar-extraction scan measured ~1.6-1.8 ms (load-port bound
+on 389M byte loads) and was NET SLOWER than the full head — the dp4a
+bit-plane form is what makes it pay.

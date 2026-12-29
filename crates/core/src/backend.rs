@@ -70,6 +70,27 @@ pub trait Backend: Send {
     /// Whether this backend has a batched-prefill (GEMM) path worth using
     /// when `TEZLLM_PREFILL_GEMM` is set. Backends without one keep the
     /// per-token prefill regardless of the flag.
+    /// Whether this backend has a screened greedy head (T-029). The
+    /// engine's decode loop uses [`Backend::forward_argmax`] only when
+    /// this returns true; the default is false.
+    fn has_head_screen(&self) -> bool {
+        false
+    }
+
+    /// Greedy decode step returning the argmax token directly (T-029):
+    /// forwards `token` at `pos` and computes the next token without
+    /// materializing the full logits row. Only valid for pure greedy
+    /// generation (no penalties, no logprobs); callers must check
+    /// [`Backend::has_head_screen`].
+    fn forward_argmax(
+        &mut self,
+        _cfg: &crate::Qwen3Config,
+        _token: i32,
+        _pos: usize,
+    ) -> crate::Result<i32> {
+        Err(crate::CoreError::Config("forward_argmax unsupported".into()))
+    }
+
     fn supports_batch_prefill(&self) -> bool {
         false
     }

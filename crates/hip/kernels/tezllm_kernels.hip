@@ -3219,6 +3219,418 @@ int32_t tezllm_gemv_mmvq_group(const MmvqGroupDesc* descs, const int32_t* row_cu
         descs, row_cum, n_groups, total_rows, qx, xs, cols);
     return launch_ok();
 }
+// ---------------------------------------------------------------------------
+// Screened greedy output head (T-029, gufo-inspired): a 2-bit dithered
+// sketch of the Q6_K lm_head bounds every logit row; greedy top-1 computes
+// exact logits only for rows that can still win.
+//
+// Sketch layout, per row: cols/4 bytes of 2-bit codes + cols/32 bytes of
+// log-scale codes (steps of 2^18 float bits = 32 per octave, base uploaded
+// by the host = global peak - 255 steps). Value j of a 32-value block b:
+//   c_j = floor(1.5*(w/s + 1) + u_j), u_j a fixed hash of column j in [0,1);
+//   w' = s*((c_j + 0.5 - u_j)/1.5 - 1) so |w - w'| is uniform in +-s/3 over
+//   the dither draw, independent between values.
+// A row's sketch error is then sub-Gaussian with variance
+//   sum_b s_b^2 (xs_b xq_j)^2 / 27
+// (x quantized once per token by the existing MMVQ quantizer), so with
+// kSlack = z/sqrt(27) + a rounding envelope, |exact - sketch| <= kSlack *
+// sqrt(A) fails with probability <= exp(-z^2/2) per row (z = 8.3256 ->
+// 2^-50; gufo's head_sketch.hpp bound).
+// ---------------------------------------------------------------------------
+TEZLLM_DEV __forceinline__ uint32_t hs_dither_bits(int column) {
+    uint32_t h = (uint32_t)(column + 1) * 0x9E3779B9u;
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    return h >> 16;
+}
+
+// Order-preserving unsigned image of a float (larger float -> larger word).
+TEZLLM_DEV __forceinline__ uint32_t hs_order(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// One-time: global peak |w| in float bits, for the log-scale base.
+__global__ void hs_range_q6k_kernel(const uint8_t* __restrict__ w,
+                                    int rows, int cols, long long row_bytes,
+                                    uint32_t* __restrict__ peak) {
+    __shared__ uint32_t bmax[16];
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    long long n32 = (long long)rows * (cols >> 5);
+    int wc = (int)min((long long)warp, n32 - 1);
+    const uint8_t* wrow = w + (long long)(wc / (cols >> 5)) * row_bytes;
+    float v = dequant_at<MODE_Q6_K>(wrow, (long long)(wc % (cols >> 5)) * 32 + lane);
+    uint32_t bits = __float_as_uint(v) & 0x7FFFFFFFu;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        bits = max(bits, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, bits, off));
+    if (lane == 0) bmax[warp & 15] = bits;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t m = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) m = max(m, bmax[i]);
+        atomicMax(peak, m);
+    }
+}
+
+// One-time: encode the sketch from the dequantized Q6_K weights.
+__global__ void hs_encode_q6k_kernel(const uint8_t* __restrict__ w,
+                                     int rows, int cols, long long row_bytes,
+                                     uint32_t base,
+                                     uint8_t* __restrict__ sketch) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    long long n32 = (long long)rows * (cols >> 5);
+    int wc = (int)min((long long)warp, n32 - 1);
+    int row = (int)(wc / (cols >> 5));
+    int b = (int)(wc % (cols >> 5));
+    const uint8_t* wrow = w + (long long)row * row_bytes;
+    float v = dequant_at<MODE_Q6_K>(wrow, (long long)b * 32 + lane);
+    uint32_t bits = __float_as_uint(v) & 0x7FFFFFFFu;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        bits = max(bits, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, bits, off));
+    uint32_t code = bits <= base ? 0u : (bits - base + 0x3FFFFu) >> 18;
+    if (code > 255u) code = 255u;
+    float s = __uint_as_float(base + (code << 18));
+    float u = ((float)hs_dither_bits(b * 32 + lane) + 0.5f) * 0x1p-16f;
+    int ci = (int)floorf(1.5f * (v / s + 1.0f) + u);
+    ci = min(max(ci, 0), 3);
+    // Transposed layout (gufo): value j's 2-bit code lives at word
+    // j/16, bits 8*(j%4) + 2*((j%16)/4), so the scan extracts one
+    // bit-plane per (shift & 0x03030303) and dots it with four xq
+    // bytes via sudot4. The shuffle needs the whole warp, so every
+    // lane builds the same words and only lane 0 stores (encode is
+    // one-time, so 32 shuffles per warp are fine).
+    uint32_t words[2] = {0u, 0u};
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        int cj = __shfl_sync(0xFFFFFFFFFFFFFFFFULL, ci, j);
+        int w = j >> 4;
+        int pos = 8 * (j & 3) + 2 * ((j & 15) >> 2);
+        words[w] |= ((unsigned)(cj & 3)) << pos;
+    }
+    if (lane == 0) {
+        uint64_t cw = (uint64_t)words[0] | ((uint64_t)words[1] << 32);
+        uint8_t* srow = sketch + (long long)row * ((cols >> 2) + (cols >> 5));
+        reinterpret_cast<uint64_t*>(srow)[b] = cw;
+        srow[(cols >> 2) + b] = (uint8_t)code;
+    }
+}
+
+// Per token, per 32-value block of the quantized x: the dot coefficients
+// kd = xs/1.5, wpre2 = xs * sum_j (1 + u_j) xq_j / 1.5 and the slack
+// ingredient qsum = xs^2 * sum_j xq_j^2. prep = [kd | wpre2 | qsum].
+__global__ void hs_prep_kernel(const int8_t* __restrict__ xq,
+                               const float* __restrict__ xs,
+                               float* __restrict__ prep,
+                               int cols) {
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int nb = cols >> 5;
+    if (warp >= nb) return;
+    int b = warp;
+    float xsv = xs[b];
+    const int8_t* xb = xq + b * 32;
+    int q = (int)xb[lane];
+    float u = ((float)hs_dither_bits(b * 32 + lane) + 0.5f) * 0x1p-16f;
+    float w = (u + 1.0f) * (float)q;
+    float qq = (float)q * (float)q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        w += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, w, off);
+        qq += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, qq, off);
+    }
+    if (lane == 0) {
+        prep[b] = xsv / 1.5f;
+        prep[nb + b] = xsv * w / 1.5f;
+        prep[2 * nb + b] = xsv * xsv * qq;
+    }
+}
+
+// unsigned-a / signed-b sudot4 for the sketch code planes.
+TEZLLM_DEV __forceinline__ int hs_udot4(unsigned a, int b, int c) {
+    return __builtin_amdgcn_sudot4(false, (int)a, true, b, c, false);
+}
+
+// Per token: warp per row. S_r = sum_b s_b*(kd_b*D_b - wpre2_b) with
+// D_b = sum_j c_j xq_j computed as 8 sudot4 bit-planes over the
+// transposed codes; slack_r = kSlack*sqrt(sum_b s_b^2 qsum_b) + margin.
+// The quantized x and the prep coefficients are staged in shared memory
+// once per block. Writes the upper bound U_r and the block's best
+// nomination word (order image of S, then the lowest row).
+__global__ void hs_scan_kernel(const uint8_t* __restrict__ sketch,
+                               uint32_t base,
+                               const int8_t* __restrict__ xq,
+                               const float* __restrict__ prep,
+                               float* __restrict__ U,
+                               unsigned long long* __restrict__ best,
+                               int rows, int cols) {
+    extern __shared__ unsigned char hs_scan_smem[];
+    int8_t* sxq = (int8_t*)hs_scan_smem;
+    float* skd = (float*)(hs_scan_smem + cols);
+    float* swp = skd + (cols >> 5);
+    float* sqs = swp + (cols >> 5);
+    int nb = cols >> 5;
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sxq)[i] = reinterpret_cast<const uint4*>(xq)[i];
+    for (int i = threadIdx.x; i < nb; i += blockDim.x) {
+        skd[i] = prep[i];
+        swp[i] = prep[nb + i];
+        sqs[i] = prep[2 * nb + i];
+    }
+    __shared__ unsigned long long bbest[16];
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int row = warp;
+    int rowc = min(row, rows - 1);
+    const uint8_t* srow = sketch + (long long)rowc * ((cols >> 2) + nb);
+    __syncthreads();
+    float accS = 0.f, accA = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        const uint64_t cw = reinterpret_cast<const uint64_t*>(srow)[b];
+        float s = __uint_as_float(base + ((uint32_t)srow[(cols >> 2) + b] << 18));
+        const int8_t* xb = sxq + b * 32;
+        int d = 0;
+#pragma unroll
+        for (int w2 = 0; w2 < 2; ++w2) {
+            uint32_t word = (uint32_t)(cw >> (32 * w2));
+            const int* xw = reinterpret_cast<const int*>(xb) + 4 * w2;
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+                d = hs_udot4((word >> (2 * p)) & 0x03030303u, xw[p], d);
+        }
+        accS = fmaf(s, skd[b] * (float)d, accS);
+        accS = fmaf(-s, swp[b], accS);
+        accA = fmaf(s * s, sqs[b], accA);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        accS += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, accS, off);
+        accA += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, accA, off);
+    }
+    float slack = 1.63f * sqrtf(accA) + 1e-5f * (1.f + fabsf(accS));
+    if (lane == 0) {
+        if (row < rows) U[row] = accS + slack;
+        bbest[warp & 15] = row < rows
+            ? ((unsigned long long)hs_order(accS) << 32) |
+              (0xFFFFFFFFull - (unsigned long long)(uint32_t)row)
+            : 0ull;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long m = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) m = max(m, bbest[i]);
+        best[blockIdx.x] = m;
+    }
+}
+
+// Per token: one block. Stages the quantized x, finds the best nominated
+// row n0, computes its exact MMVQ logit (bit-identical to the exact pass)
+// and writes it as the candidate threshold. scalars (int* view):
+// [0]=threshold (float bits), [1]=n0, [2]=count, [3]=overflow.
+__global__ void hs_threshold_kernel(const unsigned long long* __restrict__ best,
+                                     int n_best,
+                                     const uint8_t* __restrict__ w,
+                                     const int8_t* __restrict__ qx,
+                                     const float* __restrict__ xs,
+                                     int cols, long long row_bytes,
+                                     float* __restrict__ scalars) {
+    extern __shared__ unsigned char hs_thr_smem[];
+    int8_t* sqx = (int8_t*)hs_thr_smem;
+    float* sxs = (float*)(hs_thr_smem + cols);
+    int32_t* sqsum = (int32_t*)(hs_thr_smem + cols + (size_t)(cols >> 5) * sizeof(float));
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    for (int i = threadIdx.x; i < (cols >> 2); i += blockDim.x)
+        sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
+    __syncthreads();
+    __shared__ unsigned long long red[256];
+    __shared__ int s_n0;
+    unsigned long long m = 0;
+    for (int i = threadIdx.x; i < n_best; i += blockDim.x)
+        m = max(m, best[i]);
+    red[threadIdx.x] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long bm = 0;
+        for (int i = 0; i < 256; ++i) bm = max(bm, red[i]);
+        s_n0 = (int)(0xFFFFFFFFu - (uint32_t)bm);
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int lane = threadIdx.x;
+        float acc = mmvq_q6k_row(w + (long long)s_n0 * row_bytes, sqx, sxs,
+                                  sqsum, lane, cols >> 8);
+        if (lane == 0) {
+            scalars[0] = acc;
+            reinterpret_cast<int*>(scalars)[1] = s_n0;
+        }
+    }
+}
+
+// Per token: thread per row; rows whose upper bound reaches the threshold
+// append their index to the candidate list.
+__global__ void hs_candidates_kernel(const float* __restrict__ U,
+                                     const float* __restrict__ scalars,
+                                     int rows,
+                                     int* __restrict__ list,
+                                     int cap) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    if (U[r] >= scalars[0]) {
+        int* sc = reinterpret_cast<int*>(const_cast<float*>(scalars));
+        int idx = atomicAdd(sc + 2, 1);
+        if (idx < cap) {
+            list[idx] = r;
+        } else {
+            sc[3] = 1;  // overflow: the host falls back to the full head
+        }
+    }
+}
+
+// Per token: warp per candidate row (plus n0 as the last entry). The dot is
+// the same MMVQ row function the full lm_head GEMV uses, so the screened
+// argmax is the full-head argmax whenever the dither bound holds.
+__global__ void hs_exact_kernel(const uint8_t* __restrict__ w,
+                                const int* __restrict__ list,
+                                const float* __restrict__ scalars,
+                                const int8_t* __restrict__ qx,
+                                const float* __restrict__ xs,
+                                int cols, long long row_bytes,
+                                int* __restrict__ out_rows,
+                                float* __restrict__ out_vals) {
+    extern __shared__ unsigned char hs_ex_smem[];
+    int8_t* sqx = (int8_t*)hs_ex_smem;
+    float* sxs = (float*)(hs_ex_smem + cols);
+    int32_t* sqsum = (int32_t*)(hs_ex_smem + cols + (size_t)(cols >> 5) * sizeof(float));
+    for (int i = threadIdx.x; i < (cols >> 4); i += blockDim.x)
+        reinterpret_cast<uint4*>(sqx)[i] = reinterpret_cast<const uint4*>(qx)[i];
+    for (int i = threadIdx.x; i < (cols >> 5); i += blockDim.x)
+        sxs[i] = xs[i];
+    for (int i = threadIdx.x; i < (cols >> 2); i += blockDim.x)
+        sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
+    __syncthreads();
+    int cnt = reinterpret_cast<const int*>(scalars)[2];
+    int n0 = reinterpret_cast<const int*>(scalars)[1];
+    int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int entry = warp;
+    // Fixed grid: entries past the candidate list (plus n0) write a
+    // sentinel so the host reads everything in ONE round trip.
+    int row = entry < cnt ? list[entry] : (entry == cnt ? n0 : -1);
+    if (row < 0) {
+        if (lane == 0) out_rows[entry] = -1;
+        return;
+    }
+    float acc = mmvq_q6k_row(w + (long long)row * row_bytes, sqx, sxs,
+                             sqsum, lane, cols >> 8);
+    if (lane == 0) {
+        out_rows[entry] = row;
+        out_vals[entry] = acc;
+    }
+}
+
+// Clears the candidate count/overflow words between tokens (T-029).
+__global__ void hs_clear_kernel(float* __restrict__ scalars) {
+    if (threadIdx.x == 0) {
+        int* sc = reinterpret_cast<int*>(scalars);
+        sc[2] = 0;
+        sc[3] = 0;
+    }
+}
+
+int32_t tezllm_hs_clear(float* scalars, hipStream_t stream) {
+    hs_clear_kernel<<<dim3(1), dim3(32), 0, stream>>>(scalars);
+    return launch_ok();
+}
+
+// --- T-029 head-screen launchers -------------------------------------------
+int32_t tezllm_hs_range_q6k(const void* w, int32_t rows, int32_t cols,
+                            int64_t row_bytes, uint32_t* peak,
+                            hipStream_t stream) {
+    if (rows <= 0 || (cols & 31) != 0) return -1;
+    long long warps = (long long)rows * (cols >> 5);
+    dim3 grid((unsigned)((warps + 15) / 16)), block(512);
+    hs_range_q6k_kernel<<<grid, block, 0, stream>>>(
+        (const uint8_t*)w, rows, cols, row_bytes, peak);
+    return launch_ok();
+}
+
+int32_t tezllm_hs_encode_q6k(const void* w, int32_t rows, int32_t cols,
+                             int64_t row_bytes, uint32_t base, void* sketch,
+                             hipStream_t stream) {
+    if (rows <= 0 || (cols & 31) != 0) return -1;
+    long long warps = (long long)rows * (cols >> 5);
+    dim3 grid((unsigned)((warps + 15) / 16)), block(512);
+    hs_encode_q6k_kernel<<<grid, block, 0, stream>>>(
+        (const uint8_t*)w, rows, cols, row_bytes, base, (uint8_t*)sketch);
+    return launch_ok();
+}
+
+int32_t tezllm_hs_prep(const int8_t* xq, const float* xs, float* prep,
+                       int32_t cols, hipStream_t stream) {
+    int nb = cols >> 5;
+    if ((cols & 31) != 0 || nb <= 0) return -1;
+    dim3 grid((unsigned)((nb + 7) / 8)), block(256);
+    hs_prep_kernel<<<grid, block, 0, stream>>>(xq, xs, prep, cols);
+    return launch_ok();
+}
+
+int32_t tezllm_hs_scan(const void* sketch, uint32_t base, const int8_t* xq,
+                       const float* prep, float* U,
+                       unsigned long long* best, int32_t rows, int32_t cols,
+                       hipStream_t stream) {
+    if (rows <= 0 || (cols & 31) != 0) return -1;
+    size_t smem = (size_t)cols + (size_t)3 * (cols >> 5) * sizeof(float);
+    dim3 grid((unsigned)((rows + 15) / 16)), block(512);
+    hs_scan_kernel<<<grid, block, smem, stream>>>(
+        (const uint8_t*)sketch, base, xq, prep, U, best, rows, cols);
+    return launch_ok();
+}
+
+int32_t tezllm_hs_threshold(const unsigned long long* best, int32_t n_best,
+                            const void* w, const int8_t* qx, const float* xs,
+                            int32_t cols, int64_t row_bytes, float* scalars,
+                            hipStream_t stream) {
+    if ((cols & 255) != 0 || n_best <= 0) return -1;
+    size_t smem = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
+                  (size_t)(cols >> 2) * sizeof(int32_t);
+    hs_threshold_kernel<<<dim3(1), dim3(256), smem, stream>>>(
+        best, n_best, (const uint8_t*)w, qx, xs, cols, row_bytes, scalars);
+    return launch_ok();
+}
+
+int32_t tezllm_hs_candidates(const float* U, const float* scalars, int32_t rows,
+                             int32_t* list, int32_t cap, hipStream_t stream) {
+    if (rows <= 0) return -1;
+    dim3 grid((unsigned)((rows + 255) / 256)), block(256);
+    hs_candidates_kernel<<<grid, block, 0, stream>>>(
+        U, scalars, rows, list, cap);
+    return launch_ok();
+}
+
+int32_t tezllm_hs_exact(const void* w, const int32_t* list, const float* scalars,
+                        const int8_t* qx, const float* xs, int32_t cols,
+                        int64_t row_bytes, int32_t n_entries,
+                        int32_t* out_rows, float* out_vals, hipStream_t stream) {
+    if ((cols & 255) != 0 || n_entries <= 0) return -1;
+    size_t smem = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
+                  (size_t)(cols >> 2) * sizeof(int32_t);
+    dim3 grid((unsigned)((n_entries + 15) / 16)), block(512);
+    hs_exact_kernel<<<grid, block, smem, stream>>>(
+        (const uint8_t*)w, list, scalars, qx, xs, cols, row_bytes,
+        out_rows, out_vals);
+    return launch_ok();
+}
+
 // 2-warp-per-row Q4_K MMVQ (T-027), over an already-quantized x.
 int32_t tezllm_gemv_q4k_mmvq_2warp(const void* w, int32_t rows, int32_t cols,
                                    const int8_t* qx, const float* xs, float* y,

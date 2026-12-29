@@ -85,6 +85,9 @@ the plain per-token path exactly.
 | `TEZLLM_QWEN4_LOOKUP=1` | `--lookup` | off | Prompt-lookup speculative decode (T-023, Qwen4 only, greedy only): draft from copies of earlier text, verified in one batched pass. Roughly neutral (see BENCHMARKS). |
 | `TEZLLM_LOOKUP_TOKENS=<N>` | — | `8` | Max prompt-lookup draft length (1–64). |
 | `TEZLLM_MTP_ADAPTIVE=1` | — | off | Adaptive MTP draft length (T-024): grow/shrink k by recent acceptance, capped at `TEZLLM_DRAFT_TOKENS`. |
+| `TEZLLM_FUSE_QK=1` | `--fuse-qk` | off | Fused QK front-end (T-025, Qwen3): q/k norm + RoPE + cache writes in one launch. +2.5 tok/s decode with `--gemv-mmvq`. |
+| `TEZLLM_HEAD_SCREEN=1` | `--head-screen` | off | Screened greedy head (T-029, Qwen3, greedy only): 2-bit dithered sketch of the Q6_K lm_head bounds every row; exact logits only for rows that can still win. ~0.4–0.5 ms/token faster; sketch (~109 MB for Qwen3-4B) built at load. |
+| `TEZLLM_READAHEAD=1` | `--readahead` | off | Weight read-ahead on a side stream (T-030, Qwen3): warm gate/up into L2 beside attention. Measured neutral-to-negative; kept for experimentation. `TEZLLM_READAHEAD_MB` sizes the slice (default 12). |
 | `TEZLLM_SYNC=1` | — | off | Synchronize after every kernel launch (debug aid; kernels are async by default). |
 | `TEZLLM_PROFILE=1` | — | off | Per-phase / per-kernel timing (`TEZLLM_PROFILE_CALLS=1` adds a per-call table). |
 | `TEZLLM_DEVICE=<auto\|gpu\|cpu>` | `--device <D>` | `auto` | Backend selection when `--device` is not given. |

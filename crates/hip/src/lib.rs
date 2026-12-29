@@ -293,6 +293,36 @@ extern "C" {
         n_groups: i32, total_rows: i32,
         qx: *const i8, xs: *const f32, cols: i32, stream: *mut c_void,
     ) -> i32;
+    fn tezllm_hs_clear(scalars: *mut f32, stream: *mut c_void) -> i32;
+    fn tezllm_hs_range_q6k(
+        w: *const c_void, rows: i32, cols: i32, row_bytes: i64, peak: *mut u32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_hs_encode_q6k(
+        w: *const c_void, rows: i32, cols: i32, row_bytes: i64, base: u32,
+        sketch: *mut c_void, stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_hs_prep(
+        xq: *const i8, xs: *const f32, prep: *mut f32, cols: i32, stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_hs_scan(
+        sketch: *const c_void, base: u32, xq: *const i8, prep: *const f32,
+        u: *mut f32, best: *mut u64, rows: i32, cols: i32, stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_hs_threshold(
+        best: *const u64, n_best: i32, w: *const c_void, qx: *const i8,
+        xs: *const f32, cols: i32, row_bytes: i64, scalars: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_hs_candidates(
+        u: *const f32, scalars: *const f32, rows: i32, list: *mut i32, cap: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn tezllm_hs_exact(
+        w: *const c_void, list: *const i32, scalars: *const f32, qx: *const i8,
+        xs: *const f32, cols: i32, row_bytes: i64, n_entries: i32,
+        out_rows: *mut i32, out_vals: *mut f32, stream: *mut c_void,
+    ) -> i32;
     fn tezllm_prealloc(max_cols: i32, max_rows: i32) -> i32;
     fn tezllm_gemv_q8_0_silu(
         w: *const c_void, rows: i32, cols: i32, x: *const f32, y: *mut f32, inv: f32,
@@ -780,6 +810,48 @@ pub unsafe fn readahead(w: *const c_void, bytes: usize, dummy: *mut f32) -> Resu
     }
     let stream = readahead_stream()? as usize as *mut c_void;
     finish(tezllm_readahead(w, bytes as i64, dummy, stream))
+}
+
+// --- T-029: screened greedy output head -------------------------------------
+
+/// One-time: global peak |w| bits of a Q6_K matrix, for the sketch base.
+pub unsafe fn hs_range_q6k(w: *const c_void, rows: usize, cols: usize, row_bytes: usize, peak: *mut u32) -> Result<()> {
+    finish(tezllm_hs_range_q6k(w, rows as i32, cols as i32, row_bytes as i64, peak, current_stream()))
+}
+
+/// One-time: encode the 2-bit dithered sketch of a Q6_K matrix.
+pub unsafe fn hs_encode_q6k(w: *const c_void, rows: usize, cols: usize, row_bytes: usize, base: u32, sketch: *mut c_void) -> Result<()> {
+    finish(tezllm_hs_encode_q6k(w, rows as i32, cols as i32, row_bytes as i64, base, sketch, current_stream()))
+}
+
+/// Per-token prep of the quantized-x dot coefficients.
+pub unsafe fn hs_prep(xq: *const i8, xs: *const f32, prep: *mut f32, cols: usize) -> Result<()> {
+    finish(tezllm_hs_prep(xq, xs, prep, cols as i32, current_stream()))
+}
+
+/// Per-token sketch scan: upper bounds U[rows] and per-block nominations.
+pub unsafe fn hs_scan(sketch: *const c_void, base: u32, xq: *const i8, prep: *const f32, u: *mut f32, best: *mut u64, rows: usize, cols: usize) -> Result<()> {
+    finish(tezllm_hs_scan(sketch, base, xq, prep, u, best, rows as i32, cols as i32, current_stream()))
+}
+
+/// Per-token threshold from the best nominated row's exact MMVQ logit.
+pub unsafe fn hs_threshold(best: *const u64, n_best: usize, w: *const c_void, qx: *const i8, xs: *const f32, cols: usize, row_bytes: usize, scalars: *mut f32) -> Result<()> {
+    finish(tezllm_hs_threshold(best, n_best as i32, w, qx, xs, cols as i32, row_bytes as i64, scalars, current_stream()))
+}
+
+/// Per-token candidate collection (U_r >= threshold).
+pub unsafe fn hs_candidates(u: *const f32, scalars: *const f32, rows: usize, list: *mut i32, cap: usize) -> Result<()> {
+    finish(tezllm_hs_candidates(u, scalars, rows as i32, list, cap as i32, current_stream()))
+}
+
+/// Per-token exact MMVQ dots for the candidate rows (plus the nominee).
+pub unsafe fn hs_exact(w: *const c_void, list: *const i32, scalars: *const f32, qx: *const i8, xs: *const f32, cols: usize, row_bytes: usize, n_entries: usize, out_rows: *mut i32, out_vals: *mut f32) -> Result<()> {
+    finish(tezllm_hs_exact(w, list, scalars, qx, xs, cols as i32, row_bytes as i64, n_entries as i32, out_rows, out_vals, current_stream()))
+}
+
+/// Clear the candidate count/overflow words between tokens.
+pub unsafe fn hs_clear(scalars: *mut f32) -> Result<()> {
+    finish(tezllm_hs_clear(scalars, current_stream()))
 }
 
 pub unsafe fn graph_begin_capture(stream: u64) -> Result<()> {
@@ -1296,6 +1368,15 @@ mod tests {
         *seed
     }
 
+    fn hs_dither_bits_host(column: usize) -> u32 {
+        let mut h = (column as u32).wrapping_add(1).wrapping_mul(0x9E3779B9);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x85EBCA6B);
+        h ^= h >> 13;
+        h = h.wrapping_mul(0xC2B2AE35);
+        h >> 16
+    }
+
     fn random_f32s(n: usize, seed: &mut u64) -> Vec<f32> {
         (0..n)
             .map(|_| (xorshift(seed) >> 40) as f32 / (1u32 << 24) as f32 - 1.0)
@@ -1600,6 +1681,168 @@ mod tests {
             }
         }
         eprintln!("QKV group {:.1} GB/s | preq {:.1} GB/s", run_group(), run_preq());
+    }
+
+    /// T-029: the screened greedy head must return the full-head argmax.
+    /// Builds a sketch of a random Q6_K matrix, runs the whole per-token
+    /// pipeline (prep -> scan -> threshold -> candidates -> exact), and
+    /// compares against the full MMVQ GEMV argmax over all rows.
+    #[test]
+    #[ignore]
+    fn head_screen_matches_full_argmax() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (512usize, 512usize);
+        let rb = refcpu::row_bytes(refcpu::Q6_K, cols).unwrap();
+        let mut seed = 0x5C2E_0001_0002_0003_u64;
+        let wbytes = make_matrix(refcpu::Q6_K, rows, cols, &mut seed);
+        let wbuf = Buffer::upload(&wbytes).unwrap();
+        // Sketch build (one-time).
+        let peak = Buffer::upload(&[0u8; 4]).unwrap();
+        unsafe { hs_range_q6k(wbuf.ptr(), rows, cols, rb, peak.ptr().cast()).unwrap() };
+        Device::synchronize().unwrap();
+        let peak_bits = u32::from_ne_bytes(peak.download().unwrap()[0..4].try_into().unwrap());
+        const STEP: u32 = 1 << 18;
+        let top = peak_bits.div_ceil(STEP) * STEP;
+        assert!(top >= 0x3000_0000 && top >= 255 * STEP, "peak {peak_bits:08x}");
+        let base = top - 255 * STEP;
+        let sketch = Buffer::alloc(rows * (cols / 4 + cols / 32)).unwrap();
+        unsafe { hs_encode_q6k(wbuf.ptr(), rows, cols, rb, base, sketch.ptr()).unwrap() };
+        Device::synchronize().unwrap();
+        // Full-head reference over several inputs.
+        let u = Buffer::alloc(rows * 4).unwrap();
+        let best = Buffer::alloc(rows.div_ceil(16) * 8).unwrap();
+        let prep = Buffer::alloc(3 * (cols / 32) * 4).unwrap();
+        let scalars = Buffer::alloc(16).unwrap();
+        let list = Buffer::alloc(4096 * 4).unwrap();
+        let out_rows = Buffer::alloc(4097 * 4).unwrap();
+        let out_vals = Buffer::alloc(4097 * 4).unwrap();
+        let n_best = rows.div_ceil(16);
+        let mut mismatches = 0usize;
+        let mut total_candidates = 0usize;
+        for t in 0..8 {
+            let x = random_f32s(cols, &mut seed);
+            let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+            let qx = Buffer::alloc(cols).unwrap();
+            let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+            unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols).unwrap() };
+            // Reference: full mmvq preq GEMV over every row.
+            let yfull = Buffer::alloc(rows * 4).unwrap();
+            unsafe { gemv_mmvq_preq(wbuf.ptr(), refcpu::Q6_K, rows, cols, qx.ptr().cast(), xs.ptr().cast(), yfull.ptr().cast()).unwrap() };
+            Device::synchronize().unwrap();
+            let full = bytes_to_f32s(&yfull.download().unwrap());
+            let mut want = 0usize;
+            let mut want_v = f32::NEG_INFINITY;
+            for (i, &v) in full.iter().enumerate() {
+                if v > want_v { want_v = v; want = i; }
+            }
+            // Host-side reference of the sketch value S (decodes the
+            // sketch bytes directly) to validate the formula.
+            let sk = sketch.download().unwrap();
+            let xq_h = qx.download().unwrap();
+            let xq_h: Vec<i8> = xq_h.iter().map(|&b| b as i8).collect();
+            let xs_h = bytes_to_f32s(&xs.download().unwrap());
+            let nb = cols / 32;
+            let stride = cols / 4 + nb;
+            let mut s_host = vec![0f32; rows];
+            for r in 0..rows {
+                let row = &sk[r * stride..r * stride + stride];
+                let mut acc = 0f64;
+                for b in 0..nb {
+                    let code = row[(cols >> 2) + b] as u32;
+                    let s = f32::from_bits(base + (code << 18)) as f64;
+                    let mut d = 0i64;
+                    let mut w = 0f64;
+                    for j in 0..32 {
+                        let col = b * 32 + j;
+                        // Transposed layout: value j at word j/16,
+                        // bits 8*(j%4) + 2*((j%16)/4).
+                        let mut cw8 = [0u8; 8];
+                        cw8.copy_from_slice(&row[b * 8..b * 8 + 8]);
+                        let cw = u64::from_le_bytes(cw8);
+                        let pos = 32 * (j / 16) + 8 * (j % 4) + 2 * ((j % 16) / 4);
+                        let c2 = (((cw >> pos) & 3) as i64);
+                        let q = xq_h[col] as i64;
+                        d += c2 * q;
+                        let u = ((hs_dither_bits_host(col) as f64) + 0.5) / 65536.0;
+                        w += (u + 1.0) * q as f64;
+                    }
+                    acc += s * (xs_h[b] as f64 / 1.5) * d as f64
+                        - s * (xs_h[b] as f64) * w / 1.5;
+                }
+                s_host[r] = acc as f32;
+            }
+            let mut smax = 0usize;
+            let mut smaxv = f32::NEG_INFINITY;
+            let mut err_max = 0f64;
+            for r in 0..rows {
+                if s_host[r] > smaxv { smaxv = s_host[r]; smax = r; }
+                err_max = err_max.max((s_host[r] - full[r]).abs() as f64);
+            }
+            eprintln!("t={t}: host-S argmax {smax} (exact argmax {want}), max|S-exact| {err_max:.3}");
+            // Round-trip check (t=0 only): w' from the sketch vs refcpu w.
+            if t == 0 {
+                use refcpu;
+                let rb = refcpu::row_bytes(refcpu::Q6_K, cols).unwrap();
+                let mut worst = 0f64;
+                let mut worst_at = (0usize, 0usize);
+                for r in 0..4 {
+                    let wrow = &wbytes[r * rb..(r + 1) * rb];
+                    let row = &sk[r * stride..r * stride + stride];
+                    for b in 0..nb {
+                        let code = row[(cols >> 2) + b] as u32;
+                        let s = f32::from_bits(base + (code << 18));
+                        let mut cw8 = [0u8; 8];
+                        cw8.copy_from_slice(&row[b * 8..b * 8 + 8]);
+                        let cw = u64::from_le_bytes(cw8);
+                        for j in 0..32 {
+                            let col = b * 32 + j;
+                            let pos = 32 * (j / 16) + 8 * (j % 4) + 2 * ((j % 16) / 4);
+                            let c = (((cw >> pos) & 3) as usize);
+                            let u = ((hs_dither_bits_host(col) as f64) + 0.5) / 65536.0;
+                            let wp = s as f64 * ((c as f64 + 0.5 - u) / 1.5 - 1.0);
+                            let w = refcpu::dequant_at(refcpu::Q6_K, wrow, col);
+                            let err = (w as f64 - wp).abs();
+                            if err > worst { worst = err; worst_at = (r, col); }
+                        }
+                    }
+                }
+                eprintln!("round-trip worst |w-w'| = {worst:.4} at {worst_at:?}");
+            }
+            // Screened pipeline.
+            unsafe {
+                hs_prep(qx.ptr().cast(), xs.ptr().cast(), prep.ptr().cast(), cols).unwrap();
+                hs_scan(sketch.ptr(), base, qx.ptr().cast(), prep.ptr().cast(), u.ptr().cast(), best.ptr().cast::<u64>(), rows, cols).unwrap();
+                hs_clear(scalars.ptr().cast()).unwrap();
+                hs_threshold(best.ptr().cast::<u64>(), n_best, wbuf.ptr(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, scalars.ptr().cast()).unwrap();
+                hs_candidates(u.ptr().cast(), scalars.ptr().cast(), rows, list.ptr().cast(), 4096).unwrap();
+            }
+            Device::synchronize().unwrap();
+            let sc = scalars.download().unwrap();
+            let sci: [i32; 4] = core::array::from_fn(|i| i32::from_ne_bytes(sc[i * 4..i * 4 + 4].try_into().unwrap()));
+            assert_eq!(sci[3], 0, "candidate overflow");
+            let count = sci[2] as usize;
+            assert!(count > 0 && count <= 4096, "count {count}");
+            total_candidates += count;
+            unsafe {
+                hs_exact(wbuf.ptr(), list.ptr().cast::<std::ffi::c_int>(), scalars.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols, rb, count + 1, out_rows.ptr().cast(), out_vals.ptr().cast()).unwrap();
+            }
+            Device::synchronize().unwrap();
+            let rb_b = out_rows.download().unwrap();
+            let vb = out_vals.download().unwrap();
+            let ids: &[i32] = unsafe { std::slice::from_raw_parts(rb_b.as_ptr().cast::<i32>(), count + 1) };
+            let vals = bytes_to_f32s(&vb);
+            let mut got = ids[0];
+            let mut got_v = vals[0];
+            for (&r, &v) in ids.iter().zip(vals.iter()).skip(1) {
+                if v > got_v || (v == got_v && r < got) { got_v = v; got = r; }
+            }
+            if got as usize != want {
+                mismatches += 1;
+                eprintln!("t={t}: screened {got} ({got_v}) vs full {want} ({want_v}), candidates {count}");
+            }
+        }
+        eprintln!("head screen: {total_candidates} candidates over 8 inputs ({rows} rows)");
+        assert_eq!(mismatches, 0, "screened argmax diverged");
     }
 
     #[test]
