@@ -606,3 +606,17 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   producer norm) was bit-exact but -1.1% mean in A/B and reverted;
   prefill chunk/WMMA skipped per ordering. Full numbers in
   `docs/PERF-RESULTS.md`.
+
+### T-038 · Prefill chunk M=8 -> 16/32/64/128, shape-gated
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** Raise Qwen3 batched-prefill chunk from 8 to 16/32/64/128, gated per dtype/shape class.
+- **Description:** PERF-RESEARCH §5 idea 4. `step_batch` pads to `MAX_BATCH=8` and `tezllm_gemm` only instantiates B=1/2/4/8 warp-per-row kernels. Sweep chunk 16/32/64/128 via `TEZLLM_PREFILL_CHUNK` (default 8 = current behaviour), using token-tiled GEMM kernels (bounded accumulators, e.g. BT=16 tiles) so large chunks do not spill VGPR. Gate per dtype/shape class, not globally: pick the best chunk per projection class from alternating A/B. Acceptance: prefill tok/s at 512 and 2048 prompts vs baseline 53.5-63.3 tok/s (PERF-BASELINE §4), decode byte-identical on the greedy refs and no decode regression in alternating A/B. Record every A/B with exact commands in `docs/PERF-RESULTS.md`.
+- **Completed:** 2026-12-30
+- **How done:** Token-tiled BT=16 GEMM kernels + `TEZLLM_PREFILL_CHUNK`
+  (default 32). Chunk 32: +4.6% prefill at 2048 (3/3 A/B pairs),
+  +4.1% at 512, decode unchanged, greedy byte-identical on all refs.
+  Larger chunks (64/128) neutral — prefill is attention/launch bound.
+  Full numbers in `docs/PERF-RESULTS.md` §4.

@@ -4681,6 +4681,66 @@ mod tests {
         }
     }
 
+    /// T-038: token-tiled GEMM (BT=16) must be bit-identical to the
+    /// B=8 pow2 kernels on the same inputs (same dequant, same FMA
+    /// order per token, same shuffle reduce), and within CPU rounding.
+    #[test]
+    #[ignore]
+    fn gemm_tiled_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (64usize, 512usize);
+        let mut seed = 0x7038_4567_89AB_CDEF_u64;
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K, refcpu::Q8_0, refcpu::Q5_K] {
+            for n_tokens in [16usize, 32, 64, 128] {
+                let xs: Vec<Vec<f32>> = (0..n_tokens).map(|_| random_f32s(cols, &mut seed)).collect();
+                let bytes = make_matrix(dtype, rows, cols, &mut seed);
+                let mut x_flat = Vec::with_capacity(n_tokens * cols);
+                for x in &xs {
+                    x_flat.extend_from_slice(x);
+                }
+                let wbuf = Buffer::upload(&bytes).unwrap();
+                let xbuf = Buffer::upload(&f32s_to_bytes(&x_flat)).unwrap();
+                let y_tile = Buffer::alloc(n_tokens * rows * 4).unwrap();
+                unsafe {
+                    gemm(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), y_tile.ptr().cast(), n_tokens)
+                }
+                .unwrap();
+                // Reference: same inputs through B=8 pow2 launches.
+                let y_pow2 = Buffer::alloc(n_tokens * rows * 4).unwrap();
+                for off in (0..n_tokens).step_by(8) {
+                    unsafe {
+                        gemm(
+                            wbuf.ptr(), dtype, rows, cols,
+                            xbuf.ptr().cast::<f32>().add(off * cols),
+                            y_pow2.ptr().cast::<f32>().add(off * rows),
+                            8,
+                        )
+                    }
+                    .unwrap();
+                }
+                Device::synchronize().unwrap();
+                let got = bytes_to_f32s(&y_tile.download().unwrap());
+                let want = bytes_to_f32s(&y_pow2.download().unwrap());
+                assert_eq!(got, want, "dtype {dtype} n={n_tokens}: tiled != pow2");
+                // CPU sanity (RMS, as in the gemm_fast test).
+                let mut se = 0.0f64;
+                let mut sr = 0.0f64;
+                for (t, x) in xs.iter().enumerate() {
+                    let expected = refcpu::gemv(&bytes, dtype, rows, cols, x);
+                    for (g, e) in got[t * rows..(t + 1) * rows].iter().zip(expected.iter()) {
+                        se += ((*g - *e) as f64).powi(2);
+                        sr += (*e as f64).powi(2);
+                    }
+                }
+                let n_out = (n_tokens * rows) as f64;
+                assert!(
+                    (se / n_out).sqrt() < 0.02 * (1.0 + (sr / n_out).sqrt()),
+                    "dtype {dtype} n={n_tokens}: rms error vs cpu ref too large"
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn gemv_mmvq_matches_cpu_reference() {

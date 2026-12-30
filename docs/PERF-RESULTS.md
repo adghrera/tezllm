@@ -142,3 +142,61 @@ instantiations whose VGPR use (16-32 accumulators) is unmeasured
 and likely spills, and a WMMA GEMM is an L-effort rewrite on top
 of that. Prefill baseline stands at 53.5-63.3 tok/s (PERF-BASELINE
 §4). Revisit only with a dedicated prefill task.
+## 4. T-038: prefill chunk M=8 -> 16/32/64/128 (token-tiled GEMM)
+
+### What was built
+`TEZLLM_PREFILL_CHUNK` (8/16/32/64/128, default 32) in
+`crates/core/src/engine.rs` (`prefill_chunk()`), scratch buffers sized
+for `MAX_CHUNK=128`, and token-tiled warp-per-row GEMM kernels
+(`gemm_*_warp_tile_kernel<16>` / `gemm_tile_kernel<MODE,16>`) in
+`tezllm_kernels.hip`: one warp handles one weight row and 16 token
+rows, so chunk size is decoupled from the accumulator budget.
+`tezllm_gemm` dispatches multiples of 16 to the tiled kernels and any
+other count to power-of-two sub-launches. GPU test
+`gemm_tiled_matches_cpu_reference`: tiled output is **bit-identical**
+to the B=8 pow2 kernels at 16/32/64/128 on Q4_K/Q6_K/Q8_0/Q5_K.
+
+### Baseline (per-token prefill, no `--prefill-gemm`)
+```bash
+./target/release/tezllm-cli bench models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --device gpu --gemv-mmvq --fuse-qk --head-screen \
+  --max-tokens 16 --iters 1 --prefill-lens 512,2048
+# 512: 63.5 tok/s; 2047: 58.0 tok/s
+```
+
+### Chunk sweep (`--prefill-gemm`, one run each)
+```bash
+TEZLLM_PREFILL_CHUNK=$c ./target/release/tezllm-cli bench ... \
+  --prefill-gemm --max-tokens 16 --iters 1 --prefill-lens 512,2048
+```
+| Chunk | 512 tok/s | 2047 tok/s |
+|---|---|---|
+| 8 | 150.1 | 131.2 |
+| 16 | 147.7 | 134.5 |
+| 32 | 147.1 | 134.0 |
+| 64 | 146.7 | 133.9 |
+| 128 | 148.7 | 133.1 |
+
+Flat within noise: prefill is per-token attention/launch bound, not
+GEMM bound. A sudot4 `gemm_fast` experiment (`TEZLLM_PREFILL_FAST`,
+chunk<=8) was also neutral (147.0/125.0 vs 140.5/127.7) and reverted.
+
+### Alternating A/B, chunk 8 vs 32 (3 pairs, `--prefill-gemm`, 64 tok x 3 decode)
+```bash
+TEZLLM_PREFILL_CHUNK={8,32} ./target/release/tezllm-cli bench ... \
+  --prefill-gemm --max-tokens 64 --iters 3 --prefill-lens 512,2048
+```
+| Pair | 512: chunk 8 / chunk 32 | 2047: chunk 8 / chunk 32 | Decode mean 8 / 32 |
+|---|---|---|---|
+| 1 | 146.2 / 147.0 | 127.2 / 132.0 | 57.4 / 57.3 |
+| 2 | 138.6 / 144.0 | 126.1 / 131.0 | 57.4 / 57.8 |
+| 3 | 133.9 / 145.0 | 124.7 / 132.4 | 55.6 / 57.4 |
+| **Mean** | **139.6 / 145.3 (+4.1%)** | **126.0 / 131.8 (+4.6%)** | **unchanged** |
+
+Chunk 32 wins 3/3 pairs at 2048, 2/3 at 512. Greedy: chunk 128 vs
+chunk 8 byte-identical on all 5 Qwen3 refs, and vs
+`/tmp/opencode/t037_refs/` (5/5). **Default set to 32** (only when
+`--prefill-gemm` is on). This raises the chunk to the WMMA crossover
+(M>=32), so T-039 proceeds. Tests: `cargo test --workspace` green;
+`tezllm-hip -- --ignored` 49/49; `batched_prefill_matches_single_token`
+ok.

@@ -1028,3 +1028,42 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Remaining levers are out of scope: smaller HC weight bytes (K-quant/
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
+### T-039 · Native FP16 WMMA prefill GEMM (scale-folded, direct Q4_K/Q6_K/Q8_0)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** FP16 WMMA prefill GEMM reading GGUF quants directly, scales folded into FP16 weights.
+- **Description:** PERF-RESEARCH §5 idea 3. Only if T-038 raised the chunk above the WMMA crossover (M>=32). NOT hipBLASLt, no dequantised weight upload: read Q4_K/Q6_K/Q8_0 directly, fold block scales into FP16 B operands, accumulate into FP32. Flag-gated `TEZLLM_PREFILL_WMMA` (default off). Acceptance: reproducible prefill gain in alternating A/B at 512/2048 prompts, greedy byte-identical on both ref sets, >=64 MB pool bandwidth check before any GB/s claim. If T-038 did not raise the chunk, record the negative and skip.
+
+### T-040 · WMMA + GQA-packed split-K decode attention
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** GQA-packed split-K decode attention with WMMA inner loops, preserving dynamic split-K (T-031).
+- **Description:** PERF-RESEARCH §5 idea 5. Rewrite `attn_partial_kernel`/`attn_combine_kernel` to read KV once per query-head group with WMMA inner loops, preserving the T-031 dynamic split counts. Flag-gated `TEZLLM_ATTN_WMMA` (default off). Acceptance: long-context greedy refs at 4k/8k depth, split-count sweep recorded; expect ~0 at short depth and positive at >=4k; revert on under-occupancy regression.
+
+### T-041 · Multi-row MTP verification M=2-8, genre-gated
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** Verify Qwen4 MTP draft tokens in one batched forward (M=2-8 rows), genre-gated code vs prose.
+- **Description:** PERF-RESEARCH §5 idea 6. Use multi-row weight-sharing verification (`forward_batch`) for MTP drafts instead of serial forwards, genre-gated (code vs prose). Flag-gated, default off. Acceptance: token-parity vs plain decode on greedy refs, Qwen4 MTP at least not-slower than plain decode in alternating A/B, no parity breaks.
+
+### T-042 · Continuous batching + prefix-checkpoint cache
+
+- **Priority:** Medium
+- **Phase:** P4 (serving)
+- **Added:** 2026-12-30
+- **Summary:** Decode-prioritised continuous batching with chunked prefill, plus gufo-style prefix-checkpoint cache (RAM+disk).
+- **Description:** PERF-RESEARCH §5 idea 7 / T-014. Replace `crates/server`'s serialised `Arc<Mutex<Engine>>` with a minimal correct scheduler: decode-prioritised, chunked prefill into a token budget. Add prefix-checkpoint cache (RAM+disk tiers, deepest exact prefix restore). Flag-gated `TEZLLM_BATCH` (default off). Acceptance: aggregate throughput on concurrent prompts vs serialised baseline, single-stream unchanged, tests green. Minimal scheduler, not a full rewrite.
+
+### T-043 · Cheap MMVQ A/Bs, quantize retry, kernel resource audit
+
+- **Priority:** Low
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** Row-pitch padding and dlc-only cache hints A/Bs; retry quantize fusion with ~80 warps; gufo-style VGPR/scratch resource audit.
+- **Description:** PERF-RESEARCH §5 idea 8 plus follow-ups. (a) Row-pitch padding (+64/+128 B) and `dlc`-only (not `slc`) cache hints in existing MMVQ kernels, flag-gated, with >=64 MB pool check; gate reproducible >=+1% or revert. (b) Retry `quantize_x8` fusion into producer norm with ~80-warp parallelism (prior fused kernel used 8 warps vs standalone 80). (c) Kernel resource audit (VGPR cliffs 96/120/144/192/240, scratch) as a script/test guardrail. Acceptance per sub-idea recorded in `docs/PERF-RESULTS.md`.

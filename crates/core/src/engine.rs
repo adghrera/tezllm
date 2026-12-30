@@ -402,18 +402,18 @@ pub struct GpuBackend {
     mmvq_cum_cache: Vec<i32>,
     /// Dummy scratch for the read-ahead kernel (T-030).
     readahead_dummy: Buffer,
-    // Batched-prefill scratch (T-015): [MAX_BATCH][...] row-major matrices.
+    // Batched-prefill scratch (T-015/T-038): [MAX_CHUNK][...] row-major matrices.
     // Only used when TEZLLM_PREFILL_GEMM is set; the single-token path never
     // touches them, so disabling the flag restores the old behaviour exactly.
-    xb: Buffer,       // [MAX_BATCH][n_embd]
-    hb: Buffer,       // [MAX_BATCH][n_embd]
-    qkvb: Buffer,     // [MAX_BATCH][qdim + 2*kvdim]
-    gub: Buffer,      // [MAX_BATCH][2*n_ffn]
-    attn_out_b: Buffer, // [MAX_BATCH][qdim]
-    ob: Buffer,       // [MAX_BATCH][n_embd]
-    actb: Buffer,     // [MAX_BATCH][n_ffn]
-    downb: Buffer,    // [MAX_BATCH][n_embd]
-    logits_b: Buffer, // [MAX_BATCH][vocab] (batched lm_head for spec decode)
+    xb: Buffer,       // [MAX_CHUNK][n_embd]
+    hb: Buffer,       // [MAX_CHUNK][n_embd]
+    qkvb: Buffer,     // [MAX_CHUNK][qdim + 2*kvdim]
+    gub: Buffer,      // [MAX_CHUNK][2*n_ffn]
+    attn_out_b: Buffer, // [MAX_CHUNK][qdim]
+    ob: Buffer,       // [MAX_CHUNK][n_embd]
+    actb: Buffer,     // [MAX_CHUNK][n_ffn]
+    downb: Buffer,    // [MAX_CHUNK][n_embd]
+    logits_b: Buffer, // [MAX_CHUNK][vocab] (batched lm_head for spec decode)
     /// Device scalars read by the step kernels: [token, pos] as i32. The
     /// HIP-graph capture (T-016) bakes the kernel sequence once; only
     /// these two values change per token, so they live in device memory
@@ -491,9 +491,29 @@ impl HeadScreen {
     }
 }
 
-/// Prefill chunk size for the batched (GEMM) path. Chunks are padded to
-/// this many rows; only real tokens write KV / run attention.
+/// Legacy prefill chunk size (T-015). Chunks are padded to the
+/// configured chunk (`prefill_chunk()`); only real tokens write KV /
+/// run attention.
 pub const MAX_BATCH: usize = 8;
+
+/// Largest prefill chunk the batched scratch buffers are sized for
+/// (T-038). `TEZLLM_PREFILL_CHUNK` selects 8, 16, 32 (default), 64 or
+/// 128; anything else falls back to 32. Decode never uses these buffers.
+pub const MAX_CHUNK: usize = 128;
+
+/// Prefill chunk size for the batched (GEMM) path, from
+/// `TEZLLM_PREFILL_CHUNK` (default 32, T-038 A/B winner: +4.6% at
+/// 2048 prompts, decode unchanged). Cached after first read.
+pub fn prefill_chunk() -> usize {
+    static ONCE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        std::env::var("TEZLLM_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| matches!(n, 8 | 16 | 32 | 64 | 128))
+            .unwrap_or(32)
+    })
+}
 
 impl GpuBackend {
     /// Upload every tensor and allocate all device state for the model.
@@ -554,15 +574,15 @@ impl GpuBackend {
             mmvq_cum_cache: Vec::new(),
             readahead_dummy: Buffer::alloc(4)?,
             head_screen,
-            xb: Buffer::alloc(MAX_BATCH * e * 4)?,
-            hb: Buffer::alloc(MAX_BATCH * e * 4)?,
-            qkvb: Buffer::alloc(MAX_BATCH * (qdim + 2 * kvdim) * 4)?,
-            gub: Buffer::alloc(MAX_BATCH * 2 * ffn * 4)?,
-            attn_out_b: Buffer::alloc(MAX_BATCH * qdim * 4)?,
-            ob: Buffer::alloc(MAX_BATCH * e * 4)?,
-            actb: Buffer::alloc(MAX_BATCH * ffn * 4)?,
-            downb: Buffer::alloc(MAX_BATCH * e * 4)?,
-            logits_b: Buffer::alloc(MAX_BATCH * vocab * 4)?,
+            xb: Buffer::alloc(MAX_CHUNK * e * 4)?,
+            hb: Buffer::alloc(MAX_CHUNK * e * 4)?,
+            qkvb: Buffer::alloc(MAX_CHUNK * (qdim + 2 * kvdim) * 4)?,
+            gub: Buffer::alloc(MAX_CHUNK * 2 * ffn * 4)?,
+            attn_out_b: Buffer::alloc(MAX_CHUNK * qdim * 4)?,
+            ob: Buffer::alloc(MAX_CHUNK * e * 4)?,
+            actb: Buffer::alloc(MAX_CHUNK * ffn * 4)?,
+            downb: Buffer::alloc(MAX_CHUNK * e * 4)?,
+            logits_b: Buffer::alloc(MAX_CHUNK * vocab * 4)?,
             scalars: Buffer::alloc(8)?,
             graph_exec: None,
             graph_failed: false,
@@ -886,12 +906,12 @@ impl GpuBackend {
 
     /// Batched forward for `tokens` at positions `start_pos..`, leaving the
     /// final hidden state of the *last* token in `self.x`. The chunk is
-    /// padded to MAX_BATCH rows (padding rows are embedded with the last
+    /// padded to `chunk` rows (padding rows are embedded with the last
     /// token but never write KV / run attention, so they cannot affect the
     /// real tokens). Projections use GEMM; norms, rope, cache writes,
     /// attention, SwiGLU and residuals run per real token.
-    fn step_batch(&mut self, cfg: &Qwen3Config, tokens: &[i32], start_pos: usize) -> Result<()> {
-        debug_assert!(!tokens.is_empty() && tokens.len() <= MAX_BATCH);
+    fn step_batch(&mut self, cfg: &Qwen3Config, tokens: &[i32], start_pos: usize, chunk: usize) -> Result<()> {
+        debug_assert!(!tokens.is_empty() && tokens.len() <= chunk);
         if start_pos + tokens.len() - 1 >= self.kv.max_seq {
             return Err(CoreError::CtxOverflow {
                 pos: start_pos + tokens.len() - 1,
@@ -910,7 +930,7 @@ impl GpuBackend {
 
         // Embedding gather for all rows (padded rows reuse the last token).
         let token_ptr = self.scalars.ptr().cast::<u32>();
-        for r in 0..MAX_BATCH {
+        for r in 0..chunk {
             let tok = if r < n { tokens[r] } else { pad };
             self.upload_scalars(tok, 0)?;
             unsafe {
@@ -929,23 +949,23 @@ impl GpuBackend {
             unsafe {
                 hip::rmsnorm(
                     fp(&self.xb), lw.attn_norm.f32_ptr(), fp(&self.hb),
-                    MAX_BATCH, n_embd, n_embd, n_embd, c.rms_eps,
+                    chunk, n_embd, n_embd, n_embd, c.rms_eps,
                 )?;
             }
-            // QKV projections as GEMM into three [MAX_BATCH][rows] blocks:
+            // QKV projections as GEMM into three [chunk][rows] blocks:
             // all Q rows, then all K rows, then all V rows (GEMM writes each
             // projection contiguously, not interleaved per token).
             let (q, k, v) = unsafe {
                 let q = fp(&self.qkvb);
-                (q, q.add(MAX_BATCH * qdim), q.add(MAX_BATCH * (qdim + kvdim)))
+                (q, q.add(chunk * qdim), q.add(chunk * (qdim + kvdim)))
             };
             unsafe {
-                hip::gemm(lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.hb), q, MAX_BATCH)?;
-                hip::gemm(lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.hb), k, MAX_BATCH)?;
-                hip::gemm(lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.hb), v, MAX_BATCH)?;
+                hip::gemm(lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.hb), q, chunk)?;
+                hip::gemm(lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.hb), k, chunk)?;
+                hip::gemm(lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.hb), v, chunk)?;
                 // Per-head QK RMSNorm, batched over rows x heads.
-                hip::rmsnorm(q, lw.attn_q_norm.f32_ptr(), q, MAX_BATCH * n_head, head_dim, head_dim, head_dim, c.rms_eps)?;
-                hip::rmsnorm(k, lw.attn_k_norm.f32_ptr(), k, MAX_BATCH * n_kv, head_dim, head_dim, head_dim, c.rms_eps)?;
+                hip::rmsnorm(q, lw.attn_q_norm.f32_ptr(), q, chunk * n_head, head_dim, head_dim, head_dim, c.rms_eps)?;
+                hip::rmsnorm(k, lw.attn_k_norm.f32_ptr(), k, chunk * n_kv, head_dim, head_dim, head_dim, c.rms_eps)?;
             }
             // RoPE, KV-cache write and attention, per real token.
             for t in 0..n {
@@ -984,9 +1004,9 @@ impl GpuBackend {
             unsafe {
                 hip::gemm(
                     lw.attn_output.ptr(), lw.attn_output.dtype, n_embd, qdim,
-                    fp(&self.attn_out_b), fp(&self.ob), MAX_BATCH,
+                    fp(&self.attn_out_b), fp(&self.ob), chunk,
                 )?;
-                for t in 0..MAX_BATCH {
+                for t in 0..chunk {
                     hip::add(
                         fp(&self.xb).add(t * n_embd), fp(&self.ob).add(t * n_embd),
                         fp(&self.xb).add(t * n_embd), n_embd,
@@ -997,19 +1017,19 @@ impl GpuBackend {
             unsafe {
                 hip::rmsnorm(
                     fp(&self.xb), lw.ffn_norm.f32_ptr(), fp(&self.hb),
-                    MAX_BATCH, n_embd, n_embd, n_embd, c.rms_eps,
+                    chunk, n_embd, n_embd, n_embd, c.rms_eps,
                 )?;
             }
-            // Gate / up as GEMM (two [MAX_BATCH][n_ffn] blocks), SwiGLU
+            // Gate / up as GEMM (two [chunk][n_ffn] blocks), SwiGLU
             // per row, down as GEMM, residual.
             let (gate, up) = unsafe {
                 let gate = fp(&self.gub);
-                (gate, gate.add(MAX_BATCH * n_ffn))
+                (gate, gate.add(chunk * n_ffn))
             };
             unsafe {
-                hip::gemm(lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.hb), gate, MAX_BATCH)?;
-                hip::gemm(lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.hb), up, MAX_BATCH)?;
-                for t in 0..MAX_BATCH {
+                hip::gemm(lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.hb), gate, chunk)?;
+                hip::gemm(lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.hb), up, chunk)?;
+                for t in 0..chunk {
                     hip::swiglu(
                         gate.add(t * n_ffn), up.add(t * n_ffn),
                         fp(&self.actb).add(t * n_ffn), n_ffn,
@@ -1017,9 +1037,9 @@ impl GpuBackend {
                 }
                 hip::gemm(
                     lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn,
-                    fp(&self.actb), fp(&self.downb), MAX_BATCH,
+                    fp(&self.actb), fp(&self.downb), chunk,
                 )?;
-                for t in 0..MAX_BATCH {
+                for t in 0..chunk {
                     hip::add(
                         fp(&self.xb).add(t * n_embd), fp(&self.downb).add(t * n_embd),
                         fp(&self.xb).add(t * n_embd), n_embd,
@@ -1032,7 +1052,7 @@ impl GpuBackend {
         unsafe {
             hip::rmsnorm(
                 fp(&self.xb), self.weights.output_norm.f32_ptr(), fp(&self.xb),
-                MAX_BATCH, n_embd, n_embd, n_embd, c.rms_eps,
+                chunk, n_embd, n_embd, n_embd, c.rms_eps,
             )?;
             hip::copy(fp(&self.xb).add((n - 1) * n_embd), fp(&self.x), n_embd)?;
         }
@@ -1230,7 +1250,8 @@ impl Backend for GpuBackend {
         start_pos: usize,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
-        if tokens.is_empty() || tokens.len() > MAX_BATCH {
+        let chunk = prefill_chunk();
+        if tokens.is_empty() || tokens.len() > chunk {
             // Out of range for the batched path: fall back to single-token.
             let mut logits = None;
             for (i, &tok) in tokens.iter().enumerate() {
@@ -1238,7 +1259,7 @@ impl Backend for GpuBackend {
             }
             return Ok(logits);
         }
-        self.step_batch(cfg, tokens, start_pos)?;
+        self.step_batch(cfg, tokens, start_pos, chunk)?;
         if want_logits {
             unsafe {
                 gemv(
@@ -1264,7 +1285,8 @@ impl Backend for GpuBackend {
         tokens: &[i32],
         start_pos: usize,
     ) -> Result<Vec<Vec<f32>>> {
-        if tokens.is_empty() || tokens.len() > MAX_BATCH {
+        let chunk = prefill_chunk();
+        if tokens.is_empty() || tokens.len() > chunk {
             let mut out = Vec::with_capacity(tokens.len());
             for (i, &tok) in tokens.iter().enumerate() {
                 out.push(
@@ -1274,12 +1296,12 @@ impl Backend for GpuBackend {
             }
             return Ok(out);
         }
-        self.step_batch(cfg, tokens, start_pos)?;
+        self.step_batch(cfg, tokens, start_pos, chunk)?;
         // Batched lm_head over all rows at once (weight read once).
         unsafe {
             hip::gemm(
                 self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
-                cfg.vocab_size, cfg.n_embd, fp(&self.xb), fp(&self.logits_b), MAX_BATCH,
+                cfg.vocab_size, cfg.n_embd, fp(&self.xb), fp(&self.logits_b), chunk,
             )?;
         }
         Device::synchronize()?;
@@ -1476,15 +1498,16 @@ impl Engine {
         let mut logits = None;
         let t_prefill = Instant::now();
         // Batched prefill (T-015): when TEZLLM_PREFILL_GEMM is set and the
-        // backend has a GEMM path, forward the prompt in chunks of MAX_BATCH
+        // backend has a GEMM path, forward the prompt in chunks of `prefill_chunk()`
         // (weight read once per chunk). Default off — the per-token loop
         // below is the behaviour on every model.
         let use_batch = std::env::var("TEZLLM_PREFILL_GEMM").is_ok()
             && self.backend.supports_batch_prefill();
         if use_batch {
+            let chunk = prefill_chunk();
             let mut start = 0;
             while start < n {
-                let end = (start + MAX_BATCH).min(n);
+                let end = (start + chunk).min(n);
                 logits = self.backend.forward_batch(
                     &self.config,
                     &prompt[start..end],
