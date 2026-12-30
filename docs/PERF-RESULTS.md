@@ -238,3 +238,30 @@ run: 227.1/187.1 tok/s vs 147.1/132.4 with the kill switch).
 Tests: `cargo test --workspace` green; `tezllm-hip -- --ignored`
 49/50 parallel (known `gemv_matches_cpu_reference` parallel flake,
 passes with `--test-threads=1`).
+
+## 6. T-040: WMMA + GQA-packed split-K decode attention — REVERTED
+
+### What was tried
+`attn_partial_kernel_wmma` behind `TEZLLM_ATTN_WMMA` (default off):
+one wave32 per (KV head, position tile) serving the GQA group of 4
+query heads, FP16 WMMA scores with LDS-staged Q/K tiles, V
+accumulation shared across the 4 heads, same partial/ml layout and
+dynamic split-K (`attn_tiles`, ~16 positions/tile, cap 32) so
+`attn_combine_kernel` was unchanged. Correctness test passed
+(RMS vs CPU ref at seq 300/1000). A split-fp16 variant (3 WMMA per
+K step) was also tried for numerics.
+
+### Why it failed
+- Greedy: 4/5 short refs byte-identical, but `rome` diverges at
+  token 5 (FP16 score rounding flips a near-tie). Split-fp16 fixed
+  the numerics class but was slower than the scalar kernel.
+- Decode A/B at a 3489-token prompt (3 pairs, 32 decode tokens):
+  off 46.5/45.9/45.6 vs on 46.8/46.9/45.7 — neutral (+1.1% mean,
+  within noise). Long-context greedy on/off was identical.
+- Split-count sweep (`TEZLLM_ATTN_TILES`, pos 4095, isolated
+  attention timing): nt=1 2.754 vs 3.481 ms; nt=4 0.688 vs 0.843;
+  nt=8 0.356 vs 0.422; nt=16 0.202 vs 0.238; nt=32 0.185 vs 0.189 —
+  WMMA never beats the scalar kernel at the same split count (an
+  earlier apparent -36% was clock noise between runs). The GQA
+  packing cuts warps 4x but the WMMA/LDS path does not recover it.
+All code reverted; dynamic split-K unchanged.

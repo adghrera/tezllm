@@ -633,3 +633,17 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   `wmma_b_frag` dequant), default-on with kill switch. +51.1% @512 /
   +41.1% @2048 in 3/3 alternating A/B pairs, decode unchanged, greedy
   byte-identical 5/5. Full numbers in `docs/PERF-RESULTS.md` §5.
+
+### T-040 · WMMA + GQA-packed split-K decode attention
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** GQA-packed split-K decode attention with WMMA inner loops, preserving dynamic split-K (T-031).
+- **Description:** PERF-RESEARCH §5 idea 5. Rewrite `attn_partial_kernel`/`attn_combine_kernel` to read KV once per query-head group with WMMA inner loops, preserving the T-031 dynamic split counts. Flag-gated `TEZLLM_ATTN_WMMA` (default off). Acceptance: long-context greedy refs at 4k/8k depth, split-count sweep recorded; expect ~0 at short depth and positive at >=4k; revert on under-occupancy regression.
+- **Completed:** 2026-12-30
+- **How done:** Implemented, measured, reverted. WMMA GQA-packed
+  attention was correct but neutral in decode A/B at 3.5k context,
+  never beat the scalar kernel in the split-count sweep, and FP16
+  score rounding broke one short greedy ref. Full negative in
+  `docs/PERF-RESULTS.md` §6.

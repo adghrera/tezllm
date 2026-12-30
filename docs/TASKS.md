@@ -1028,14 +1028,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Remaining levers are out of scope: smaller HC weight bytes (K-quant/
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
-### T-040 · WMMA + GQA-packed split-K decode attention
-
-- **Priority:** Medium
-- **Phase:** P4 (tuning)
-- **Added:** 2026-12-30
-- **Summary:** GQA-packed split-K decode attention with WMMA inner loops, preserving dynamic split-K (T-031).
-- **Description:** PERF-RESEARCH §5 idea 5. Rewrite `attn_partial_kernel`/`attn_combine_kernel` to read KV once per query-head group with WMMA inner loops, preserving the T-031 dynamic split counts. Flag-gated `TEZLLM_ATTN_WMMA` (default off). Acceptance: long-context greedy refs at 4k/8k depth, split-count sweep recorded; expect ~0 at short depth and positive at >=4k; revert on under-occupancy regression.
-
 ### T-041 · Multi-row MTP verification M=2-8, genre-gated
 
 - **Priority:** Medium
