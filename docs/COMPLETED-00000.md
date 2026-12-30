@@ -647,3 +647,17 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   never beat the scalar kernel in the split-count sweep, and FP16
   score rounding broke one short greedy ref. Full negative in
   `docs/PERF-RESULTS.md` §6.
+
+### T-041 · Multi-row MTP verification M=2-8, genre-gated
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** Verify Qwen4 MTP draft tokens in one batched forward (M=2-8 rows), genre-gated code vs prose.
+- **Description:** PERF-RESEARCH §5 idea 6. Use multi-row weight-sharing verification (`forward_batch`) for MTP drafts instead of serial forwards, genre-gated (code vs prose). Flag-gated, default off. Acceptance: token-parity vs plain decode on greedy refs, Qwen4 MTP at least not-slower than plain decode in alternating A/B, no parity breaks.
+- **Completed:** 2026-12-30
+- **How done:** Implemented genre-gated draft lengths, verified
+  token parity (8/8 vs no-screen plain and t035 refs), measured
+  in alternating A/B: genre-MTP still ~2x slower than plain on
+  both genres (code 18.7 vs 35.2, prose 15.5 vs 35.5 tok/s).
+  Reverted; negative recorded in `docs/PERF-RESULTS.md` §7.

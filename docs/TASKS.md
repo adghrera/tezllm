@@ -1028,14 +1028,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Remaining levers are out of scope: smaller HC weight bytes (K-quant/
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
-### T-041 · Multi-row MTP verification M=2-8, genre-gated
-
-- **Priority:** Medium
-- **Phase:** P4 (tuning)
-- **Added:** 2026-12-30
-- **Summary:** Verify Qwen4 MTP draft tokens in one batched forward (M=2-8 rows), genre-gated code vs prose.
-- **Description:** PERF-RESEARCH §5 idea 6. Use multi-row weight-sharing verification (`forward_batch`) for MTP drafts instead of serial forwards, genre-gated (code vs prose). Flag-gated, default off. Acceptance: token-parity vs plain decode on greedy refs, Qwen4 MTP at least not-slower than plain decode in alternating A/B, no parity breaks.
-
 ### T-042 · Continuous batching + prefix-checkpoint cache
 
 - **Priority:** Medium

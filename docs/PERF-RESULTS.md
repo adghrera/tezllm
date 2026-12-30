@@ -265,3 +265,38 @@ K step) was also tried for numerics.
   earlier apparent -36% was clock noise between runs). The GQA
   packing cuts warps 4x but the WMMA/LDS path does not recover it.
 All code reverted; dynamic split-K unchanged.
+
+## 7. T-041: multi-row MTP verification M=2-8, genre-gated — REVERTED
+
+### What was tried
+Genre-gated draft length behind `TEZLLM_MTP_GENRE` (default off):
+decode the prompt, classify code vs prose by marker words, use
+`TEZLLM_MTP_GENRE_CODE` (default 3) / `TEZLLM_MTP_GENRE_PROSE`
+(default 2) as the draft chain length. Verification itself was
+already multi-row: `mtp_decode` verifies each chain in one
+`forward_batch` pass (chunks of 8 rows, `gemm_rows` B=1/2/4/8),
+with snapshot/rollback on rejection.
+
+### Findings
+- Acceptance is genre-dependent (k=2): code 88% (29/33) vs prose
+  53% (21/40). Best k per genre: code k=3 (18.9), prose k=2
+  (15.4). No k in 1-8 (incl. adaptive) beats plain decode.
+- `forward_batch` does not share weights enough: 25 tokens in
+  0.586s = 23.4 tok/s/token vs plain 24ms/token; MoE expert
+  GEMVs are per-position (top-8 routing differs per row), so a
+  batch of M rows costs ~M singles. Each draft forward costs
+  ~3.6ms (head 2.3ms of it).
+- Parity: genre-MTP byte-identical vs no-screen plain and vs
+  `/tmp/opencode/t035_refs/*_off.txt` on all 4 prompts (8/8).
+  (Vs head-screen plain, `crt` legitimately differs — the screen
+  is approximate; MTP uses the full head.)
+
+### Alternating A/B, plain (no-screen) vs genre-MTP, 64 tokens, 3 pairs
+| | Plain mean | Genre-MTP mean |
+|---|---|---|
+| Code (k=3) | 35.2 tok/s | 18.7 tok/s (-47%) |
+| Prose (k=2) | 35.5 tok/s | 15.5 tok/s (-56%) |
+
+Gate ("MTP at least not-slower than plain") fails on both genres.
+All code reverted; MTP remains flag-gated (`TEZLLM_QWEN4_MTP`),
+slower than plain, as before.
