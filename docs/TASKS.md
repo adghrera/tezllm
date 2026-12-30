@@ -1028,14 +1028,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Remaining levers are out of scope: smaller HC weight bytes (K-quant/
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
-### T-039 · Native FP16 WMMA prefill GEMM (scale-folded, direct Q4_K/Q6_K/Q8_0)
-
-- **Priority:** High
-- **Phase:** P4 (tuning)
-- **Added:** 2026-12-30
-- **Summary:** FP16 WMMA prefill GEMM reading GGUF quants directly, scales folded into FP16 weights.
-- **Description:** PERF-RESEARCH §5 idea 3. Only if T-038 raised the chunk above the WMMA crossover (M>=32). NOT hipBLASLt, no dequantised weight upload: read Q4_K/Q6_K/Q8_0 directly, fold block scales into FP16 B operands, accumulate into FP32. Flag-gated `TEZLLM_PREFILL_WMMA` (default off). Acceptance: reproducible prefill gain in alternating A/B at 512/2048 prompts, greedy byte-identical on both ref sets, >=64 MB pool bandwidth check before any GB/s claim. If T-038 did not raise the chunk, record the negative and skip.
-
 ### T-040 · WMMA + GQA-packed split-K decode attention
 
 - **Priority:** Medium

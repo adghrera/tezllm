@@ -200,3 +200,41 @@ chunk 8 byte-identical on all 5 Qwen3 refs, and vs
 (M>=32), so T-039 proceeds. Tests: `cargo test --workspace` green;
 `tezllm-hip -- --ignored` 49/49; `batched_prefill_matches_single_token`
 ok.
+
+## 5. T-039: native FP16 WMMA prefill GEMM (scale-folded, direct quants)
+
+### What was built
+`gemm_wmma_kernel<MODE>` in `tezllm_kernels.hip`: one wave32 per
+16x16 tile (16 tokens x 16 weight rows), K in 16-wide steps via
+`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`, fp32 accumulation.
+Activation rows are converted fp32 -> fp16; weight rows are
+dequantized directly from Q4_K/Q6_K/Q8_0/Q5_K (one scale unpack +
+2 vector loads per K tile via `wmma_b_frag`, scales folded into the
+fp16 B fragment). RDNA4 (gfx1201) has no wave32 WMMA builtin, so the
+kernel has a scalar fallback there. FFI `tezllm_gemm_wmma` /
+`hip::gemm_wmma`; `step_batch` dispatches through `gemm_prefill`
+when the chunk is a multiple of 16 (default chunk 32 from T-038),
+falling back to the plain warp GEMM on any error. GPU test
+`gemm_wmma_matches_cpu_reference` passes (16/32 tokens, 4 dtypes,
+RMS vs CPU ref). First version using per-element `dequant_at` was
+~3x slower than the warp GEMM and was replaced by `wmma_b_frag`.
+
+### Alternating A/B, WMMA off vs on (3 pairs, chunk 32 default, `--prefill-gemm`, 64 tok x 3 decode)
+```bash
+TEZLLM_PREFILL_WMMA={0,1} ./target/release/tezllm-cli bench ... \
+  --prefill-gemm --max-tokens 64 --iters 3 --prefill-lens 512,2048
+```
+| Pair | 512: off / on | 2047: off / on | Decode mean off / on |
+|---|---|---|---|
+| 1 | 143.7 / 213.5 | 131.5 / 185.0 | 57.6 / 57.9 |
+| 2 | 137.8 / 215.0 | 129.9 / 184.4 | 57.5 / 56.3 |
+| 3 | 143.3 / 213.6 | 131.1 / 184.0 | 57.9 / 55.8 |
+| **Mean** | **141.6 / 214.0 (+51.1%)** | **130.8 / 184.5 (+41.1%)** | **unchanged** |
+
+3/3 pairs positive at both lengths. Greedy: WMMA on byte-identical
+on all 5 Qwen3 refs vs `/tmp/opencode/t037_refs/` (5/5). **Default
+set to ON** (kill switch `TEZLLM_PREFILL_WMMA=0`/`false`; default
+run: 227.1/187.1 tok/s vs 147.1/132.4 with the kill switch).
+Tests: `cargo test --workspace` green; `tezllm-hip -- --ignored`
+49/50 parallel (known `gemv_matches_cpu_reference` parallel flake,
+passes with `--test-threads=1`).

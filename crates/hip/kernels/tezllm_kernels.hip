@@ -1830,6 +1830,166 @@ __global__ void gemm_tile_kernel(const uint8_t* __restrict__ W,
 }
 
 
+
+// FP16 WMMA prefill GEMM (T-039): one wave32 per 16x16 output tile
+// (16 tokens x 16 weight rows), K loop in 16-wide steps. Both operands
+// are loaded as row-contiguous fp16 fragments (lane % 16 selects the
+// row; lanes 16-31 replicate lanes 0-15, per the RDNA3 WMMA layout):
+// A rows are activation tokens (fp32 -> fp16), B rows are dequantized
+// weight rows with block scales folded into the fp16 values via
+// dequant_at (the "scale-folded" form). Accumulation stays fp32.
+// n_tokens and cols must be multiples of 16; rows are guarded.
+using WmmaFrag = __attribute__((ext_vector_type(8))) unsigned;
+using WmmaAcc = __attribute__((ext_vector_type(8))) float;
+
+TEZLLM_DEV __forceinline__ uint16_t wmma_f16_bits(float f) {
+    return __half_as_ushort(__float2half_rn(f));
+}
+
+TEZLLM_DEV __forceinline__ WmmaFrag wmma_pack(const float v[16]) {
+    WmmaFrag f;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        uint32_t lo = wmma_f16_bits(v[2 * g]);
+        uint32_t hi = wmma_f16_bits(v[2 * g + 1]);
+        f[g] = lo | (hi << 16);
+    }
+    return f;
+}
+
+
+// B-fragment load for the WMMA GEMM: dequantize one 16-wide weight
+// segment into fp32 vals[16] (the caller folds scales into fp16 via
+// wmma_pack). Specialized for the block formats so a K tile costs one
+// scale unpack and 2 vector loads instead of 16 dequant_at calls.
+template <int MODE>
+TEZLLM_DEV __forceinline__ void wmma_b_frag(const uint8_t* __restrict__ wrow, int k0, float vals[16]) {
+    if constexpr (MODE == MODE_Q8_0) {
+        const uint8_t* blk = wrow + (long long)(k0 >> 5) * 34;
+        float d = fp16_to_fp32((uint16_t)(blk[0] | (blk[1] << 8)));
+        const uint8_t* q = blk + 2 + (k0 & 31);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) vals[j] = (float)(int8_t)q[j] * d;
+    } else if constexpr (MODE == MODE_Q4_K) {
+        int r = k0 & 255;
+        const uint8_t* blk = wrow + (long long)(k0 >> 8) * 144;
+        float d = fp16_to_fp32((uint16_t)(blk[0] | (blk[1] << 8)));
+        float dmin = fp16_to_fp32((uint16_t)(blk[2] | (blk[3] << 8)));
+        const uint8_t* sc = blk + 4;
+        int j = r >> 5;  // sub-block 0..7
+        uint8_t s, m;
+        if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+        else { s = (uint8_t)((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4)); m = (uint8_t)((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)); }
+        float A = d * (float)s, B = dmin * (float)m;
+        int g = r >> 6, l0 = r & 63;
+        const uint8_t* q = blk + 16 + g * 32 + (l0 & 31);
+        bool high = l0 >= 32;
+#pragma unroll
+        for (int jj = 0; jj < 16; ++jj) {
+            int nib = high ? (q[jj] >> 4) : (q[jj] & 0xF);
+            vals[jj] = A * (float)nib - B;
+        }
+    } else if constexpr (MODE == MODE_Q6_K) {
+        int r = k0 & 255;
+        const uint8_t* blk = wrow + (long long)(k0 >> 8) * 210;
+        float d = fp16_to_fp32((uint16_t)(blk[208] | (blk[209] << 8)));
+        int n = r >> 7, li = r & 127, g = li >> 5, l0 = li & 31;
+        int is = l0 >> 4;
+        float P = d * (float)(int8_t)blk[192 + n * 8 + is + 2 * g];
+        const uint8_t* ql = blk + n * 64 + l0 + ((g & 1) ? 32 : 0);
+        const uint8_t* qh = blk + 128 + n * 32 + l0;
+        int sh = 2 * g;
+#pragma unroll
+        for (int jj = 0; jj < 16; ++jj) {
+            int low = (g < 2) ? (ql[jj] & 0xF) : (ql[jj] >> 4);
+            int q = (low | (((qh[jj] >> sh) & 3) << 4)) - 32;
+            vals[jj] = P * (float)q;
+        }
+    } else if constexpr (MODE == MODE_Q5_K) {
+        int r = k0 & 255;
+        const uint8_t* blk = wrow + (long long)(k0 >> 8) * 176;
+        float d = fp16_to_fp32((uint16_t)(blk[0] | (blk[1] << 8)));
+        float dmin = fp16_to_fp32((uint16_t)(blk[2] | (blk[3] << 8)));
+        const uint8_t* sc = blk + 4;
+        int sb = r >> 5, l0 = r & 31;
+        uint8_t s, m;
+        if (sb < 4) { s = sc[sb] & 63; m = sc[sb + 4] & 63; }
+        else { s = (uint8_t)((sc[sb + 4] & 0xF) | ((sc[sb - 4] >> 6) << 4)); m = (uint8_t)((sc[sb + 4] >> 4) | ((sc[sb] >> 6) << 4)); }
+        float A = d * (float)s, B = dmin * (float)m;
+        int g = sb >> 1;
+        const uint8_t* ql = blk + 48 + g * 32 + l0;
+        const uint8_t* qh = blk + 16 + l0;
+        int sh = 2 * g + (sb & 1);
+#pragma unroll
+        for (int jj = 0; jj < 16; ++jj) {
+            int nib = (sb & 1) ? (ql[jj] >> 4) : (ql[jj] & 0xF);
+            int q = nib + (((qh[jj] >> sh) & 1) << 4);
+            vals[jj] = A * (float)q - B;
+        }
+    } else {
+#pragma unroll
+        for (int jj = 0; jj < 16; ++jj) vals[jj] = dequant_at<MODE>(wrow, k0 + jj);
+    }
+}
+
+template <int MODE>
+__global__ void gemm_wmma_kernel(const uint8_t* __restrict__ W,
+                                 const float* __restrict__ X,
+                                 float* __restrict__ Y,
+                                 int rows, int cols, long long row_bytes,
+                                 int n_tokens) {
+    using M16 = __attribute__((ext_vector_type(16))) short;
+    int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int n_row_tiles = (rows + 15) / 16;
+    int tile_m = wid / n_row_tiles;
+    int tile_n = wid % n_row_tiles;
+    int r = lane & 15;
+    int m0 = tile_m * 16 + r;
+    int n0 = tile_n * 16 + r;
+    if (m0 >= n_tokens) m0 = 0;
+    if (n0 >= rows) n0 = rows - 1;
+    const float* xrow = X + (long long)m0 * cols;
+    const uint8_t* wrow = W + (long long)n0 * row_bytes;
+    WmmaAcc acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(__gfx1151__) || defined(__gfx1150__) || defined(__gfx1153__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+    float vals[16];
+    for (int k0 = 0; k0 < cols; k0 += 16) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) vals[j] = xrow[k0 + j];
+        WmmaFrag a = wmma_pack(vals);
+        wmma_b_frag<MODE>(wrow, k0, vals);
+        WmmaFrag b = wmma_pack(vals);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((M16)a, (M16)b, acc);
+    }
+#else
+    // RDNA4 (gfx1201) has no wave32 WMMA builtin: scalar fallback, same
+    // guarded store below. Correct, not fast; the flag is off by default.
+    const float* xrow_full = X + (long long)(tile_m * 16) * cols;
+    for (int g = 0; g < 8; ++g) {
+        int i = 2 * g + (lane >> 4);
+        int j = lane & 15;
+        int tm = tile_m * 16 + i;
+        int tn = tile_n * 16 + j;
+        if (tm >= n_tokens || tn >= rows) { acc[g] = 0.f; continue; }
+        const uint8_t* wrow_full = W + (long long)tn * row_bytes;
+        float s = 0.f;
+        for (int k = 0; k < cols; ++k) s = fmaf(dequant_at<MODE>(wrow_full, k), xrow_full[i * cols + k], s);
+        acc[g] = s;
+    }
+#endif
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        int i = 2 * g + (lane >> 4);
+        int j = lane & 15;
+        int tm = tile_m * 16 + i;
+        int tn = tile_n * 16 + j;
+        if (tm < n_tokens && tn < rows) {
+            Y[(long long)tm * rows + tn] = acc[g];
+        }
+    }
+}
+
 __global__ void copy_kernel(const float* __restrict__ src, float* __restrict__ dst, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
@@ -4868,6 +5028,31 @@ int32_t tezllm_gemm(const void* w, int32_t dtype, int32_t rows, int32_t cols,
     }
     return 0;
 }
+
+int32_t tezllm_gemm_wmma(const void* w, int32_t dtype, int32_t rows, int32_t cols,
+                         const float* x, float* y, int32_t n_tokens) {
+    if (n_tokens <= 0 || (n_tokens % 16) != 0 || (cols % 16) != 0) return -1;
+    long long rb = row_bytes_of(dtype, cols);
+    if (rb < 0) return -(int32_t)dtype;
+    int mode;
+    if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
+    int n_tiles = ((n_tokens / 16) * ((rows + 15) / 16) + 7) / 8;
+    dim3 grid((unsigned)n_tiles), block(256);
+    switch (mode) {
+        case MODE_F32:   gemm_wmma_kernel<MODE_F32><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_F16:   gemm_wmma_kernel<MODE_F16><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_BF16:  gemm_wmma_kernel<MODE_BF16><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_Q4_0:  gemm_wmma_kernel<MODE_Q4_0><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_Q8_0:  gemm_wmma_kernel<MODE_Q8_0><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_Q4_K:  gemm_wmma_kernel<MODE_Q4_K><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_Q6_K:  gemm_wmma_kernel<MODE_Q6_K><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_Q5_K:  gemm_wmma_kernel<MODE_Q5_K><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        case MODE_IQ4_NL: gemm_wmma_kernel<MODE_IQ4_NL><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); break;
+        default: return -1;
+    }
+    return launch_ok();
+}
+
 
 // Fast GEMM (T-021): quantize `n_rows` fp32 activation rows to int8, then
 // run the shared-staged sudot4 GEMM over the pre-quantized rows. Q4_K/Q6_K/

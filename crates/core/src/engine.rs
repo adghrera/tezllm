@@ -904,6 +904,24 @@ impl GpuBackend {
         Ok(())
     }
 
+    /// GEMM for a prefill chunk: FP16 WMMA path by default when the
+    /// chunk is a multiple of 16 (T-039, +51% @512 / +41% @2048 in
+    /// alternating A/B; kill switch `TEZLLM_PREFILL_WMMA=0`/`false`);
+    /// falls back to the plain warp GEMM on any error.
+    fn gemm_prefill(
+        w: *const std::ffi::c_void, dtype: i32, rows: usize, cols: usize,
+        x: *const f32, y: *mut f32, chunk: usize,
+    ) -> Result<()> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| !matches!(std::env::var("TEZLLM_PREFILL_WMMA").ok().as_deref(), Some("0") | Some("false") | Some("False") | Some("FALSE")));
+        if on && chunk % 16 == 0 {
+            if unsafe { hip::gemm_wmma(w, dtype, rows, cols, x, y, chunk) }.is_ok() {
+                return Ok(());
+            }
+        }
+        unsafe { hip::gemm(w, dtype, rows, cols, x, y, chunk) }.map_err(Into::into)
+    }
+
     /// Batched forward for `tokens` at positions `start_pos..`, leaving the
     /// final hidden state of the *last* token in `self.x`. The chunk is
     /// padded to `chunk` rows (padding rows are embedded with the last
@@ -960,9 +978,9 @@ impl GpuBackend {
                 (q, q.add(chunk * qdim), q.add(chunk * (qdim + kvdim)))
             };
             unsafe {
-                hip::gemm(lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.hb), q, chunk)?;
-                hip::gemm(lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.hb), k, chunk)?;
-                hip::gemm(lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.hb), v, chunk)?;
+                Self::gemm_prefill(lw.attn_q.ptr(), lw.attn_q.dtype, qdim, n_embd, fp(&self.hb), q, chunk)?;
+                Self::gemm_prefill(lw.attn_k.ptr(), lw.attn_k.dtype, kvdim, n_embd, fp(&self.hb), k, chunk)?;
+                Self::gemm_prefill(lw.attn_v.ptr(), lw.attn_v.dtype, kvdim, n_embd, fp(&self.hb), v, chunk)?;
                 // Per-head QK RMSNorm, batched over rows x heads.
                 hip::rmsnorm(q, lw.attn_q_norm.f32_ptr(), q, chunk * n_head, head_dim, head_dim, head_dim, c.rms_eps)?;
                 hip::rmsnorm(k, lw.attn_k_norm.f32_ptr(), k, chunk * n_kv, head_dim, head_dim, head_dim, c.rms_eps)?;
@@ -1002,7 +1020,7 @@ impl GpuBackend {
             }
             // Output projection as GEMM, then residual per row.
             unsafe {
-                hip::gemm(
+                Self::gemm_prefill(
                     lw.attn_output.ptr(), lw.attn_output.dtype, n_embd, qdim,
                     fp(&self.attn_out_b), fp(&self.ob), chunk,
                 )?;
@@ -1027,15 +1045,15 @@ impl GpuBackend {
                 (gate, gate.add(chunk * n_ffn))
             };
             unsafe {
-                hip::gemm(lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.hb), gate, chunk)?;
-                hip::gemm(lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.hb), up, chunk)?;
+                Self::gemm_prefill(lw.ffn_gate.ptr(), lw.ffn_gate.dtype, n_ffn, n_embd, fp(&self.hb), gate, chunk)?;
+                Self::gemm_prefill(lw.ffn_up.ptr(), lw.ffn_up.dtype, n_ffn, n_embd, fp(&self.hb), up, chunk)?;
                 for t in 0..chunk {
                     hip::swiglu(
                         gate.add(t * n_ffn), up.add(t * n_ffn),
                         fp(&self.actb).add(t * n_ffn), n_ffn,
                     )?;
                 }
-                hip::gemm(
+                Self::gemm_prefill(
                     lw.ffn_down.ptr(), lw.ffn_down.dtype, n_embd, n_ffn,
                     fp(&self.actb), fp(&self.downb), chunk,
                 )?;

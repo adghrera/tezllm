@@ -378,6 +378,10 @@ extern "C" {
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
         n_tokens: i32,
     ) -> i32;
+    fn tezllm_gemm_wmma(
+        w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
+        n_tokens: i32,
+    ) -> i32;
     fn tezllm_quantize_x8_rows(
         x: *const f32, qx: *mut i8, xs: *mut f32, n_rows: i32, cols: i32, stream: *mut c_void,
     ) -> i32;
@@ -1037,6 +1041,15 @@ pub unsafe fn gemm(
     n_tokens: usize,
 ) -> Result<()> {
     finish(tezllm_gemm(w, dtype, rows as i32, cols as i32, x, y, n_tokens as i32))
+}
+
+/// FP16 WMMA GEMM (T-039): requires `n_tokens % 16 == 0` and
+/// `cols % 16 == 0`; returns an error otherwise so callers fall back.
+pub unsafe fn gemm_wmma(
+    w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
+    n_tokens: usize,
+) -> Result<()> {
+    finish(tezllm_gemm_wmma(w, dtype, rows as i32, cols as i32, x, y, n_tokens as i32))
 }
 
 /// Quantize `n_rows` fp32 activation rows `[n_rows][cols]` to int8 (per-32
@@ -4723,6 +4736,49 @@ mod tests {
                 let want = bytes_to_f32s(&y_pow2.download().unwrap());
                 assert_eq!(got, want, "dtype {dtype} n={n_tokens}: tiled != pow2");
                 // CPU sanity (RMS, as in the gemm_fast test).
+                let mut se = 0.0f64;
+                let mut sr = 0.0f64;
+                for (t, x) in xs.iter().enumerate() {
+                    let expected = refcpu::gemv(&bytes, dtype, rows, cols, x);
+                    for (g, e) in got[t * rows..(t + 1) * rows].iter().zip(expected.iter()) {
+                        se += ((*g - *e) as f64).powi(2);
+                        sr += (*e as f64).powi(2);
+                    }
+                }
+                let n_out = (n_tokens * rows) as f64;
+                assert!(
+                    (se / n_out).sqrt() < 0.02 * (1.0 + (sr / n_out).sqrt()),
+                    "dtype {dtype} n={n_tokens}: rms error vs cpu ref too large"
+                );
+            }
+        }
+    }
+
+    /// T-039: FP16 WMMA GEMM must match the CPU reference within fp16
+    /// rounding at chunk sizes 16/32 on the fast-path dtypes.
+    #[test]
+    #[ignore]
+    fn gemm_wmma_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (64usize, 512usize);
+        let mut seed = 0x7039_4567_89AB_CDEF_u64;
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K, refcpu::Q8_0, refcpu::Q5_K] {
+            for n_tokens in [16usize, 32] {
+                let xs: Vec<Vec<f32>> = (0..n_tokens).map(|_| random_f32s(cols, &mut seed)).collect();
+                let bytes = make_matrix(dtype, rows, cols, &mut seed);
+                let mut x_flat = Vec::with_capacity(n_tokens * cols);
+                for x in &xs {
+                    x_flat.extend_from_slice(x);
+                }
+                let wbuf = Buffer::upload(&bytes).unwrap();
+                let xbuf = Buffer::upload(&f32s_to_bytes(&x_flat)).unwrap();
+                let ybuf = Buffer::alloc(n_tokens * rows * 4).unwrap();
+                unsafe {
+                    gemm_wmma(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast(), n_tokens)
+                }
+                .unwrap();
+                Device::synchronize().unwrap();
+                let got = bytes_to_f32s(&ybuf.download().unwrap());
                 let mut se = 0.0f64;
                 let mut sr = 0.0f64;
                 for (t, x) in xs.iter().enumerate() {

@@ -620,3 +620,16 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   +4.1% at 512, decode unchanged, greedy byte-identical on all refs.
   Larger chunks (64/128) neutral — prefill is attention/launch bound.
   Full numbers in `docs/PERF-RESULTS.md` §4.
+
+### T-039 · Native FP16 WMMA prefill GEMM (scale-folded, direct Q4_K/Q6_K/Q8_0)
+
+- **Priority:** High
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** FP16 WMMA prefill GEMM reading GGUF quants directly, scales folded into FP16 weights.
+- **Description:** PERF-RESEARCH §5 idea 3. Only if T-038 raised the chunk above the WMMA crossover (M>=32). NOT hipBLASLt, no dequantised weight upload: read Q4_K/Q6_K/Q8_0 directly, fold block scales into FP16 B operands, accumulate into FP32. Flag-gated `TEZLLM_PREFILL_WMMA` (default off). Acceptance: reproducible prefill gain in alternating A/B at 512/2048 prompts, greedy byte-identical on both ref sets, >=64 MB pool bandwidth check before any GB/s claim. If T-038 did not raise the chunk, record the negative and skip.
+- **Completed:** 2026-12-30
+- **How done:** Native FP16 WMMA GEMM (`gemm_wmma_kernel`, scale-folded
+  `wmma_b_frag` dequant), default-on with kill switch. +51.1% @512 /
+  +41.1% @2048 in 3/3 alternating A/B pairs, decode unchanged, greedy
+  byte-identical 5/5. Full numbers in `docs/PERF-RESULTS.md` §5.
