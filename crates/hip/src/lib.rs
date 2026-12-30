@@ -314,14 +314,14 @@ extern "C" {
     ) -> i32;
     fn tezllm_gemv_mmvq(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
-        stream: *mut c_void,
+        stream: *mut c_void, use_dpp: i32,
     ) -> i32;
     fn tezllm_quantize_x8(
         x: *const f32, qx: *mut i8, xs: *mut f32, cols: i32, stream: *mut c_void,
     ) -> i32;
     fn tezllm_gemv_mmvq_preq(
         w: *const c_void, dtype: i32, rows: i32, cols: i32,
-        qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void,
+        qx: *const i8, xs: *const f32, y: *mut f32, stream: *mut c_void, use_dpp: i32,
     ) -> i32;
     fn tezllm_gemv_q4k_mmvq_persistent(
         w: *const c_void, rows: i32, cols: i32,
@@ -335,6 +335,7 @@ extern "C" {
         descs: *const MmvqGroupDesc, row_cum: *const i32,
         n_groups: i32, total_rows: i32,
         qx: *const i8, xs: *const f32, cols: i32, stream: *mut c_void,
+        use_dpp: i32, fixed_mode: i32,
     ) -> i32;
     fn tezllm_hs_clear(scalars: *mut f32, stream: *mut c_void) -> i32;
     fn tezllm_hs_range_q6k(
@@ -789,13 +790,36 @@ pub unsafe fn gemv_pitch(
     ))
 }
 
+/// T-037 butterfly path for the MMVQ kernels (default **on**).
+/// `TEZLLM_T037_DPP=0` (or `false`) is the kill switch restoring the
+/// `__shfl_xor_sync` tree. The DPP/permlane reduction is bit-identical to
+/// the shfl tree (same partner lanes, same add order; verified on
+/// gfx1151), so this only changes which instructions compute the same
+/// values. See `mmvq_bfly2` in the kernel sources.
+///
+/// Default-on evidence (2026-12-30, alternating A/B, best config
+/// `--gemv-mmvq --fuse-qk --head-screen`, 64 tok x3): 3/3 pairs positive,
+/// mean of means 59.0 vs 57.3 tok/s (+2.9%); greedy byte-identical on
+/// both reference sets in all shipping modes. See docs/BENCHMARKS.md.
+fn t037_dpp() -> i32 {
+    static ONCE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        match std::env::var("TEZLLM_T037_DPP") {
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => 0,
+            _ => 1,
+        }
+    })
+}
+
 /// MMVQ-style Q4_K GEMV (T-019): int8 activation quantization + 8-warp
 /// K-split sudot4 dots. Returns an error for unsupported shapes; callers
 /// fall back to [`gemv`].
 pub unsafe fn gemv_mmvq(
     w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
 ) -> Result<()> {
-    finish(tezllm_gemv_mmvq(w, dtype, rows as i32, cols as i32, x, y, current_stream()))
+    finish(tezllm_gemv_mmvq(
+        w, dtype, rows as i32, cols as i32, x, y, current_stream(), t037_dpp(),
+    ))
 }
 
 /// Quantize `x` to int8 (per-32 max-abs scale) into caller-provided
@@ -812,7 +836,9 @@ pub unsafe fn gemv_mmvq_preq(
     w: *const c_void, dtype: i32, rows: usize, cols: usize,
     qx: *const i8, xs: *const f32, y: *mut f32,
 ) -> Result<()> {
-    finish(tezllm_gemv_mmvq_preq(w, dtype, rows as i32, cols as i32, qx, xs, y, current_stream()))
+    finish(tezllm_gemv_mmvq_preq(
+        w, dtype, rows as i32, cols as i32, qx, xs, y, current_stream(), t037_dpp(),
+    ))
 }
 
 /// Persistent Q4_K MMVQ (T-028 fallback), over an already-quantized x.
@@ -832,13 +858,19 @@ pub unsafe fn gemv_q4k_mmvq_2warp(
 /// One MMVQ launch for several GEMV jobs over one shared quantized input.
 /// `descs`/`row_cum` must be device buffers; `row_cum` has `n_groups + 1`
 /// entries (prefix sums of `descs[i].rows`).
+///
+/// `fixed_mode` (T-037): -1 = mixed group (the kernel carries both row
+/// bodies); 0 = every descriptor is Q4_K; 1 = every descriptor is Q6_K.
+/// Single-dtype groups can use a mode-specialized kernel that drops the
+/// unused body. The caller guarantees the modes; `descs` is a device
+/// buffer and cannot be checked here.
 pub unsafe fn gemv_mmvq_group(
     descs: *const MmvqGroupDesc, row_cum: *const i32, n_groups: usize, total_rows: usize,
-    qx: *const i8, xs: *const f32, cols: usize,
+    qx: *const i8, xs: *const f32, cols: usize, fixed_mode: i32,
 ) -> Result<()> {
     finish(tezllm_gemv_mmvq_group(
         descs, row_cum, n_groups as i32, total_rows as i32, qx, xs, cols as i32,
-        current_stream(),
+        current_stream(), t037_dpp(), fixed_mode,
     ))
 }
 
@@ -1803,12 +1835,12 @@ mod tests {
         let wbytes: f64 = specs.iter().map(|(d, r)| *r as f64 * refcpu::row_bytes(*d, cols).unwrap() as f64).sum();
         let run_group = || {
             for _ in 0..10 {
-                unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+                unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols, -1) }.unwrap();
             }
             Device::synchronize().unwrap();
             let t0 = std::time::Instant::now();
             for _ in 0..100 {
-                unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+                unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols, -1) }.unwrap();
             }
             Device::synchronize().unwrap();
             wbytes * 100.0 / t0.elapsed().as_secs_f64() / 1e9
@@ -1830,7 +1862,7 @@ mod tests {
             wbytes * 100.0 / t0.elapsed().as_secs_f64() / 1e9
         };
         // Correctness: group output must match per-tensor preq output.
-        unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+        unsafe { gemv_mmvq_group(desc_buf.ptr().cast(), cum_buf.ptr().cast(), 3, total, qx.ptr().cast(), xs.ptr().cast(), cols, -1) }.unwrap();
         Device::synchronize().unwrap();
         let group_out: Vec<Vec<f32>> = ybufs.iter().map(|b| bytes_to_f32s(&b.download().unwrap())).collect();
         for ((dtype, rows), wb) in specs.iter().zip(wbufs.iter()) {
@@ -4688,6 +4720,224 @@ mod tests {
                 rms_err < 0.02 * (1.0 + rms_ref),
                 "dtype {dtype}: rms error {rms_err} vs rms reference {rms_ref} (int8 activation quant)"
             );
+        }
+    }
+
+    /// T-037: the DPP/permlane butterfly must be bit-identical to the
+    /// __shfl_xor_sync tree on every changed kernel and real decode shape
+    /// (same partner lanes, same add order). Calls the C launchers directly
+    /// with an explicit use_dpp — the Rust wrappers read the env once.
+    #[test]
+    #[ignore]
+    fn t037_dpp_butterfly_bit_identical() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x7037_0001_0002_0003_u64;
+        // Real Qwen3-4B decode shapes: (dtype, rows, cols)
+        let shapes = [
+            (refcpu::Q4_K, 9728usize, 2560usize), // gate/up
+            (refcpu::Q6_K, 2560, 9728),           // down
+            (refcpu::Q4_K, 2560, 4096),           // o-proj (short rows)
+            (refcpu::Q4_K, 4096, 2560),           // q
+            (refcpu::Q6_K, 1024, 2560),           // v (short rows)
+            (refcpu::Q8_0, 9728, 2560),           // Q8_0 path
+        ];
+        for (dtype, rows, cols) in shapes {
+            let x = random_f32s(cols, &mut seed);
+            let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+            let qx = Buffer::alloc(cols).unwrap();
+            let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+            unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols) }
+                .unwrap();
+            let bytes = make_matrix(dtype, rows, cols, &mut seed);
+            let wbuf = Buffer::upload(&bytes).unwrap();
+            let y_shfl = Buffer::alloc(rows * 4).unwrap();
+            let y_dpp = Buffer::alloc(rows * 4).unwrap();
+            unsafe {
+                tezllm_gemv_mmvq_preq(
+                    wbuf.ptr(), dtype, rows as i32, cols as i32, qx.ptr().cast(),
+                    xs.ptr().cast(), y_shfl.ptr().cast(), current_stream(), 0,
+                );
+                tezllm_gemv_mmvq_preq(
+                    wbuf.ptr(), dtype, rows as i32, cols as i32, qx.ptr().cast(),
+                    xs.ptr().cast(), y_dpp.ptr().cast(), current_stream(), 1,
+                );
+            }
+            Device::synchronize().unwrap();
+            let b_shfl = y_shfl.download().unwrap();
+            let b_dpp = y_dpp.download().unwrap();
+            assert_eq!(
+                b_shfl, b_dpp,
+                "dtype {dtype} {rows}x{cols}: DPP butterfly differs from shfl tree"
+            );
+            // Sanity: the DPP output still matches the CPU reference within
+            // the int8-activation-quantization noise (as the shfl path does).
+            let expected = refcpu::gemv(&bytes, dtype, rows, cols, &x);
+            let got = bytes_to_f32s(&b_dpp);
+            let (mut se, mut sr) = (0f64, 0f64);
+            let mut n = 0usize;
+            for (g, e) in got.iter().zip(expected.iter()) {
+                if !e.is_finite() {
+                    continue;
+                }
+                se += (*g - *e) as f64 * (*g - *e) as f64;
+                sr += *e as f64 * *e as f64;
+                n += 1;
+            }
+            let rms_err = (se / n as f64).sqrt();
+            let rms_ref = (sr / n as f64).sqrt();
+            assert!(
+                rms_err < 0.02 * (1.0 + rms_ref),
+                "dtype {dtype} {rows}x{cols}: rms error {rms_err} vs {rms_ref}"
+            );
+        }
+    }
+
+    /// T-037: group kernel variants — mixed vs both mode specializations,
+    /// and DPP vs shfl inside the group kernel. All must be bit-identical:
+    /// the row bodies do not depend on the launch structure or the butterfly
+    /// instruction mix.
+    #[test]
+    #[ignore]
+    fn t037_group_variants_bit_identical() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let mut seed = 0x7037_000A_0002_0003_u64;
+        // qkv-like group: q Q4_K 4096 + k Q4_K 1024 + v Q6_K 1024, cols 2560.
+        let cols = 2560usize;
+        let specs: Vec<(i32, usize)> =
+            vec![(refcpu::Q4_K, 4096), (refcpu::Q4_K, 1024), (refcpu::Q6_K, 1024)];
+        let x = random_f32s(cols, &mut seed);
+        let xbuf = Buffer::upload(&f32s_to_bytes(&x)).unwrap();
+        let qx = Buffer::alloc(cols).unwrap();
+        let xs = Buffer::alloc(cols / 32 * 4).unwrap();
+        unsafe { quantize_x8(xbuf.ptr().cast(), qx.ptr().cast(), xs.ptr().cast(), cols) }.unwrap();
+        let mut wbufs = Vec::new();
+        let mut ybufs: Vec<(Buffer, Buffer, Buffer, Buffer)> = Vec::new();
+        let mut cum = vec![0i32];
+        for (dtype, rows) in &specs {
+            let bytes = make_matrix(*dtype, *rows, cols, &mut seed);
+            let wb = Buffer::upload(&bytes).unwrap();
+            wbufs.push((wb, bytes));
+            ybufs.push((
+                Buffer::alloc(rows * 4).unwrap(),
+                Buffer::alloc(rows * 4).unwrap(),
+                Buffer::alloc(rows * 4).unwrap(),
+                Buffer::alloc(rows * 4).unwrap(),
+            ));
+            cum.push(cum.last().unwrap() + *rows as i32);
+        }
+        let total = *cum.last().unwrap() as usize;
+        // Launch helper: build descs writing into `ys`, upload, launch.
+        let run = |ys: &[*mut f32], fixed_mode: i32, use_dpp: i32| {
+            let mut descs: Vec<MmvqGroupDesc> = Vec::new();
+            for i in 0..specs.len() {
+                let (dtype, rows) = specs[i];
+                descs.push(MmvqGroupDesc {
+                    w: wbufs[i].0.ptr() as *const std::ffi::c_void,
+                    y: ys[i],
+                    row_bytes: refcpu::row_bytes(dtype, cols).unwrap() as i64,
+                    rows: rows as i32,
+                    cols: cols as i32,
+                    mode: if dtype == refcpu::Q4_K { 0 } else { 1 },
+                    n_blocks: (cols / 256) as i32,
+                });
+            }
+            let desc_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    descs.as_ptr().cast::<u8>(),
+                    std::mem::size_of::<MmvqGroupDesc>() * descs.len(),
+                )
+            };
+            let desc_buf = Buffer::alloc(desc_bytes.len()).unwrap();
+            let cum_buf = Buffer::alloc(cum.len() * 4).unwrap();
+            unsafe {
+                memcpy_h2d(
+                    desc_buf.ptr(),
+                    desc_bytes.as_ptr().cast(),
+                    desc_bytes.len(),
+                )
+                .unwrap();
+                memcpy_h2d(cum_buf.ptr(), cum.as_ptr().cast(), cum.len() * 4).unwrap();
+                tezllm_gemv_mmvq_group(
+                    desc_buf.ptr().cast(),
+                    cum_buf.ptr().cast(),
+                    specs.len() as i32,
+                    total as i32,
+                    qx.ptr().cast(),
+                    xs.ptr().cast(),
+                    cols as i32,
+                    current_stream(),
+                    use_dpp,
+                    fixed_mode,
+                );
+            }
+        };
+        // A: mixed, shfl (baseline).  B: mixed, DPP.
+        let ys_a: Vec<*mut f32> = ybufs.iter().map(|b| b.0.ptr().cast()).collect();
+        let ys_b: Vec<*mut f32> = ybufs.iter().map(|b| b.1.ptr().cast()).collect();
+        run(&ys_a, -1, 0);
+        run(&ys_b, -1, 1);
+        Device::synchronize().unwrap();
+        for i in 0..specs.len() {
+            let (a, b) = (ybufs[i].0.download().unwrap(), ybufs[i].1.download().unwrap());
+            assert_eq!(a, b, "spec {i}: mixed shfl vs mixed DPP differ");
+        }
+        // C: split — [q,k] via the Q4_K-specialized kernel, [v] via a
+        // Q6_K-specialized launch; DPP on. Must reproduce A row-for-row.
+        let mut cum_qk = vec![0i32, specs[0].1 as i32];
+        cum_qk.push(cum_qk[1] + specs[1].1 as i32);
+        // `idx` selects which specs form this run (the engine splits a
+        // mixed group into contiguous same-dtype runs).
+        let run_two = |mode_fixed: i32, idx: &[usize], cum_v: &Vec<i32>, ys: &[*mut f32],
+                       use_dpp: i32| {
+            let mut descs: Vec<MmvqGroupDesc> = Vec::new();
+            for (o, &i) in idx.iter().enumerate() {
+                let (dtype, rows) = specs[i];
+                descs.push(MmvqGroupDesc {
+                    w: wbufs[i].0.ptr() as *const std::ffi::c_void,
+                    y: ys[o],
+                    row_bytes: refcpu::row_bytes(dtype, cols).unwrap() as i64,
+                    rows: rows as i32,
+                    cols: cols as i32,
+                    mode: if dtype == refcpu::Q4_K { 0 } else { 1 },
+                    n_blocks: (cols / 256) as i32,
+                });
+            }
+            let desc_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    descs.as_ptr().cast::<u8>(),
+                    std::mem::size_of::<MmvqGroupDesc>() * descs.len(),
+                )
+            };
+            let desc_buf = Buffer::alloc(desc_bytes.len()).unwrap();
+            let cum_buf = Buffer::alloc(cum_v.len() * 4).unwrap();
+            unsafe {
+                memcpy_h2d(desc_buf.ptr(), desc_bytes.as_ptr().cast(), desc_bytes.len()).unwrap();
+                memcpy_h2d(cum_buf.ptr(), cum_v.as_ptr().cast(), cum_v.len() * 4).unwrap();
+                tezllm_gemv_mmvq_group(
+                    desc_buf.ptr().cast(),
+                    cum_buf.ptr().cast(),
+                    idx.len() as i32,
+                    *cum_v.last().unwrap() as i32,
+                    qx.ptr().cast(),
+                    xs.ptr().cast(),
+                    cols as i32,
+                    current_stream(),
+                    use_dpp,
+                    mode_fixed,
+                );
+            }
+        };
+        let ys_c: Vec<*mut f32> = ybufs.iter().map(|b| b.2.ptr().cast()).collect();
+        // [q, k] as one Q4_K-specialized group ...
+        run_two(0, &[0, 1], &cum_qk, &ys_c, 1);
+        // ... and [v] as a Q6_K-specialized single-desc group.
+        let cum_v = vec![0i32, specs[2].1 as i32];
+        let ys_v: Vec<*mut f32> = vec![ys_c[2]];
+        run_two(1, &[2], &cum_v, &ys_v, 1);
+        Device::synchronize().unwrap();
+        for i in 0..specs.len() {
+            let (a, c) = (ybufs[i].0.download().unwrap(), ybufs[i].2.download().unwrap());
+            assert_eq!(a, c, "spec {i}: mixed baseline vs specialized split differ");
         }
     }
 

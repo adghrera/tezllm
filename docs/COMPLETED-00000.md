@@ -548,3 +548,61 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   acceptance criterion passed cleanly); kill switch `TEZLLM_QWEN4_HEAD_SCREEN=0`, CLI
   `--qwen4-head-screen`; sampling / MTP / prompt-lookup bypass the screen via the
   `screen_ok` gate.
+
+### T-037 · Qwen3 decode gap diagnosis + gufo Q4_K ISA tricks
+
+- **Priority:** Medium
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-29
+- **Summary:** Diagnose where Qwen3-4B's remaining ~12 tok/s decode gap vs the
+  llama.cpp oracle (71.6) goes and apply gufo's Q4_K ISA tricks where the
+  diagnosis points; target a reproducible ≥ +2% (stretch +4%, ~62-63 best).
+- **Description:** Qwen3-4B sits at ~60 best tok/s (drifts 57.5-60.5; baseline
+  config `--gemv-mmvq --fuse-qk --head-screen`) vs a 71.6 llama.cpp oracle on
+  the same hardware. Mandatory order: (1) capture greedy references on the
+  current binary BEFORE changes — "The capital of France is" (must stay
+  `Paris.` with `--gemv-mmvq --head-screen`) + 3-4 diverse prompts under
+  /tmp/opencode/t037_refs/ (--temp 0; CLI default is 0.6), and verify the
+  Qwen4 refs in /tmp/opencode/t035_refs/ still reproduce (shared kernels);
+  (2) diagnose the gap with fresh phase/profile attribution on the best
+  config — where does the ~16.7 ms/token go (GEMV gate/up vs attention vs
+  head vs sampling vs host), which kernels are below standalone async-cold
+  bandwidth on the real shapes (36 layers, hidden 2560, intermediate 9728,
+  GQA, vocab 151936), and is the gap kernel-side or launch/host/
+  oracle-methodology-side; (3) apply tricks ONLY where the diagnosis points:
+  DPP `row_xmask` + `v_permlanex16` replacing `__shfl_xor` in warp
+  reductions, force-inline per-format dequant (avoid spills at the 96/120/
+  144/192/240 VGPR cliffs), wave64 batched Q4 for narrow shapes. Q4_K GEMV
+  machinery is shared with Qwen4 MoE gate/up — any kernel change ripples to
+  BOTH models; verify and bench both (T-033 found Qwen4 MoE gu bandwidth-
+  bound, so expect Qwen4-neutral, but measure). Do NOT retry known-neutral/
+  negative Qwen3 experiments (T-030 read-ahead, T-026 descriptor MMVQ group,
+  T-027 2-warp Q4_K, T-028 persistent GEMV, T-019 K-split MMVQ, T-016 HIP
+  graphs) without genuinely new conditions. Numerics: reduction-order
+  changes are ALLOWED (T-019/T-033 precedent) BUT greedy must be
+  byte-identical on BOTH reference sets (Qwen3 t037_refs + Qwen4
+  t035_refs) in all shipping modes; dequant stays exact vs `refcpu`; any
+  divergence = flipped logit + margin, reported, not shipped silently.
+- **Feature flags:** env flags per trick following the repo pattern
+  (`TEZLLM_*`); default OFF initially, default ON only if every acceptance
+  gate passes cleanly.
+- **Acceptance:** (1) diagnosis written up (where Qwen3's time goes; which
+  kernels are below standalone bandwidth on real shapes; what the gap is
+  NOT); (2) greedy byte-identical on both reference sets, all shipping
+  modes; (3) same-window alternating A/B (≥3 pairs) shows reproducible
+  ≥ +2% Qwen3 gain (stretch +4% → ~62-63) and no Qwen4 regression; (4)
+  `cargo test --workspace` + `tezllm-hip -- --ignored` green; changed
+  kernels GPU-tested vs refcpu/CPU reference on real shapes; (5) if no trick
+  yields a reproducible gain: ship nothing, document the diagnosis +
+  negative results in BENCHMARKS.md, close T-037 as "diagnosed, at floor"
+  (T-036 precedent — a valid outcome).
+- **Completed:** 2026-12-30
+- **How done:** DPP MMVQ reductions (`TEZLLM_T037_DPP`) shipped default-on
+  (kill switch `=0`): alternating A/B 3/3 pairs positive, mean 59.0 vs
+  57.3 tok/s (+2.9%, best +3.2%) on the best config; greedy byte-identical
+  on both reference sets in all shipping modes; VGPR/LDS audit clean
+  (all MMVQ kernels 22-78 VGPR, 0 scratch). `TEZLLM_T037_GROUP_SPEC`
+  neutral (+0.5%) and kept default-off. Idea 2 (fuse `quantize_x8` into
+  producer norm) was bit-exact but -1.1% mean in A/B and reverted;
+  prefill chunk/WMMA skipped per ordering. Full numbers in
+  `docs/PERF-RESULTS.md`.

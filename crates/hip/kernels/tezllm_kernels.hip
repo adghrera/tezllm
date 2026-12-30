@@ -605,13 +605,68 @@ TEZLLM_DEV __forceinline__ int mmvq_bytesum(uint32_t w) {
            (int)(int8_t)(w >> 24);
 }
 
+// T-037: the MMVQ row kernels' final cross-lane reduction — a butterfly
+// over two accumulators (off=16,8,4,2,1). Two implementations of the same
+// tree (same partner lanes, same add order => bit-identical results):
+// the portable __shfl_xor_sync tree, and an AMD-native path where each
+// shuffle becomes its hardware primitive. On RDNA every __shfl_xor_sync
+// lowers to ds_bpermute_b32 plus ~15 instructions of convergence
+// scaffolding (v_xor/v_cmp/v_cndmask/index shift/branch juggling); the DPP
+// path is one v_mov_b32_dpp per step — off=8/4/2/1 as row_xmask (XOR within
+// a 16-lane row, a subset of each 32-lane half) and off=16 as
+// v_permlanex16 with identity selectors (keeps the swap inside each
+// 32-lane half; never crosses the two logical warps). Verified
+// bit-identical vs the shfl tree on gfx1151 (20k random trials x 512
+// threads). use_dpp is a uniform kernel argument; all lanes of a warp are
+// active at every butterfly (the row loops are uniform), so the permlane
+// fetch-inactive bit is irrelevant and set per gufo's guidance.
+TEZLLM_DEV __forceinline__ float mmvq_dpp_x16(float v) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(
+        0U, __builtin_bit_cast(unsigned, v), 0x76543210U, 0xFEDCBA98U, 1, 0));
+}
+TEZLLM_DEV __forceinline__ float mmvq_dpp_x8(float v) {
+    return __builtin_bit_cast(float,
+        __builtin_amdgcn_mov_dpp((int)__builtin_bit_cast(unsigned, v), 0x168, 0xF, 0xF, 0));
+}
+TEZLLM_DEV __forceinline__ float mmvq_dpp_x4(float v) {
+    return __builtin_bit_cast(float,
+        __builtin_amdgcn_mov_dpp((int)__builtin_bit_cast(unsigned, v), 0x164, 0xF, 0xF, 0));
+}
+TEZLLM_DEV __forceinline__ float mmvq_dpp_x2(float v) {
+    return __builtin_bit_cast(float,
+        __builtin_amdgcn_mov_dpp((int)__builtin_bit_cast(unsigned, v), 0x162, 0xF, 0xF, 0));
+}
+TEZLLM_DEV __forceinline__ float mmvq_dpp_x1(float v) {
+    return __builtin_bit_cast(float,
+        __builtin_amdgcn_mov_dpp((int)__builtin_bit_cast(unsigned, v), 0x161, 0xF, 0xF, 0));
+}
+TEZLLM_DEV __forceinline__ void mmvq_bfly2(float& a0, float& a1, int use_dpp) {
+    if (use_dpp) {
+        a0 += mmvq_dpp_x16(a0); a1 += mmvq_dpp_x16(a1);
+        a0 += mmvq_dpp_x8(a0);  a1 += mmvq_dpp_x8(a1);
+        a0 += mmvq_dpp_x4(a0);  a1 += mmvq_dpp_x4(a1);
+        a0 += mmvq_dpp_x2(a0);  a1 += mmvq_dpp_x2(a1);
+        a0 += mmvq_dpp_x1(a0);  a1 += mmvq_dpp_x1(a1);
+    } else {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, a0, off);
+            a1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, a1, off);
+        }
+    }
+}
 
 // Per-row dot bodies shared by the single-tensor MMVQ kernels and the
 // descriptor-based group kernel (T-026). The caller has staged qx/xs/sqsum
 // in shared memory; these compute one output row's dot for one warp.
-TEZLLM_DEV float mmvq_q4k_row_range(const uint8_t* wrow, const int8_t* sqx,
+// T-037: the row bodies are force-inlined into their callers. Outlined, the
+// Q4_K body compiled to VGPR 118 + a 16-byte spill on gfx1151 (the group
+// kernel inherits that as max(own, callees) and lands over the occupancy
+// cliff); the identical body inlined into the standalone kernel compiles to
+// VGPR 73 with no spill. Inlining is bit-identical — same ops, same order.
+TEZLLM_DEV __forceinline__ float mmvq_q4k_row_range(const uint8_t* wrow, const int8_t* sqx,
                               const float* sxs, const int32_t* sqsum, int lane,
-                              int sb0, int n_blocks) {
+                              int sb0, int n_blocks, int use_dpp) {
     int m = lane;
     int g = m >> 3;
     int b4 = (m & 7) << 2;
@@ -671,23 +726,19 @@ TEZLLM_DEV float mmvq_q4k_row_range(const uint8_t* wrow, const int8_t* sqx,
         acc0 = fmaf((float)sqsum[r >> 2], -B0 * sxs[r >> 5], acc0);
         acc0 = fmaf((float)sqsum[(r + 32) >> 2], -B1 * sxs[(r + 32) >> 5], acc0);
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
-        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
-    }
+    mmvq_bfly2(acc0, acc1, use_dpp);
     return acc0 + acc1;
 }
 
-TEZLLM_DEV float mmvq_q4k_row(const uint8_t* wrow, const int8_t* sqx,
+TEZLLM_DEV __forceinline__ float mmvq_q4k_row(const uint8_t* wrow, const int8_t* sqx,
                               const float* sxs, const int32_t* sqsum, int lane,
-                              int n_blocks) {
-    return mmvq_q4k_row_range(wrow, sqx, sxs, sqsum, lane, 0, n_blocks);
+                              int n_blocks, int use_dpp) {
+    return mmvq_q4k_row_range(wrow, sqx, sxs, sqsum, lane, 0, n_blocks, use_dpp);
 }
 
-TEZLLM_DEV float mmvq_q6k_row(const uint8_t* wrow, const int8_t* sqx,
+TEZLLM_DEV __forceinline__ float mmvq_q6k_row(const uint8_t* wrow, const int8_t* sqx,
                               const float* sxs, const int32_t* sqsum, int lane,
-                              int n_blocks) {
+                              int n_blocks, int use_dpp) {
     float acc0 = 0.f, acc1 = 0.f;
     int sb = 0;
     for (; sb + 1 < n_blocks; sb += 2) {
@@ -770,11 +821,7 @@ TEZLLM_DEV float mmvq_q6k_row(const uint8_t* wrow, const int8_t* sqx,
         }
         acc0 += acc;
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
-        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
-    }
+    mmvq_bfly2(acc0, acc1, use_dpp);
     return acc0 + acc1;
 }
 __global__ void gemv_q4k_mmvq_kernel(const uint8_t* __restrict__ W,
@@ -782,7 +829,7 @@ __global__ void gemv_q4k_mmvq_kernel(const uint8_t* __restrict__ W,
                                      const float* __restrict__ xs,
                                      float* __restrict__ y,
                                      int rows, long long row_bytes,
-                                     int n_blocks) {
+                                     int n_blocks, int use_dpp) {
     extern __shared__ unsigned char mmvq_smem[];
     int8_t* sqx = (int8_t*)mmvq_smem;
     int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -861,11 +908,7 @@ __global__ void gemv_q4k_mmvq_kernel(const uint8_t* __restrict__ W,
         acc0 = fmaf((float)sqsum[r >> 2], -B0 * sxs[r >> 5], acc0);
         acc0 = fmaf((float)sqsum[(r + 32) >> 2], -B1 * sxs[(r + 32) >> 5], acc0);
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
-        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
-    }
+    mmvq_bfly2(acc0, acc1, use_dpp);
     if (lane == 0) y[warp] = acc0 + acc1;
 }
 
@@ -881,7 +924,7 @@ __global__ void gemv_q8_0_mmvq_kernel(const uint8_t* __restrict__ W,
                                       const float* __restrict__ xs,
                                       float* __restrict__ y,
                                       int rows, long long row_bytes,
-                                      int n_blocks) {
+                                      int n_blocks, int use_dpp) {
     extern __shared__ unsigned char mmvq_q8_0_smem[];
     int8_t* sqx = (int8_t*)mmvq_q8_0_smem;
     int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -923,11 +966,7 @@ __global__ void gemv_q8_0_mmvq_kernel(const uint8_t* __restrict__ W,
         uint32_t xq = *(const uint32_t*)(sqx + sb * 128 + v);
         acc0 = fmaf((float)mmvq_sudot4((int)q, (int)xq), d * sxs[(sb * 128 + v) >> 5], acc0);
     }
-#pragma unroll
-    for (int off2 = 16; off2 > 0; off2 >>= 1) {
-        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off2);
-        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off2);
-    }
+    mmvq_bfly2(acc0, acc1, use_dpp);
     if (lane == 0) y[warp] = acc0 + acc1;
 }
 
@@ -944,7 +983,7 @@ __global__ void gemv_q6k_mmvq_kernel(const uint8_t* __restrict__ W,
                                      const float* __restrict__ xs,
                                      float* __restrict__ y,
                                      int rows, long long row_bytes,
-                                     int n_blocks) {
+                                     int n_blocks, int use_dpp) {
     extern __shared__ unsigned char mmvq_q6k_smem[];
     int8_t* sqx = (int8_t*)mmvq_q6k_smem;
     int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1045,11 +1084,7 @@ __global__ void gemv_q6k_mmvq_kernel(const uint8_t* __restrict__ W,
         }
         acc0 += acc;
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc0 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc0, off);
-        acc1 += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, acc1, off);
-    }
+    mmvq_bfly2(acc0, acc1, use_dpp);
     if (lane == 0) y[warp] = acc0 + acc1;
 }
 
@@ -1057,6 +1092,14 @@ __global__ void gemv_q6k_mmvq_kernel(const uint8_t* __restrict__ W,
 // shared input in a single launch. Each warp computes one output row of
 // one descriptor; the quantized activation is staged once per block.
 // mode: 0 = Q4_K, 1 = Q6_K. row_cum is the prefix sum of descriptor rows.
+//
+// T-037: kFixedMode specializes the kernel to one dtype. The mixed variant
+// carries both row bodies — on gfx1151 that lands at VGPR 118 + a 16-byte
+// spill, over the occupancy cliff, while the same Q4_K body alone fits in
+// ~73 VGPR with no spill. A group whose descriptors are all one dtype can
+// use the specialized variant and drop the unused body; the engine splits
+// mixed groups into per-dtype runs (TEZLLM_T037_GROUP_SPEC) so every launch
+// reaches the kernel as single-dtype where possible.
 struct MmvqGroupDesc {
     const uint8_t* w;
     float* y;
@@ -1067,12 +1110,13 @@ struct MmvqGroupDesc {
     int32_t n_blocks;
 };
 
-__global__ void gemv_mmvq_group_kernel(const MmvqGroupDesc* __restrict__ descs,
-                                       const int32_t* __restrict__ row_cum,
-                                       int32_t n_groups, int32_t total_rows,
-                                       const int8_t* __restrict__ qx,
-                                       const float* __restrict__ xs,
-                                       int32_t cols) {
+template <int kFixedMode>  // -1 = per-descriptor mode; 0 = Q4_K only; 1 = Q6_K only
+__global__ void gemv_mmvq_group_kernel_t(const MmvqGroupDesc* __restrict__ descs,
+                                         const int32_t* __restrict__ row_cum,
+                                         int32_t n_groups, int32_t total_rows,
+                                         const int8_t* __restrict__ qx,
+                                         const float* __restrict__ xs,
+                                         int32_t cols, int use_dpp) {
     extern __shared__ unsigned char mmvq_group_smem[];
     int8_t* sqx = (int8_t*)mmvq_group_smem;
     float* sxs = (float*)(mmvq_group_smem + cols);
@@ -1092,9 +1136,10 @@ __global__ void gemv_mmvq_group_kernel(const MmvqGroupDesc* __restrict__ descs,
     const MmvqGroupDesc& d = descs[gi];
     int local_row = warp - row_cum[gi];
     const uint8_t* wrow = d.w + (long long)local_row * d.row_bytes;
-    float acc = (d.mode == 0)
-        ? mmvq_q4k_row(wrow, sqx, sxs, sqsum, lane, d.n_blocks)
-        : mmvq_q6k_row(wrow, sqx, sxs, sqsum, lane, d.n_blocks);
+    int mode = (kFixedMode >= 0) ? kFixedMode : d.mode;
+    float acc = (mode == 0)
+        ? mmvq_q4k_row(wrow, sqx, sxs, sqsum, lane, d.n_blocks, use_dpp)
+        : mmvq_q6k_row(wrow, sqx, sxs, sqsum, lane, d.n_blocks, use_dpp);
     if (lane == 0) d.y[local_row] = acc;
 }
 // Q4_K MMVQ with 2 warps per row (T-027): a warp pair splits the row's
@@ -1105,7 +1150,7 @@ __global__ void gemv_q4k_mmvq_2warp_kernel(const uint8_t* __restrict__ W,
                                            const float* __restrict__ xs,
                                            float* __restrict__ y,
                                            int rows, long long row_bytes,
-                                           int n_blocks) {
+                                           int n_blocks, int use_dpp) {
     extern __shared__ unsigned char mmvq_2warp_smem[];
     int8_t* sqx = (int8_t*)mmvq_2warp_smem;
     int cols = n_blocks * 256;
@@ -1127,7 +1172,7 @@ __global__ void gemv_q4k_mmvq_2warp_kernel(const uint8_t* __restrict__ W,
     int sb0 = half * half_blocks;
     int cnt = min(half_blocks, n_blocks - sb0);
     float acc = mmvq_q4k_row_range(W + (long long)row * row_bytes, sqx, sxs, sqsum,
-                                   lane, sb0, cnt);
+                                   lane, sb0, cnt, use_dpp);
     __shared__ float pair_acc[16];
     if (lane == 0) pair_acc[warp] = acc;
     __syncthreads();
@@ -1143,7 +1188,7 @@ __global__ void gemv_q4k_mmvq_persistent_kernel(const uint8_t* __restrict__ W,
                                                 const float* __restrict__ xs,
                                                 float* __restrict__ y,
                                                 int rows, long long row_bytes,
-                                                int n_blocks) {
+                                                int n_blocks, int use_dpp) {
     extern __shared__ unsigned char mmvq_persist_smem[];
     int8_t* sqx = (int8_t*)mmvq_persist_smem;
     int cols = n_blocks * 256;
@@ -1160,7 +1205,8 @@ __global__ void gemv_q4k_mmvq_persistent_kernel(const uint8_t* __restrict__ W,
         sqsum[i] = mmvq_bytesum(reinterpret_cast<const uint32_t*>(qx)[i]);
     __syncthreads();
     for (int row = warp; row < rows; row += gridDim.x * warps_per_block) {
-        float acc = mmvq_q4k_row(W + (long long)row * row_bytes, sqx, sxs, sqsum, lane, n_blocks);
+        float acc = mmvq_q4k_row(W + (long long)row * row_bytes, sqx, sxs, sqsum, lane, n_blocks,
+                                 use_dpp);
         if (lane == 0) y[row] = acc;
     }
 }
@@ -3885,9 +3931,11 @@ int32_t tezllm_quantize_x8(const float* x, int8_t* qx, float* xs, int32_t cols,
 }
 
 // MMVQ GEMV over an already-quantized x (see tezllm_quantize_x8).
+// use_dpp: T-037 butterfly path (0 = __shfl_xor_sync tree, 1 = DPP/permlane;
+// bit-identical results either way).
 int32_t tezllm_gemv_mmvq_preq(const void* w, int32_t dtype, int32_t rows, int32_t cols,
                               const int8_t* qx, const float* xs, float* y,
-                              hipStream_t stream) {
+                              hipStream_t stream, int32_t use_dpp) {
     int mode;
     if (mode_of(dtype, &mode) < 0 ||
         (mode != MODE_Q4_K && mode != MODE_Q6_K && mode != MODE_Q8_0)) return -1;
@@ -3910,19 +3958,19 @@ int32_t tezllm_gemv_mmvq_preq(const void* w, int32_t dtype, int32_t rows, int32_
     dim3 block((unsigned)threads);
     if (mode == MODE_Q6_K) {
         gemv_q6k_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
-            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8, use_dpp);
     } else if (mode == MODE_Q8_0) {
         gemv_q8_0_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
-            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 7);
+            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 7, use_dpp);
     } else {
         gemv_q4k_mmvq_kernel<<<grid, block, smem_bytes, stream>>>(
-            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+            (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8, use_dpp);
     }
     return launch_ok();
 }
 
 int32_t tezllm_gemv_mmvq(const void* w, int32_t dtype, int32_t rows, int32_t cols,
-                         const float* x, float* y, hipStream_t stream) {
+                         const float* x, float* y, hipStream_t stream, int32_t use_dpp) {
     int mode;
     if (mode_of(dtype, &mode) < 0 ||
         (mode != MODE_Q4_K && mode != MODE_Q6_K && mode != MODE_Q8_0)) return -1;
@@ -3938,22 +3986,36 @@ int32_t tezllm_gemv_mmvq(const void* w, int32_t dtype, int32_t rows, int32_t col
     }
     int32_t rc = tezllm_quantize_x8(x, mmvq_qx_buf, mmvq_xs_buf, cols, stream);
     if (rc != 0) return rc;
-    return tezllm_gemv_mmvq_preq(w, dtype, rows, cols, mmvq_qx_buf, mmvq_xs_buf, y, stream);
+    return tezllm_gemv_mmvq_preq(w, dtype, rows, cols, mmvq_qx_buf, mmvq_xs_buf, y, stream,
+                                 use_dpp);
 }
 
 
 // MMVQ group launch (T-026): one launch for several GEMV jobs over one
 // shared quantized input. Descriptors are uploaded by the caller.
+// use_dpp: T-037 butterfly path (see tezllm_gemv_mmvq_preq).
+// fixed_mode: T-037 mode specialization — -1 = mixed (per-descriptor mode,
+// both row bodies in the kernel), 0 = all descriptors Q4_K, 1 = all Q6_K.
+// The caller (engine) guarantees single-dtype groups when fixed_mode >= 0;
+// descs live on the device, so the mode cannot be checked here.
 int32_t tezllm_gemv_mmvq_group(const MmvqGroupDesc* descs, const int32_t* row_cum,
                                 int32_t n_groups, int32_t total_rows,
                                 const int8_t* qx, const float* xs, int32_t cols,
-                                hipStream_t stream) {
+                                hipStream_t stream, int32_t use_dpp, int32_t fixed_mode) {
     if (n_groups <= 0 || total_rows <= 0 || (cols & 255) != 0) return -1;
     size_t smem_bytes = (size_t)cols + (size_t)(cols >> 5) * sizeof(float) +
                         (size_t)(cols >> 2) * sizeof(int32_t);
     dim3 grid((unsigned)((total_rows + 15) / 16)), block(512);
-    gemv_mmvq_group_kernel<<<grid, block, smem_bytes, stream>>>(
-        descs, row_cum, n_groups, total_rows, qx, xs, cols);
+    if (fixed_mode == 0) {
+        gemv_mmvq_group_kernel_t<0><<<grid, block, smem_bytes, stream>>>(
+            descs, row_cum, n_groups, total_rows, qx, xs, cols, use_dpp);
+    } else if (fixed_mode == 1) {
+        gemv_mmvq_group_kernel_t<1><<<grid, block, smem_bytes, stream>>>(
+            descs, row_cum, n_groups, total_rows, qx, xs, cols, use_dpp);
+    } else {
+        gemv_mmvq_group_kernel_t<-1><<<grid, block, smem_bytes, stream>>>(
+            descs, row_cum, n_groups, total_rows, qx, xs, cols, use_dpp);
+    }
     return launch_ok();
 }
 // ---------------------------------------------------------------------------
@@ -4204,8 +4266,10 @@ __global__ void hs_threshold_kernel(const unsigned long long* __restrict__ best,
     __syncthreads();
     if (threadIdx.x < 32) {
         int lane = threadIdx.x;
+        // T-037: head-screen kernels keep the shfl butterfly (use_dpp=0);
+        // the DPP path is wired only into the default MMVQ GEMV launches.
         float acc = mmvq_q6k_row(w + (long long)s_n0 * row_bytes, sqx, sxs,
-                                  sqsum, lane, cols >> 8);
+                                  sqsum, lane, cols >> 8, 0);
         if (lane == 0) {
             scalars[0] = acc;
             reinterpret_cast<int*>(scalars)[1] = s_n0;
@@ -4268,7 +4332,7 @@ __global__ void hs_exact_kernel(const uint8_t* __restrict__ w,
         return;
     }
     float acc = mmvq_q6k_row(w + (long long)row * row_bytes, sqx, sxs,
-                             sqsum, lane, cols >> 8);
+                             sqsum, lane, cols >> 8, 0);
     if (lane == 0) {
         out_rows[entry] = row;
         out_vals[entry] = acc;
@@ -4369,6 +4433,8 @@ int32_t tezllm_hs_exact(const void* w, const int32_t* list, const float* scalars
 }
 
 // 2-warp-per-row Q4_K MMVQ (T-027), over an already-quantized x.
+// T-037: this fallback experiment keeps the shfl butterfly (use_dpp=0);
+// the DPP path is only wired into the default MMVQ launch paths.
 int32_t tezllm_gemv_q4k_mmvq_2warp(const void* w, int32_t rows, int32_t cols,
                                    const int8_t* qx, const float* xs, float* y,
                                    hipStream_t stream) {
@@ -4379,11 +4445,12 @@ int32_t tezllm_gemv_q4k_mmvq_2warp(const void* w, int32_t rows, int32_t cols,
                         (size_t)(cols >> 2) * sizeof(int32_t);
     dim3 grid((unsigned)((rows + 7) / 8)), block(256);
     gemv_q4k_mmvq_2warp_kernel<<<grid, block, smem_bytes, stream>>>(
-        (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+        (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8, 0);
     return launch_ok();
 }
 // Persistent Q4_K MMVQ (T-028 fallback), over an already-quantized x.
 // One block per 16 rows (512 threads): stages x once, loops over rows.
+// T-037: keeps the shfl butterfly (use_dpp=0), as for the 2-warp kernel.
 int32_t tezllm_gemv_q4k_mmvq_persistent(const void* w, int32_t rows, int32_t cols,
                                         const int8_t* qx, const float* xs, float* y,
                                         hipStream_t stream) {
@@ -4394,7 +4461,7 @@ int32_t tezllm_gemv_q4k_mmvq_persistent(const void* w, int32_t rows, int32_t col
                         (size_t)(cols >> 2) * sizeof(int32_t);
     dim3 grid((unsigned)((rows + 15) / 16)), block(512);
     gemv_q4k_mmvq_persistent_kernel<<<grid, block, smem_bytes, stream>>>(
-        (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8);
+        (const uint8_t*)w, qx, xs, y, rows, rb, cols >> 8, 0);
     return launch_ok();
 }
 

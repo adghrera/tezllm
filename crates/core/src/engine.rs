@@ -68,6 +68,15 @@ fn gemv_group_enabled() -> bool {
     *ONCE.get_or_init(|| std::env::var("TEZLLM_GEMV_GROUP").is_ok())
 }
 
+/// T-037 mode specialization: split a mixed-dtype group into contiguous
+/// same-dtype runs — single-job runs use the standalone MMVQ kernel,
+/// multi-job runs use the mode-specialized group kernel (each variant
+/// carries only its dtype's inlined row body). Default off.
+fn group_spec_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("TEZLLM_T037_GROUP_SPEC").is_ok())
+}
+
 /// Q4_K MMVQ with 2 warps per row (T-027). Default off.
 fn mmvq_2warp_enabled() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -189,6 +198,101 @@ fn gemv_mmvq_group(
         && jobs.iter().all(|(_, d, _, _)| *d == 12 || *d == 14)
         && unsafe { hip::quantize_x8(x, qx.ptr().cast(), xs.ptr().cast(), cols) }.is_ok()
     {
+        if group_spec_enabled() {
+            // T-037 mode specialization: split the group into contiguous
+            // runs of one dtype. Single-job runs go through the standalone
+            // MMVQ kernel; multi-job runs launch the mode-specialized group
+            // kernel (fixed_mode), so no kernel carries both row bodies.
+            // The quantization above serves every run; descriptor uploads
+            // here are fresh each call (the shared cache slot alternates
+            // between call sites and never hits for mixed groups anyway).
+            let mut i = 0;
+            while i < jobs.len() {
+                let mut j = i + 1;
+                while j < jobs.len() && jobs[j].1 == jobs[i].1 {
+                    j += 1;
+                }
+                let run = &jobs[i..j];
+                let ok = if run.len() == 1 {
+                    let &(w, d, rows, y) = &run[0];
+                    // SAFETY: same pointer validity requirements as hip::gemv.
+                    unsafe {
+                        hip::gemv_mmvq_preq(w, d, rows, cols, qx.ptr().cast(), xs.ptr().cast(), y)
+                    }
+                    .is_ok()
+                } else {
+                    let fixed_mode = if run[0].1 == 12 { 0 } else { 1 };
+                    let mut descs: Vec<tezllm_hip::MmvqGroupDesc> =
+                        Vec::with_capacity(run.len());
+                    let mut cum: Vec<i32> = vec![0];
+                    let mut ok = true;
+                    for &(w, d, rows, y) in run {
+                        match tezllm_hip::refcpu::row_bytes(d, cols) {
+                            Some(rb) => {
+                                descs.push(tezllm_hip::MmvqGroupDesc {
+                                    w,
+                                    y,
+                                    row_bytes: rb as i64,
+                                    rows: rows as i32,
+                                    cols: cols as i32,
+                                    mode: if d == 12 { 0 } else { 1 },
+                                    n_blocks: (cols / 256) as i32,
+                                });
+                                cum.push(*cum.last().unwrap() + rows as i32);
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok && {
+                        let desc_bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                descs.as_ptr().cast::<u8>(),
+                                std::mem::size_of::<tezllm_hip::MmvqGroupDesc>() * descs.len(),
+                            )
+                        };
+                        // SAFETY: same pointer validity requirements as hip::gemv.
+                        unsafe {
+                            hip::memcpy_h2d(
+                                desc_buf.ptr(),
+                                desc_bytes.as_ptr().cast(),
+                                desc_bytes.len(),
+                            )
+                            .is_ok()
+                                && hip::memcpy_h2d(
+                                    cum_buf.ptr(),
+                                    cum.as_ptr().cast(),
+                                    cum.len() * 4,
+                                )
+                                .is_ok()
+                                && hip::gemv_mmvq_group(
+                                    desc_buf.ptr().cast(),
+                                    cum_buf.ptr().cast(),
+                                    run.len(),
+                                    *cum.last().unwrap() as usize,
+                                    qx.ptr().cast(),
+                                    xs.ptr().cast(),
+                                    cols,
+                                    fixed_mode,
+                                )
+                                .is_ok()
+                        }
+                    }
+                };
+                if !ok {
+                    // This run could not launch: fall back to the generic
+                    // GEMV per job, then continue with the remaining runs.
+                    for &(w, d, rows, y) in run {
+                        // SAFETY: same pointer validity requirements as hip::gemv.
+                        unsafe { hip::gemv(w, d, rows, cols, x, y) }.map_err(CoreError::from)?;
+                    }
+                }
+                i = j;
+            }
+            return Ok(());
+        }
         // One descriptor launch for the whole group (T-026).
         let mut descs: Vec<tezllm_hip::MmvqGroupDesc> = Vec::with_capacity(jobs.len());
         let mut cum: Vec<i32> = vec![0];
@@ -229,6 +333,7 @@ fn gemv_mmvq_group(
                 qx.ptr().cast(),
                 xs.ptr().cast(),
                 cols,
+                -1,
             )
             .is_ok()
         };
@@ -656,11 +761,6 @@ impl GpuBackend {
                             k_base, v_base, pos_ptr, n_head, n_kv, head_dim, kv_stride,
                             c.rms_eps, c.rope_theta,
                         )?;
-                        hip::attn_fp16(
-                            q, k_base, v_base, fp(&self.attn_out),
-                            fp(&self.attn_partial), fp(&self.attn_ml),
-                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
-                        )?;
                     } else {
                         let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
                         hip::qk_norm_rope_cache(
@@ -668,6 +768,19 @@ impl GpuBackend {
                             k_base, v_base, pos_ptr, n_head, n_kv, head_dim, kv_stride,
                             c.rms_eps, c.rope_theta,
                         )?;
+                    }
+                    if self.kv.fp16 {
+                        let (k_base, v_base) = (
+                            self.kv.k_ptr_layer_fp16(l),
+                            self.kv.v_ptr_layer_fp16(l),
+                        );
+                        hip::attn_fp16(
+                            q, k_base, v_base, fp(&self.attn_out),
+                            fp(&self.attn_partial), fp(&self.attn_ml),
+                            n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
+                        )?;
+                    } else {
+                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
                         hip::attn(
                             q, k_base, v_base, fp(&self.attn_out),
                             fp(&self.attn_partial), fp(&self.attn_ml),
@@ -694,6 +807,16 @@ impl GpuBackend {
                         );
                         hip::cache_write_fp16(k_base, k, pos_ptr, kvdim, kv_stride)?;
                         hip::cache_write_fp16(v_base, v, pos_ptr, kvdim, kv_stride)?;
+                    } else {
+                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        hip::cache_write(k_base, k, pos_ptr, kvdim, kv_stride)?;
+                        hip::cache_write(v_base, v, pos_ptr, kvdim, kv_stride)?;
+                    }
+                    if self.kv.fp16 {
+                        let (k_base, v_base) = (
+                            self.kv.k_ptr_layer_fp16(l),
+                            self.kv.v_ptr_layer_fp16(l),
+                        );
                         hip::attn_fp16(
                             q, k_base, v_base, fp(&self.attn_out),
                             fp(&self.attn_partial), fp(&self.attn_ml),
@@ -701,8 +824,6 @@ impl GpuBackend {
                         )?;
                     } else {
                         let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
-                        hip::cache_write(k_base, k, pos_ptr, kvdim, kv_stride)?;
-                        hip::cache_write(v_base, v, pos_ptr, kvdim, kv_stride)?;
                         // Causal attention over this layer's cache.
                         hip::attn(
                             q, k_base, v_base, fp(&self.attn_out),
