@@ -81,6 +81,68 @@ impl KvCache {
     pub fn k_ptr_layer_fp16(&self, l: usize) -> *mut u16 {
         unsafe { self.k.ptr().cast::<u16>().add(l * self.layer_stride()) }
     }
+    /// Snapshot the first `n_pos` positions of every layer's K and V
+    /// (T-042 prefix checkpoint): K layers then V layers, each layer's
+    /// first `n_pos * row_stride` elements, in buffer byte order.
+    /// The result restores byte-identically via [`Self::restore_prefix`].
+    pub fn snapshot_prefix(&self, n_pos: usize) -> Result<Vec<u8>> {
+        let elem = if self.fp16 { 2 } else { 4 };
+        let chunk = n_pos.checked_mul(self.row_stride).ok_or_else(|| crate::CoreError::Config("kv snapshot overflow".into()))? * elem;
+        let mut out = Vec::with_capacity(2 * self.n_layer * chunk);
+        for buf in [&self.k, &self.v] {
+            for l in 0..self.n_layer {
+                out.extend_from_slice(&buf.download_range(l * self.layer_stride() * elem, chunk)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restore a [`Self::snapshot_prefix`] blob into the first `n_pos`
+    /// positions of every layer. Returns an error on size mismatch.
+    pub fn restore_prefix(&self, data: &[u8], n_pos: usize) -> Result<()> {
+        let elem = if self.fp16 { 2 } else { 4 };
+        let chunk = n_pos.checked_mul(self.row_stride).ok_or_else(|| crate::CoreError::Config("kv restore overflow".into()))? * elem;
+        if data.len() != 2 * self.n_layer * chunk {
+            return Err(crate::CoreError::Config(format!(
+                "kv restore: expected {} bytes for {n_pos} positions, got {}",
+                2 * self.n_layer * chunk,
+                data.len()
+            )));
+        }
+        for (i, buf) in [&self.k, &self.v].into_iter().enumerate() {
+            for l in 0..self.n_layer {
+                let off = (i * self.n_layer + l) * chunk;
+                buf.copy_from_host_range(l * self.layer_stride() * elem, &data[off..off + chunk])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore the first `n_pos` positions from a snapshot captured
+    /// for `src_len` positions (`n_pos <= src_len`): the source blob
+    /// has `src_len` positions per layer, only the first `n_pos` of
+    /// each layer are copied. Used to reuse the shared prefix of a
+    /// longer cached prompt.
+    pub fn restore_prefix_partial(&self, data: &[u8], n_pos: usize, src_len: usize) -> Result<()> {
+        let elem = if self.fp16 { 2 } else { 4 };
+        let src_chunk = src_len.checked_mul(self.row_stride).ok_or_else(|| crate::CoreError::Config("kv restore overflow".into()))? * elem;
+        let dst_chunk = n_pos.checked_mul(self.row_stride).ok_or_else(|| crate::CoreError::Config("kv restore overflow".into()))? * elem;
+        if data.len() != 2 * self.n_layer * src_chunk {
+            return Err(crate::CoreError::Config(format!(
+                "kv restore_partial: expected {} bytes for src_len {src_len}, got {}",
+                2 * self.n_layer * src_chunk,
+                data.len()
+            )));
+        }
+        for (i, buf) in [&self.k, &self.v].into_iter().enumerate() {
+            for l in 0..self.n_layer {
+                let off = (i * self.n_layer + l) * src_chunk;
+                buf.copy_from_host_range(l * self.layer_stride() * elem, &data[off..off + dst_chunk])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Base pointer for layer `l`'s V cache as fp16 (when `fp16`).
     #[inline]
     pub fn v_ptr_layer_fp16(&self, l: usize) -> *mut u16 {

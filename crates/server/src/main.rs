@@ -78,6 +78,22 @@ struct Args {
     presence_penalty: f32,
     #[arg(long, default_value_t = 0x5EED)]
     seed: u64,
+
+    /// Decode-prioritised continuous batching (T-042): chat/completions
+    /// run through a shared batch scheduler instead of serialising on
+    /// the engine lock. Loads a second engine instance for the
+    /// scheduler. Off by default.
+    #[arg(long)]
+    batch: bool,
+    /// KV slots (concurrent sequences) for `--batch`.
+    #[arg(long, default_value_t = 8)]
+    batch_slots: usize,
+    /// Per-step token budget for `--batch` prefill chunking.
+    #[arg(long, default_value_t = 256)]
+    batch_budget: usize,
+    /// Prefix-KV checkpoint cache for `--batch` (T-042 phase 2).
+    #[arg(long)]
+    prefix_cache: bool,
 }
 
 fn main() {
@@ -115,6 +131,20 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
         if chat_template.is_some() { ", jinja chat template" } else { "" }
     );
 
+    let batch_client = if args.batch {
+        std::env::set_var("TEZLLM_BATCH", "1");
+        std::env::set_var("TEZLLM_BATCH_SLOTS", args.batch_slots.to_string());
+        std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+        if args.prefix_cache {
+            std::env::set_var("TEZLLM_PREFIX_CACHE", "1");
+        }
+        let batch_engine = load_engine(&args.model, args.ctx, &args.device)?;
+        let scheduler = batch_engine.into_batch_scheduler(args.batch_budget);
+        Some(server::BatchClient::spawn(scheduler))
+    } else {
+        None
+    };
+
     let state = server::AppState {
         engine: Arc::new(Mutex::new(engine)),
         tokenizer,
@@ -134,6 +164,7 @@ async fn start(args: Args) -> tezllm_core::Result<()> {
             seed: args.seed,
             max_tokens: args.max_tokens,
         },
+        batch: batch_client,
         created: server::now(),
         metrics: Arc::new(metrics::Metrics::new()),
     };

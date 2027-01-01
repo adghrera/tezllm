@@ -13,6 +13,7 @@
 //! - [`chat`]: hardcoded Qwen3 instruct chat template.
 
 pub mod backend;
+pub mod batch;
 pub mod chat;
 pub mod config;
 pub mod cpu;

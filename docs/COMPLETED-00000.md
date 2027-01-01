@@ -661,3 +661,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
   in alternating A/B: genre-MTP still ~2x slower than plain on
   both genres (code 18.7 vs 35.2, prose 15.5 vs 35.5 tok/s).
   Reverted; negative recorded in `docs/PERF-RESULTS.md` §7.
+
+### T-042 · Continuous batching + prefix-checkpoint cache
+
+- **Priority:** Medium
+- **Phase:** P4 (serving)
+- **Added:** 2026-12-30
+- **Summary:** Decode-prioritised continuous batching with chunked prefill, plus gufo-style prefix-checkpoint cache (RAM+disk).
+- **Description:** PERF-RESEARCH §5 idea 7 / T-014. Replace `crates/server`'s serialised `Arc<Mutex<Engine>>` with a minimal correct scheduler: decode-prioritised, chunked prefill into a token budget. Add prefix-checkpoint cache (RAM+disk tiers, deepest exact prefix restore). Flag-gated `TEZLLM_BATCH` (default off). Acceptance: aggregate throughput on concurrent prompts vs serialised baseline, single-stream unchanged, tests green. Minimal scheduler, not a full rewrite.
+
+- **Completed:** 2027-01-01
+- **Done as:** decode-prioritised scheduler (`crates/core/src/batch.rs`) with per-sequence dense KV slots (`TEZLLM_BATCH`, `TEZLLM_BATCH_SLOTS`), multi-row `step_batch_multi`/`forward_multi`, `tezllm-cli batch`, and `tezllm-server --batch` worker (`BatchClient`) replacing serialisation for chat/completions (streaming included). Phase 2: single-snapshot prefix-KV restore (RAM + optional disk tier, common-prefix partial restore, `TEZLLM_PREFIX_CACHE`). Aggregate +43% server A/B, prefix hit 348 tokens, restore byte-identical vs no-cache batch; single-stream unchanged.

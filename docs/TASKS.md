@@ -1028,14 +1028,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Remaining levers are out of scope: smaller HC weight bytes (K-quant/
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
-### T-042 · Continuous batching + prefix-checkpoint cache
-
-- **Priority:** Medium
-- **Phase:** P4 (serving)
-- **Added:** 2026-12-30
-- **Summary:** Decode-prioritised continuous batching with chunked prefill, plus gufo-style prefix-checkpoint cache (RAM+disk).
-- **Description:** PERF-RESEARCH §5 idea 7 / T-014. Replace `crates/server`'s serialised `Arc<Mutex<Engine>>` with a minimal correct scheduler: decode-prioritised, chunked prefill into a token budget. Add prefix-checkpoint cache (RAM+disk tiers, deepest exact prefix restore). Flag-gated `TEZLLM_BATCH` (default off). Acceptance: aggregate throughput on concurrent prompts vs serialised baseline, single-stream unchanged, tests green. Minimal scheduler, not a full rewrite.
-
 ### T-043 · Cheap MMVQ A/Bs, quantize retry, kernel resource audit
 
 - **Priority:** Low

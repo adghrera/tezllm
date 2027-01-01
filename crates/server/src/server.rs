@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 
 use tezllm_core::chat::{self, Message};
+use tezllm_core::batch::{BatchOutcome, BatchRequest, BatchScheduler};
 use tezllm_core::{Engine, GenParams, GenStats, TokenLogprob, Tokenizer};
 
 use crate::metrics::{Endpoint, Metrics};
@@ -30,6 +31,11 @@ use crate::stream::{StreamingDecoder, StopFilter};
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<Mutex<Engine>>,
+    /// Decode-prioritised batch scheduler worker (`--batch`); `None`
+    /// in single-flight mode. When present, chat/completions use it
+    /// (concurrent HTTP requests batch together); embeddings keep
+    /// using `engine`.
+    pub batch: Option<Arc<BatchClient>>,
     /// Shared tokenizer handle (same one the engine holds), so requests can
     /// tokenize/detokenize without contending with the engine lock.
     pub tokenizer: Arc<Tokenizer>,
@@ -42,6 +48,103 @@ pub struct AppState {
     pub created: i64,
     /// Prometheus-style counters/gauges (see [`crate::metrics`]).
     pub metrics: Arc<Metrics>,
+}
+
+
+/// One queued batch request. `token_tx` (streaming) receives each
+/// generated token as it is produced; `result_tx` gets the final
+/// outcome once the request finishes.
+pub struct BatchJob {
+    pub request: BatchRequest,
+    pub token_tx: Option<std::sync::mpsc::Sender<i32>>,
+    pub result_tx: std::sync::mpsc::Sender<Result<BatchOutcome, String>>,
+}
+
+/// Handle to the batch-scheduler worker thread. The worker owns a
+/// [`BatchScheduler`] and, per batch, waits a short window to
+/// collect up to `n_slots` queued jobs before running them together
+/// — this is what makes concurrent HTTP requests decode in one
+/// batched forward instead of serialising on the engine lock.
+pub struct BatchClient {
+    tx: std::sync::mpsc::Sender<BatchJob>,
+}
+
+impl BatchClient {
+    pub fn spawn(scheduler: BatchScheduler) -> Arc<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<BatchJob>();
+        std::thread::Builder::new()
+            .name("tezllm-batch".into())
+            .spawn(move || {
+                let mut scheduler = scheduler;
+                let n_slots = scheduler.n_slots().max(1);
+                loop {
+                    let first = match rx.recv() {
+                        Ok(j) => j,
+                        Err(_) => break, // all clients dropped
+                    };
+                    let mut jobs = vec![first];
+                    let deadline = Instant::now() + Duration::from_millis(20);
+                    while jobs.len() < n_slots {
+                        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                            Ok(j) => jobs.push(j),
+                            Err(_) => break,
+                        }
+                    }
+                    let mut token_txs: Vec<Option<std::sync::mpsc::Sender<i32>>> =
+                        jobs.iter_mut().map(|j| j.token_tx.take()).collect();
+                    let requests: Vec<BatchRequest> = jobs
+                        .iter_mut()
+                        .map(|j| {
+                            std::mem::replace(
+                                &mut j.request,
+                                BatchRequest { prompt: Vec::new(), params: GenParams::default(), stop: Vec::new() },
+                            )
+                        })
+                        .collect();
+                    let _ = &mut token_txs;
+                    let result = scheduler.run(requests, &mut |idx, tok| match token_txs.get(idx).and_then(|t| t.as_ref()) {
+                        Some(tx) => tx.send(tok).is_ok(),
+                        None => true,
+                    });
+                    match result {
+                        Ok(outcomes) => {
+                            for (job, outcome) in jobs.into_iter().zip(outcomes) {
+                                let _ = job.result_tx.send(Ok(outcome));
+                            }
+                        }
+                        Err(e) => {
+                            for job in jobs {
+                                let _ = job.result_tx.send(Err(e.to_string()));
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn batch worker");
+        Arc::new(Self { tx })
+    }
+
+    /// Queue one request; the returned receiver yields its outcome.
+    pub fn submit(&self, request: BatchRequest) -> std::sync::mpsc::Receiver<Result<BatchOutcome, String>> {
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        self.tx.send(BatchJob { request, token_tx: None, result_tx }).expect("batch worker alive");
+        result_rx
+    }
+
+    /// Queue one streaming request: tokens arrive on the first
+    /// receiver, the final outcome on the second.
+    pub fn submit_streaming(
+        &self,
+        request: BatchRequest,
+    ) -> (
+        std::sync::mpsc::Receiver<i32>,
+        std::sync::mpsc::Receiver<Result<BatchOutcome, String>>,
+    ) {
+        let (token_tx, token_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        self.tx.send(BatchJob { request, token_tx: Some(token_tx), result_tx }).expect("batch worker alive");
+        (token_rx, result_rx)
+    }
 }
 
 /// Unix seconds.
@@ -352,6 +455,49 @@ pub async fn chat_completions(
         return chat_completions_stream(state, prompt, params, stops, max_tokens);
     }
 
+    if let Some(batch) = state.batch.clone() {
+        let st = state.clone();
+        let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
+            let toks = st.tokenizer.encode(&prompt).map_err(|e| e.to_string())?;
+            if toks.is_empty() {
+                return Err("empty prompt after tokenization".to_string());
+            }
+            let stop_ids = chat::stop_token_ids(st.tokenizer.eos());
+            let mut receivers = Vec::with_capacity(n);
+            for s in 0..n {
+                let mut p = params.clone();
+                p.seed = params.seed.wrapping_add(s as u64);
+                receivers.push(batch.submit(BatchRequest { prompt: toks.clone(), params: p, stop: stop_ids.clone() }));
+            }
+            let mut results = Vec::with_capacity(n);
+            for (s, rx) in receivers.into_iter().enumerate() {
+                let out = rx.recv().map_err(|_| "batch worker closed".to_string())??;
+                let text = apply_stops(&st.tokenizer.decode(&out.tokens), &stops);
+                results.push(GenResult {
+                    index: s,
+                    stats: out.stats,
+                    text,
+                    finish_reason: finish_reason(out.tokens.len(), max_tokens),
+                    token_logprobs: None,
+                });
+            }
+            Ok(results)
+        });
+        return match handle.await {
+            Ok(Ok(results)) => {
+                let mut total_p = 0; let mut total_c = 0; let single = results.len() == 1;
+                let choices: Vec<ChatChoice> = results.into_iter().map(|r| {
+                    total_p += r.stats.prompt_tokens; total_c += r.stats.completion_tokens;
+                    if single { log_stats("chat", &r.stats); } else { log_stats(&format!("chat[{}]", r.index), &r.stats); }
+                    ChatChoice { index: r.index, message: AssistantMessage { role: "assistant", content: r.text }, finish_reason: r.finish_reason, logprobs: build_logprobs(&state.tokenizer, &r.token_logprobs) }
+                }).collect();
+                state.metrics.tokens(total_p, total_c);
+                Json(ChatCompletionResponse { id: gen_id("chatcmpl"), object: "chat.completion", created: now(), model: state.model_alias.clone(), choices, usage: Usage { prompt_tokens: total_p, completion_tokens: total_c, total_tokens: total_p + total_c } }).into_response()
+            }
+            Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e, SERVER),
+            Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"), SERVER),
+        };
+    }
     let st = state.clone();
     let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
         let mut guard = st.engine.lock().map_err(|_| "engine lock poisoned".to_string())?;
@@ -449,6 +595,55 @@ fn chat_completions_stream(
     let model = state.model_alias.clone();
     let created = now();
 
+
+    if let Some(batch) = state.batch.clone() {
+        let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+        let _ = tx.try_send(StreamEvent::Chunk(ChatCompletionChunk::role_chunk(&id, &model, created)));
+        let st = state.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let toks = match st.tokenizer.encode(&prompt) {
+                Ok(t) => t, Err(e) => { stream_fail(&tx, format!("tokenize: {e}")); return; }
+            };
+            if toks.is_empty() { stream_fail(&tx, "empty prompt after tokenization"); return; }
+            let stop_ids = chat::stop_token_ids(st.tokenizer.eos());
+            let (token_rx, result_rx) = batch.submit_streaming(BatchRequest { prompt: toks, params, stop: stop_ids });
+            let tok = st.tokenizer.clone();
+            let mut decoder = StreamingDecoder::new();
+            let mut filter = StopFilter::new(stops);
+            let mut done = false;
+            while !done {
+                if let Ok(res) = result_rx.try_recv() {
+                    match res {
+                        Ok(out) => {
+                            let tail = decoder.finish();
+                            if !tail.is_empty() { let safe = filter.push(&tail); if !safe.is_empty() { let _ = tx.blocking_send(StreamEvent::Chunk(ChatCompletionChunk::content_chunk(&id, &model, created, &safe))); } }
+                            let rest = filter.finish();
+                            if !rest.is_empty() { let _ = tx.blocking_send(StreamEvent::Chunk(ChatCompletionChunk::content_chunk(&id, &model, created, &rest))); }
+                            let finish = if out.tokens.len() >= max_tokens && !filter.stopped() { "length" } else { "stop" };
+                            let _ = tx.blocking_send(StreamEvent::Chunk(ChatCompletionChunk::finish_chunk(&id, &model, created, finish)));
+                            let _ = tx.blocking_send(StreamEvent::Done);
+                            log_stats("chat(stream)", &out.stats);
+                            st.metrics.tokens(out.stats.prompt_tokens, out.stats.completion_tokens);
+                        }
+                        Err(e) => stream_fail(&tx, format!("generate: {e}")),
+                    }
+                    return;
+                }
+                match token_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(t) => {
+                        let text = decoder.push(&tok.decode_bytes(&[t]));
+                        let safe = filter.push(&text);
+                        if !safe.is_empty() && tx.blocking_send(StreamEvent::Chunk(ChatCompletionChunk::content_chunk(&id, &model, created, &safe))).is_err() { return; }
+                        if filter.stopped() { done = true; }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { /* worker finished; result next loop */ }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        tokio::spawn(async move { if let Err(e) = handle.await { eprintln!("chat(stream): generation task failed: {e}"); } });
+        return Sse::new(ReceiverStream::new(rx).map(stream_event_to_sse)).into_response();
+    }
     let (tx, rx) = mpsc::channel::<StreamEvent>(64);
     // Announce the assistant role up front (OpenAI's first chunk carries the
     // role delta). The channel is empty, so this cannot fail.
@@ -574,6 +769,55 @@ fn completions_stream(
     let model = state.model_alias.clone();
     let created = now();
 
+
+    if let Some(batch) = state.batch.clone() {
+        let (tx, rx) = mpsc::channel::<StreamEvent>(64);
+        if echo { let _ = tx.try_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(&id, &model, created, &prompt))); }
+        let st = state.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let toks = match st.tokenizer.encode(&prompt) {
+                Ok(t) => t, Err(e) => { stream_fail(&tx, format!("tokenize: {e}")); return; }
+            };
+            if toks.is_empty() { stream_fail(&tx, "empty prompt after tokenization"); return; }
+            let stop_ids = chat::stop_token_ids(st.tokenizer.eos());
+            let (token_rx, result_rx) = batch.submit_streaming(BatchRequest { prompt: toks, params, stop: stop_ids });
+            let tok = st.tokenizer.clone();
+            let mut decoder = StreamingDecoder::new();
+            let mut filter = StopFilter::new(stops);
+            let mut done = false;
+            while !done {
+                if let Ok(res) = result_rx.try_recv() {
+                    match res {
+                        Ok(out) => {
+                            let tail = decoder.finish();
+                            if !tail.is_empty() { let safe = filter.push(&tail); if !safe.is_empty() { let _ = tx.blocking_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(&id, &model, created, &safe))); } }
+                            let rest = filter.finish();
+                            if !rest.is_empty() { let _ = tx.blocking_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(&id, &model, created, &rest))); }
+                            let finish = if out.tokens.len() >= max_tokens && !filter.stopped() { "length" } else { "stop" };
+                            let _ = tx.blocking_send(StreamEvent::CompletionChunk(CompletionChunk::finish_chunk(&id, &model, created, finish)));
+                            let _ = tx.blocking_send(StreamEvent::Done);
+                            log_stats("completion(stream)", &out.stats);
+                            st.metrics.tokens(out.stats.prompt_tokens, out.stats.completion_tokens);
+                        }
+                        Err(e) => stream_fail(&tx, format!("generate: {e}")),
+                    }
+                    return;
+                }
+                match token_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(t) => {
+                        let text = decoder.push(&tok.decode_bytes(&[t]));
+                        let safe = filter.push(&text);
+                        if !safe.is_empty() && tx.blocking_send(StreamEvent::CompletionChunk(CompletionChunk::text_chunk(&id, &model, created, &safe))).is_err() { return; }
+                        if filter.stopped() { done = true; }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        tokio::spawn(async move { if let Err(e) = handle.await { eprintln!("completion(stream): generation task failed: {e}"); } });
+        return Sse::new(ReceiverStream::new(rx).map(stream_event_to_sse)).into_response();
+    }
     let (tx, rx) = mpsc::channel::<StreamEvent>(64);
     if echo {
         // OpenAI sends the echoed prompt as the first content chunk. The
@@ -722,6 +966,45 @@ pub async fn completions(
         return completions_stream(state, prompt, params, stops, max_tokens, echo);
     }
 
+    if let Some(batch) = state.batch.clone() {
+        let st = state.clone();
+        let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
+            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Result<BatchOutcome, String>>)> = Vec::new();
+            for (pi, prompt) in prompts.iter().enumerate() {
+                let toks = st.tokenizer.encode(prompt).map_err(|e| e.to_string())?;
+                if toks.is_empty() { return Err("empty prompt after tokenization".to_string()); }
+                let stop_ids = chat::stop_token_ids(st.tokenizer.eos());
+                for s in 0..n {
+                    let mut p = params.clone();
+                    p.seed = params.seed.wrapping_add(s as u64);
+                    receivers.push((pi * n + s, batch.submit(BatchRequest { prompt: toks.clone(), params: p, stop: stop_ids.clone() })));
+                }
+            }
+            let mut results = Vec::with_capacity(receivers.len());
+            for (index, rx) in receivers {
+                let out = rx.recv().map_err(|_| "batch worker closed".to_string())??;
+                let mut text = apply_stops(&st.tokenizer.decode(&out.tokens), &stops);
+                if echo { text = format!("{}{text}", prompts[index / n.max(1)]); }
+                results.push(GenResult { index, stats: out.stats, text, finish_reason: finish_reason(out.tokens.len(), max_tokens), token_logprobs: None });
+            }
+            Ok(results)
+        });
+        return match handle.await {
+            Ok(Ok(results)) => {
+                let mut total_p = 0; let mut raw_c = 0; let mut total_c = 0;
+                let choices: Vec<CompletionChoice> = results.into_iter().map(|r| {
+                    log_stats(&format!("completion[{}]", r.index), &r.stats);
+                    total_p += r.stats.prompt_tokens; raw_c += r.stats.completion_tokens;
+                    total_c += r.stats.completion_tokens + if echo { r.stats.prompt_tokens } else { 0 };
+                    CompletionChoice { index: r.index, text: r.text, finish_reason: r.finish_reason, logprobs: build_logprobs(&state.tokenizer, &r.token_logprobs) }
+                }).collect();
+                state.metrics.tokens(total_p, raw_c);
+                Json(CompletionResponse { id: gen_id("cmpl"), object: "text_completion", created: now(), model: state.model_alias.clone(), choices, usage: Usage { prompt_tokens: total_p, completion_tokens: total_c, total_tokens: total_p + total_c } }).into_response()
+            }
+            Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e, SERVER),
+            Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("task join: {e}"), SERVER),
+        };
+    }
     let st = state.clone();
     let handle = tokio::task::spawn_blocking(move || -> Result<Vec<GenResult>, String> {
         let mut guard = st.engine.lock().map_err(|_| "engine lock poisoned".to_string())?;

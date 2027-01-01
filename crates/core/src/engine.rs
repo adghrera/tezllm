@@ -370,7 +370,12 @@ fn gemv_mmvq_group(
 /// The default backend: the per-token forward pass over the HIP kernels.
 pub struct GpuBackend {
     weights: Weights,
-    kv: KvCache,
+    /// Per-sequence dense KV caches (T-042): one slot per concurrent
+    /// sequence. Slot 0 is the single-stream cache; extra slots are
+    /// allocated only when `TEZLLM_BATCH` is set at load time.
+    kvs: Vec<KvCache>,
+    /// Active KV slot for single-token `step()` calls.
+    active_kv: usize,
 
     // Scratch activation buffers (device, fp32), reused across tokens/layers.
     x: Buffer,        // [n_embd]            residual stream
@@ -516,6 +521,33 @@ pub fn prefill_chunk() -> usize {
 }
 
 impl GpuBackend {
+    /// The active slot's KV cache (single-token paths).
+    fn kv(&self) -> &KvCache {
+        &self.kvs[self.active_kv]
+    }
+
+    /// Select the active KV slot for subsequent single-token steps.
+    fn set_slot(&mut self, slot: usize) {
+        if slot < self.kvs.len() {
+            self.active_kv = slot;
+        }
+    }
+
+    /// Number of KV slots allocated at load (1 unless `TEZLLM_BATCH`).
+    fn n_slots(&self) -> usize {
+        self.kvs.len()
+    }
+
+    /// Snapshot the first `n_pos` positions of slot `slot`'s KV.
+    fn snapshot_kv(&self, slot: usize, n_pos: usize) -> Result<Vec<u8>> {
+        self.kvs.get(slot).ok_or_else(|| CoreError::Config(format!("kv slot {slot} missing")))?.snapshot_prefix(n_pos)
+    }
+
+    /// Restore a snapshot into slot `slot` (first `n_pos` positions).
+    fn restore_kv(&mut self, slot: usize, data: &[u8], n_pos: usize) -> Result<()> {
+        self.kvs.get(slot).ok_or_else(|| CoreError::Config(format!("kv slot {slot} missing")))?.restore_prefix(data, n_pos)
+    }
+
     /// Upload every tensor and allocate all device state for the model.
     fn load(f: &GgufFile, config: &Qwen3Config, ctx_len: usize) -> Result<Self> {
         // Initialize the HIP runtime and select device 0. Errors (and so
@@ -527,9 +559,21 @@ impl GpuBackend {
         // TEZLLM_KV_FP16=1: store K/V as fp16 (halves attention traffic);
         // default off — the fp32 cache path is untouched when unset.
         let kv_fp16 = std::env::var("TEZLLM_KV_FP16").is_ok();
-        let kv = KvCache::new_with_dtype(
-            ctx_len, config.n_layer, config.n_head_kv, config.head_dim, kv_fp16,
-        )?;
+        let n_slots = if std::env::var("TEZLLM_BATCH").is_ok() {
+            std::env::var("TEZLLM_BATCH_SLOTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8)
+                .clamp(1, 16)
+        } else {
+            1
+        };
+        let mut kvs = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
+            kvs.push(KvCache::new_with_dtype(
+                ctx_len, config.n_layer, config.n_head_kv, config.head_dim, kv_fp16,
+            )?);
+        }
 
         let e = config.n_embd;
         let qdim = config.n_head * config.head_dim;
@@ -552,7 +596,8 @@ impl GpuBackend {
         };
         Ok(Self {
             weights,
-            kv,
+            kvs,
+            active_kv: 0,
             x: Buffer::alloc(e * 4)?,
             h: Buffer::alloc(e * 4)?,
             // One fused GEMV per projection: qkv holds q,k,v contiguously;
@@ -698,7 +743,7 @@ impl GpuBackend {
             (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ffn);
         let qdim = n_head * head_dim;
         let kvdim = n_kv * head_dim;
-        let kv_stride = self.kv.row_stride;
+        let kv_stride = self.kv().row_stride;
         let scale = 1.0 / (head_dim as f32).sqrt();
 
         // Embedding gather (token read from the device scalars).
@@ -771,10 +816,10 @@ impl GpuBackend {
                 if fuse_qk_enabled() {
                     // Fused front-end (T-025): norm + RoPE + cache writes
                     // in one launch; attention reads the cache as usual.
-                    if self.kv.fp16 {
+                    if self.kv().fp16 {
                         let (k_base, v_base) = (
-                            self.kv.k_ptr_layer_fp16(l),
-                            self.kv.v_ptr_layer_fp16(l),
+                            self.kv().k_ptr_layer_fp16(l),
+                            self.kv().v_ptr_layer_fp16(l),
                         );
                         hip::qk_norm_rope_cache_fp16(
                             q, lw.attn_q_norm.f32_ptr(), k, lw.attn_k_norm.f32_ptr(), v,
@@ -782,17 +827,17 @@ impl GpuBackend {
                             c.rms_eps, c.rope_theta,
                         )?;
                     } else {
-                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        let (k_base, v_base) = (self.kv().k_ptr_layer(l), self.kv().v_ptr_layer(l));
                         hip::qk_norm_rope_cache(
                             q, lw.attn_q_norm.f32_ptr(), k, lw.attn_k_norm.f32_ptr(), v,
                             k_base, v_base, pos_ptr, n_head, n_kv, head_dim, kv_stride,
                             c.rms_eps, c.rope_theta,
                         )?;
                     }
-                    if self.kv.fp16 {
+                    if self.kv().fp16 {
                         let (k_base, v_base) = (
-                            self.kv.k_ptr_layer_fp16(l),
-                            self.kv.v_ptr_layer_fp16(l),
+                            self.kv().k_ptr_layer_fp16(l),
+                            self.kv().v_ptr_layer_fp16(l),
                         );
                         hip::attn_fp16(
                             q, k_base, v_base, fp(&self.attn_out),
@@ -800,7 +845,7 @@ impl GpuBackend {
                             n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     } else {
-                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        let (k_base, v_base) = (self.kv().k_ptr_layer(l), self.kv().v_ptr_layer(l));
                         hip::attn(
                             q, k_base, v_base, fp(&self.attn_out),
                             fp(&self.attn_partial), fp(&self.attn_ml),
@@ -820,22 +865,22 @@ impl GpuBackend {
                     hip::rope(q, n_head, head_dim, pos_ptr, c.rope_theta)?;
                     hip::rope(k, n_kv, head_dim, pos_ptr, c.rope_theta)?;
                     // KV cache write — into *this layer's* slice of the cache.
-                    if self.kv.fp16 {
+                    if self.kv().fp16 {
                         let (k_base, v_base) = (
-                            self.kv.k_ptr_layer_fp16(l),
-                            self.kv.v_ptr_layer_fp16(l),
+                            self.kv().k_ptr_layer_fp16(l),
+                            self.kv().v_ptr_layer_fp16(l),
                         );
                         hip::cache_write_fp16(k_base, k, pos_ptr, kvdim, kv_stride)?;
                         hip::cache_write_fp16(v_base, v, pos_ptr, kvdim, kv_stride)?;
                     } else {
-                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        let (k_base, v_base) = (self.kv().k_ptr_layer(l), self.kv().v_ptr_layer(l));
                         hip::cache_write(k_base, k, pos_ptr, kvdim, kv_stride)?;
                         hip::cache_write(v_base, v, pos_ptr, kvdim, kv_stride)?;
                     }
-                    if self.kv.fp16 {
+                    if self.kv().fp16 {
                         let (k_base, v_base) = (
-                            self.kv.k_ptr_layer_fp16(l),
-                            self.kv.v_ptr_layer_fp16(l),
+                            self.kv().k_ptr_layer_fp16(l),
+                            self.kv().v_ptr_layer_fp16(l),
                         );
                         hip::attn_fp16(
                             q, k_base, v_base, fp(&self.attn_out),
@@ -843,7 +888,7 @@ impl GpuBackend {
                             n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     } else {
-                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        let (k_base, v_base) = (self.kv().k_ptr_layer(l), self.kv().v_ptr_layer(l));
                         // Causal attention over this layer's cache.
                         hip::attn(
                             q, k_base, v_base, fp(&self.attn_out),
@@ -929,19 +974,31 @@ impl GpuBackend {
     /// real tokens). Projections use GEMM; norms, rope, cache writes,
     /// attention, SwiGLU and residuals run per real token.
     fn step_batch(&mut self, cfg: &Qwen3Config, tokens: &[i32], start_pos: usize, chunk: usize) -> Result<()> {
-        debug_assert!(!tokens.is_empty() && tokens.len() <= chunk);
-        if start_pos + tokens.len() - 1 >= self.kv.max_seq {
-            return Err(CoreError::CtxOverflow {
-                pos: start_pos + tokens.len() - 1,
-                max: self.kv.max_seq,
-            });
+        let rows: Vec<(i32, usize, usize)> = tokens.iter().enumerate().map(|(i, &tok)| (tok, start_pos + i, self.active_kv)).collect();
+        self.step_batch_multi(cfg, &rows, chunk)
+    }
+
+    /// Multi-sequence batched forward (T-042): each row is
+    /// `(token, pos, kv_slot)` for an independent sequence; projections
+    /// are GEMMs over all rows, KV writes and attention are per row
+    /// into that row's own slot. Padding rows (up to `chunk`) are
+    /// embedded with the last row's token but never write KV or run
+    /// attention. Leaves the last real row's final hidden state in
+    /// `self.x`.
+    fn step_batch_multi(&mut self, cfg: &Qwen3Config, rows: &[(i32, usize, usize)], chunk: usize) -> Result<()> {
+        debug_assert!(!rows.is_empty() && rows.len() <= chunk);
+        for &(_, pos, slot) in rows {
+            if slot >= self.kvs.len() || pos >= self.kv().max_seq {
+                return Err(CoreError::CtxOverflow { pos, max: self.kv().max_seq });
+            }
         }
+        let tokens: Vec<i32> = rows.iter().map(|&(tok, _, _)| tok).collect();
         let c = cfg;
         let (n_embd, n_head, n_kv, head_dim, n_ffn) =
             (c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ffn);
         let qdim = n_head * head_dim;
         let kvdim = n_kv * head_dim;
-        let kv_stride = self.kv.row_stride;
+        let kv_stride = self.kv().row_stride;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let n = tokens.len();
         let pad = tokens.last().copied().unwrap_or(0);
@@ -985,19 +1042,19 @@ impl GpuBackend {
                 hip::rmsnorm(q, lw.attn_q_norm.f32_ptr(), q, chunk * n_head, head_dim, head_dim, head_dim, c.rms_eps)?;
                 hip::rmsnorm(k, lw.attn_k_norm.f32_ptr(), k, chunk * n_kv, head_dim, head_dim, head_dim, c.rms_eps)?;
             }
-            // RoPE, KV-cache write and attention, per real token.
+            // RoPE, KV-cache write and attention, per real row.
             for t in 0..n {
-                let pos = start_pos + t;
+                let (pos, slot) = (rows[t].1, rows[t].2);
                 self.upload_pos(pos)?;
                 let pos_ptr = unsafe { self.scalars.ptr().cast::<std::ffi::c_void>().add(4).cast::<i32>() };
                 let (qr, kr, vr) = unsafe { (q.add(t * qdim), k.add(t * kvdim), v.add(t * kvdim)) };
                 unsafe {
                     hip::rope(qr, n_head, head_dim, pos_ptr, c.rope_theta)?;
                     hip::rope(kr, n_kv, head_dim, pos_ptr, c.rope_theta)?;
-                    if self.kv.fp16 {
+                    if self.kvs[slot].fp16 {
                         let (k_base, v_base) = (
-                            self.kv.k_ptr_layer_fp16(l),
-                            self.kv.v_ptr_layer_fp16(l),
+                            self.kvs[slot].k_ptr_layer_fp16(l),
+                            self.kvs[slot].v_ptr_layer_fp16(l),
                         );
                         hip::cache_write_fp16(k_base, kr, pos_ptr, kvdim, kv_stride)?;
                         hip::cache_write_fp16(v_base, vr, pos_ptr, kvdim, kv_stride)?;
@@ -1007,7 +1064,7 @@ impl GpuBackend {
                             n_head, n_kv, head_dim, pos_ptr, scale, kv_stride, pos,
                         )?;
                     } else {
-                        let (k_base, v_base) = (self.kv.k_ptr_layer(l), self.kv.v_ptr_layer(l));
+                        let (k_base, v_base) = (self.kvs[slot].k_ptr_layer(l), self.kvs[slot].v_ptr_layer(l));
                         hip::cache_write(k_base, kr, pos_ptr, kvdim, kv_stride)?;
                         hip::cache_write(v_base, vr, pos_ptr, kvdim, kv_stride)?;
                         hip::attn(
@@ -1111,14 +1168,14 @@ impl GpuBackend {
     fn screened_argmax(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<i32> {
         if self.head_screen.is_none() {
             // No sketch (flag off at load, non-Q6_K head): plain full head.
-            if pos >= self.kv.max_seq {
-                return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+            if pos >= self.kv().max_seq {
+                return Err(CoreError::CtxOverflow { pos, max: self.kv().max_seq });
             }
             self.step_graph_or_plain(cfg, token, pos)?;
             return self.full_argmax(cfg);
         }
-        if pos >= self.kv.max_seq {
-            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+        if pos >= self.kv().max_seq {
+            return Err(CoreError::CtxOverflow { pos, max: self.kv().max_seq });
         }
         self.step_graph_or_plain(cfg, token, pos)?;
         let hs = self.head_screen.as_ref().unwrap();
@@ -1220,7 +1277,66 @@ impl Backend for GpuBackend {
     }
 
     fn ctx_len(&self) -> usize {
-        self.kv.max_seq
+        self.kv().max_seq
+    }
+
+    fn set_slot(&mut self, slot: usize) {
+        GpuBackend::set_slot(self, slot);
+    }
+
+    fn n_slots(&self) -> usize {
+        GpuBackend::n_slots(self)
+    }
+
+    fn snapshot_kv(&self, slot: usize, n_pos: usize) -> Result<Option<Vec<u8>>> {
+        Ok(Some(GpuBackend::snapshot_kv(self, slot, n_pos)?))
+    }
+
+    fn restore_kv(&mut self, slot: usize, data: &[u8], n_pos: usize) -> Result<bool> {
+        GpuBackend::restore_kv(self, slot, data, n_pos)?;
+        Ok(true)
+    }
+
+    fn restore_kv_partial(&mut self, slot: usize, data: &[u8], n_pos: usize, src_len: usize) -> Result<bool> {
+        self.kvs.get(slot).ok_or_else(|| CoreError::Config(format!("kv slot {slot} missing")))?.restore_prefix_partial(data, n_pos, src_len)?;
+        Ok(true)
+    }
+
+    fn forward_multi(
+        &mut self,
+        cfg: &Qwen3Config,
+        rows: &[(i32, usize, usize)],
+    ) -> Result<Vec<Vec<f32>>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if rows.len() == 1 {
+            // Single row: the MMVQ GEMV path (`step`) beats a B=1 GEMM.
+            let (tok, pos, slot) = rows[0];
+            self.set_slot(slot);
+            return Ok(vec![self.forward(cfg, tok, pos, true)?.ok_or_else(|| CoreError::Config("missing logits".into()))?]);
+        }
+        // Batched trunk pass over all rows (one GEMM per layer; the
+        // per-row final hidden states stay in xb), then one batched
+        // lm_head over all rows.
+        // Pad to the kernel's power-of-two sizes (1/2/4/8/...); larger
+        // batches go through the BT=16 tiled kernels via gemm_prefill.
+        let pad = rows.len().next_power_of_two();
+        self.step_batch_multi(cfg, rows, pad)?;
+        unsafe {
+            hip::gemm(
+                self.weights.token_embd.ptr(), self.weights.token_embd.dtype,
+                cfg.vocab_size, cfg.n_embd, fp(&self.xb), fp(&self.logits_b), pad,
+            )?;
+        }
+        Device::synchronize()?;
+        let bytes = self.logits_b.download()?;
+        let all = bytes_to_f32s(&bytes);
+        Ok(all
+            .chunks(cfg.vocab_size)
+            .take(rows.len())
+            .map(|c| c.to_vec())
+            .collect())
     }
 
     fn forward(
@@ -1230,8 +1346,8 @@ impl Backend for GpuBackend {
         pos: usize,
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>> {
-        if pos >= self.kv.max_seq {
-            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+        if pos >= self.kv().max_seq {
+            return Err(CoreError::CtxOverflow { pos, max: self.kv().max_seq });
         }
         self.step_graph_or_plain(cfg, token, pos)?;
         if want_logits {
@@ -1251,8 +1367,8 @@ impl Backend for GpuBackend {
     }
 
     fn embed(&mut self, cfg: &Qwen3Config, token: i32, pos: usize) -> Result<Vec<f32>> {
-        if pos >= self.kv.max_seq {
-            return Err(CoreError::CtxOverflow { pos, max: self.kv.max_seq });
+        if pos >= self.kv().max_seq {
+            return Err(CoreError::CtxOverflow { pos, max: self.kv().max_seq });
         }
         self.upload_scalars(token, pos)?;
         self.step(cfg, pos)?;
@@ -1444,6 +1560,15 @@ impl Engine {
                 }
             },
         }
+    }
+
+    /// Convert this engine into a decode-prioritised batch scheduler
+    /// (T-042) sharing this engine's backend. Requires the GPU backend
+    /// loaded with `TEZLLM_BATCH` set (extra KV slots); without it the
+    /// scheduler runs with a single slot and rejects multi-request
+    /// batches.
+    pub fn into_batch_scheduler(self, budget: usize) -> crate::batch::BatchScheduler {
+        crate::batch::BatchScheduler::new(self.backend, self.config, self.tokenizer, budget)
     }
 
     /// Total bytes occupied by model weights on the backend.

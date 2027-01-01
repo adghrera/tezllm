@@ -95,6 +95,54 @@ pub trait Backend: Send {
         false
     }
 
+    /// Select the active KV slot for single-token [`Self::forward`]
+    /// calls (T-042 continuous batching). Default: single slot, no-op.
+    fn set_slot(&mut self, _slot: usize) {}
+
+    /// Number of KV slots this backend can hold concurrently.
+    fn n_slots(&self) -> usize {
+        1
+    }
+
+    /// Forward one token for each of several independent sequences in
+    /// one batched pass: `rows` are `(token, pos, kv_slot)`; returns
+    /// the logits after each row's token, in row order. The default
+    /// runs [`Self::forward`] per row (correct, no weight sharing);
+    /// the GPU backend batches the projections into one GEMM per
+    /// layer. Used by the T-042 decode-prioritised scheduler.
+    fn forward_multi(
+        &mut self,
+        cfg: &Qwen3Config,
+        rows: &[(i32, usize, usize)],
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for &(tok, pos, slot) in rows {
+            self.set_slot(slot);
+            out.push(
+                self.forward(cfg, tok, pos, true)?
+                    .ok_or_else(|| crate::CoreError::Config("missing logits".into()))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Snapshot the first `n_pos` positions of slot `slot`'s KV cache
+    /// (T-042 prefix checkpoint). `None` when unsupported.
+    fn snapshot_kv(&self, _slot: usize, _n_pos: usize) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Restore a [`Self::snapshot_kv`] blob into slot `slot`.
+    fn restore_kv(&mut self, _slot: usize, _data: &[u8], _n_pos: usize) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Restore the first `n_pos` positions from a snapshot captured
+    /// for `src_len` positions (shared-prefix reuse).
+    fn restore_kv_partial(&mut self, _slot: usize, _data: &[u8], _n_pos: usize, _src_len: usize) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Forward a batch of tokens and return the logits after **each** of
     /// them (one `Vec` per token, in order). Used by speculative decoding
     /// (T-013) to verify a whole draft in one batched pass. The default

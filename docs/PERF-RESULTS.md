@@ -300,3 +300,48 @@ with snapshot/rollback on rejection.
 Gate ("MTP at least not-slower than plain") fails on both genres.
 All code reverted; MTP remains flag-gated (`TEZLLM_QWEN4_MTP`),
 slower than plain, as before.
+
+## 8. T-042 · Continuous batching + prefix-checkpoint cache (2027-01-01)
+
+Decode-prioritised scheduler (`crates/core/src/batch.rs`): one
+`forward_multi` per step for all decoding sequences (per-sequence
+dense KV slots, `TEZLLM_BATCH`/`TEZLLM_BATCH_SLOTS`, default 8),
+then chunked prefill fills the remaining token budget
+(`--budget`, default 256). `tezllm-cli batch` and
+`tezllm-server --batch` (worker thread collecting up to
+`n_slots` HTTP requests per 20 ms window) expose it; single-stream
+`Engine` path untouched. Phase 2: single-snapshot prefix-KV
+restore — one exact-match KV snapshot (RAM, optional disk tier
+via `TEZLLM_PREFIX_CACHE_DIR`), deepest common-prefix partial
+restore, prefill only the suffix (`TEZLLM_PREFIX_CACHE`).
+
+### Aggregate throughput (concurrent prompts)
+
+Server, 4 concurrent `POST /v1/completions`, Qwen3-4B Q4_K_M,
+`--temp 0 --max-tokens 32`, prompt "The capital of France is":
+- `--batch --batch-slots 4`: 2.00 s wall, 128 tokens = 64.0 tok/s
+  (batched decode 78.3 tok/s per request, 4×0.41 s).
+- Serialised baseline (no `--batch`): 2.86 s wall = 44.7 tok/s.
+- **+43% aggregate; all 4 responses byte-identical to serial.**
+
+CLI `batch`, 4 distinct prompts × 32 tokens: 128 tokens in
+2.06 s = 62.1 tok/s vs ~46 tok/s serial single-stream.
+
+### Prefix-KV restore (shared 348-token prefix, 2 requests, 32 tokens)
+
+- Cache off: request 1 prefill 6.67 s (prefix_hit=0).
+- Cache on: request 1 `prefix_hit=348`, prefill 0.12 s;
+  aggregate 8.11 s vs 14.62 s off (-45%).
+- Generated text byte-identical between cache-on and cache-off
+  batch runs for both requests (restore is exact).
+
+### Gates
+
+- `cargo test --workspace` green; `cargo test -p tezllm-hip --
+  --ignored --test-threads=1`: 50/50.
+- Single-stream unchanged: default `tezllm-cli run`/`bench`
+  paths do not allocate extra KV slots without `TEZLLM_BATCH`;
+  smoke test prints "The capital of France is Paris."
+
+Shipped default-off (`TEZLLM_BATCH` / `--batch`,
+`TEZLLM_PREFIX_CACHE` / `--prefix-cache`).

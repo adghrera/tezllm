@@ -299,6 +299,40 @@ enum Cmd {
         #[arg(long)]
         lookup: bool,
     },
+
+    /// Run several prompts concurrently through the decode-prioritised
+    /// batch scheduler (T-042, Qwen3 GPU only). Same as TEZLLM_BATCH=1.
+    Batch {
+        /// GGUF file(s); pass every part of a split model in order.
+        #[arg(required = true)]
+        model: Vec<PathBuf>,
+
+        /// KV cache context length (sequence positions).
+        #[arg(long, default_value_t = 8192)]
+        ctx: usize,
+
+        /// Per-step token budget for prefill chunking.
+        #[arg(long, default_value_t = 256)]
+        budget: usize,
+
+        /// Number of KV slots (concurrent sequences).
+        #[arg(long, default_value_t = 8)]
+        slots: usize,
+
+        /// Tokens to generate per request.
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+
+        /// Prompts, one per request. Repeat the flag for each request.
+        /// The same prompt may be repeated to exercise prefix caching.
+        #[arg(long, required = true)]
+        prompt: Vec<String>,
+
+        /// Prefix-KV checkpoint cache (T-042 phase 2): same as
+        /// TEZLLM_PREFIX_CACHE=1. Off by default.
+        #[arg(long)]
+        prefix_cache: bool,
+    },
 }
 
 fn main() {
@@ -495,7 +529,78 @@ fn run(cli: Cli) -> tezllm_core::Result<()> {
                 model, device, ctx, prompt, prefill_lens, max_tokens, iters, no_warmup, json,
             )
         }
+        Cmd::Batch {
+            model,
+            ctx,
+            budget,
+            slots,
+            max_tokens,
+            prompt,
+            prefix_cache,
+        } => {
+            std::env::set_var("TEZLLM_BATCH", "1");
+            std::env::set_var("TEZLLM_BATCH_SLOTS", slots.to_string());
+            std::env::set_var("TEZLLM_PREFILL_GEMM", "1");
+            if prefix_cache {
+                std::env::set_var("TEZLLM_PREFIX_CACHE", "1");
+            }
+            run_batch(model, ctx, budget, max_tokens, prompt)
+        }
     }
+}
+
+fn run_batch(
+    model: Vec<PathBuf>,
+    ctx: usize,
+    budget: usize,
+    max_tokens: usize,
+    prompts: Vec<String>,
+) -> tezllm_core::Result<()> {
+    use tezllm_core::batch::{BatchRequest, BatchScheduler};
+    let mut engine = tezllm_core::Engine::load(&model, ctx)?;
+    let t0 = std::time::Instant::now();
+    let mut scheduler = engine.into_batch_scheduler(budget);
+    let requests: Vec<BatchRequest> = prompts
+        .iter()
+        .map(|p| {
+            let toks = scheduler.tokenizer.encode(p).unwrap_or_default();
+            BatchRequest {
+                prompt: toks,
+                params: tezllm_core::GenParams {
+                    temperature: 0.0,
+                    top_k: 1,
+                    top_p: 1.0,
+                    seed: 0x5EED,
+                    max_tokens,
+                    ..Default::default()
+                },
+                stop: vec![],
+            }
+        })
+        .collect();
+    let outcomes = scheduler.run(requests, &mut |_, _| true)?;
+    let total_secs = t0.elapsed().as_secs_f64();
+    let total_tokens: usize = outcomes.iter().map(|o| o.stats.completion_tokens).sum();
+    for (i, o) in outcomes.iter().enumerate() {
+        println!(
+            "request {i}: {} completion tokens (prefix_hit={}) prefill {:.2}s decode {:.2}s -> {:.1} tok/s",
+            o.stats.completion_tokens,
+            o.prefix_hit,
+            o.stats.prefill_secs,
+            o.stats.decode_secs,
+            if o.stats.decode_secs > 0.0 {
+                o.stats.completion_tokens as f64 / o.stats.decode_secs
+            } else {
+                0.0
+            }
+        );
+        println!("{}", scheduler.tokenizer.decode(&o.tokens));
+    }
+    println!(
+        "aggregate: {total_tokens} completion tokens in {total_secs:.2}s = {:.1} tok/s",
+        total_tokens as f64 / total_secs
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

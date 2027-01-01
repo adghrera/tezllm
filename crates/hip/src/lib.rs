@@ -641,6 +641,39 @@ impl Buffer {
         Ok(out)
     }
 
+    /// Copy `len` device bytes starting at `offset` back to the host.
+    pub fn download_range(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
+        if offset.checked_add(len).map_or(true, |end| end > self.size) {
+            return Err(Error {
+                code: -1,
+                message: format!("download_range: offset {offset} + len {len} exceeds buffer size {}", self.size),
+            });
+        }
+        let mut out = vec![0u8; len];
+        if len > 0 {
+            check(unsafe {
+                hipMemcpy(out.as_mut_ptr().cast(), unsafe { self.ptr.add(offset) }, len, HIP_MEMCPY_DEVICE_TO_HOST)
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// Copy host bytes into this buffer at `offset` (no reallocation).
+    pub fn copy_from_host_range(&self, offset: usize, host: &[u8]) -> Result<()> {
+        if offset.checked_add(host.len()).map_or(true, |end| end > self.size) {
+            return Err(Error {
+                code: -1,
+                message: format!("copy_from_host_range: offset {offset} + {} bytes exceeds buffer size {}", host.len(), self.size),
+            });
+        }
+        if !host.is_empty() {
+            check(unsafe {
+                hipMemcpy(unsafe { self.ptr.add(offset) }, host.as_ptr().cast(), host.len(), HIP_MEMCPY_HOST_TO_DEVICE)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Copy `len` bytes from a [`Pinned`] staging buffer to the device.
     /// Pinned (page-locked) sources use a direct DMA path; pageable sources
     /// pay a driver-side staging copy per call (~10-20µs even for small
