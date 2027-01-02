@@ -694,3 +694,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** suffix draft (longest repeated suffix, ≥2 occurrences) + verification via existing `spec_round_with`; token-parity held, but A/B showed no win (repetitive −2.3%, prose −0.5%, code +0.9%) — reverted.
+
+### T-045 · Pinned staging + async small copies
+
+- **Priority:** Low
+- **Phase:** P4 (decode hygiene)
+- **Added:** 2027-01-01
+- **Summary:** Pin the [token, pos] scalar staging buffer, async H2D on the launch stream, remove the blocking hipMemcpy from the per-step path.
+- **Description:** PERF-RESEARCH-2 §8 idea 3. Keep the one sync+D2H per token for sampling. Flag-gated `TEZLLM_PINNED` (default off). Acceptance: greedy byte-identical, decode A/B ≥+1% or revert (T-043 gate). Hygiene, not a lever.
+
+- **Completed:** 2027-01-01
+- **Done as:** pinned + async scalar upload tried; racy without double-buffering (greedy diverged, fixed only with `TEZLLM_SYNC=1`) and −1.0% mean in A/B — reverted.

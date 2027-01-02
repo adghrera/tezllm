@@ -389,3 +389,12 @@ byte-identical, only timing lines differ). Alternating A/B,
 
 Gate (win on repetitive, no regression on prose) fails.
 All code reverted; `TEZLLM_SPEC_DECODE` n-gram path unchanged.
+
+## 11. T-045 · Pinned staging + async small copies (2027-01-01)
+
+`TEZLLM_PINNED`: pinned [token, pos] staging + `hipMemcpyAsync`
+on the launch stream. Correctness failed without
+`TEZLLM_SYNC=1` (host writes raced the previous async copy;
+needs double-buffering to be safe). Alternating A/B, 3 pairs:
+off means 56.0/56.4/54.6 vs on 55.4/56.0/54.1 → **−1.0% mean**.
+Gate fails on both correctness and speed. All code reverted.

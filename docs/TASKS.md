@@ -1029,14 +1029,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
 
-### T-045 · Pinned staging + async small copies
-
-- **Priority:** Low
-- **Phase:** P4 (decode hygiene)
-- **Added:** 2027-01-01
-- **Summary:** Pin the [token, pos] scalar staging buffer, async H2D on the launch stream, remove the blocking hipMemcpy from the per-step path.
-- **Description:** PERF-RESEARCH-2 §8 idea 3. Keep the one sync+D2H per token for sampling. Flag-gated `TEZLLM_PINNED` (default off). Acceptance: greedy byte-identical, decode A/B ≥+1% or revert (T-043 gate). Hygiene, not a lever.
-
 ### T-046 · Device top-k sampling (sampled decode)
 
 - **Priority:** Medium
