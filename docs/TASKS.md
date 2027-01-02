@@ -1028,10 +1028,3 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Remaining levers are out of scope: smaller HC weight bytes (K-quant/
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
-### T-043 · Cheap MMVQ A/Bs, quantize retry, kernel resource audit
-
-- **Priority:** Low
-- **Phase:** P4 (tuning)
-- **Added:** 2026-12-30
-- **Summary:** Row-pitch padding and dlc-only cache hints A/Bs; retry quantize fusion with ~80 warps; gufo-style VGPR/scratch resource audit.
-- **Description:** PERF-RESEARCH §5 idea 8 plus follow-ups. (a) Row-pitch padding (+64/+128 B) and `dlc`-only (not `slc`) cache hints in existing MMVQ kernels, flag-gated, with >=64 MB pool check; gate reproducible >=+1% or revert. (b) Retry `quantize_x8` fusion into producer norm with ~80-warp parallelism (prior fused kernel used 8 warps vs standalone 80). (c) Kernel resource audit (VGPR cliffs 96/120/144/192/240, scratch) as a script/test guardrail. Acceptance per sub-idea recorded in `docs/PERF-RESULTS.md`.

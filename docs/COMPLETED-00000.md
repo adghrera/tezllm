@@ -672,3 +672,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** decode-prioritised scheduler (`crates/core/src/batch.rs`) with per-sequence dense KV slots (`TEZLLM_BATCH`, `TEZLLM_BATCH_SLOTS`), multi-row `step_batch_multi`/`forward_multi`, `tezllm-cli batch`, and `tezllm-server --batch` worker (`BatchClient`) replacing serialisation for chat/completions (streaming included). Phase 2: single-snapshot prefix-KV restore (RAM + optional disk tier, common-prefix partial restore, `TEZLLM_PREFIX_CACHE`). Aggregate +43% server A/B, prefix hit 348 tokens, restore byte-identical vs no-cache batch; single-stream unchanged.
+
+### T-043 · Cheap MMVQ A/Bs, quantize retry, kernel resource audit
+
+- **Priority:** Low
+- **Phase:** P4 (tuning)
+- **Added:** 2026-12-30
+- **Summary:** Row-pitch padding and dlc-only cache hints A/Bs; retry quantize fusion with ~80 warps; gufo-style VGPR/scratch resource audit.
+- **Description:** PERF-RESEARCH §5 idea 8 plus follow-ups. (a) Row-pitch padding (+64/+128 B) and `dlc`-only (not `slc`) cache hints in existing MMVQ kernels, flag-gated, with >=64 MB pool check; gate reproducible >=+1% or revert. (b) Retry `quantize_x8` fusion into producer norm with ~80-warp parallelism (prior fused kernel used 8 warps vs standalone 80). (c) Kernel resource audit (VGPR cliffs 96/120/144/192/240, scratch) as a script/test guardrail. Acceptance per sub-idea recorded in `docs/PERF-RESULTS.md`.
+
+- **Completed:** 2027-01-01
+- **Done as:** all three performance sub-ideas A/B-tested and reverted (DLC __ldg −1.3%, 256-thread quantize −2.9%, row-pitch +64/128 −2 to −5% and incorrect via non-MMVQ paths); shipped only the kernel resource audit guardrail `scripts/audit_kernels.sh` (159 kernels, MMVQ 22–78 VGPR, 0 scratch, exit 0).

@@ -345,3 +345,30 @@ CLI `batch`, 4 distinct prompts × 32 tokens: 128 tokens in
 
 Shipped default-off (`TEZLLM_BATCH` / `--batch`,
 `TEZLLM_PREFIX_CACHE` / `--prefix-cache`).
+
+## 9. T-043 · MMVQ A/Bs, quantize retry, resource audit (2027-01-01)
+
+All sub-ideas flag-gated and A/B-tested with alternating pairs
+(bench: `--device gpu --gemv-mmvq --fuse-qk --head-screen
+--max-tokens 64 --iters 3 --prefill-lens 32,128`, decode best).
+Gate: reproducible ≥+1% or revert. All three failed; all code
+reverted.
+
+- **(a) `dlc`-only (`__ldg`) weight loads in MMVQ kernels**
+  (`TEZLLM_DLC=1`, templated Q4_K/Q6_K/Q8_0 kernels, byte-identical):
+  off means 58.2/57.2 vs on 57.3/57.4 → **−1.3% mean**. Reverted.
+- **(a) Row-pitch padding +64/+128 B** (`TEZLLM_ROW_PITCH`, upload
+  repack + MMVQ launch stride): +64 means 55.1/56.9 vs 53.8/53.6
+  (**−4.6%**); +128 similar. Worse: greedy output was incorrect
+  (non-MMVQ paths still use packed stride), so the pitch plumbing
+  is incomplete by design. Reverted.
+- **(b) `quantize_x8` 256-thread retry** (`TEZLLM_QUANT_BLOCK=256`,
+  8 warps/block vs 1): means 56.4/55.6 vs 56.4/53.6 → **−2.9%**
+  (same total warp count, fewer blocks). Reverted.
+- **(c) Resource audit guardrail (shipped):**
+  `scripts/audit_kernels.sh [arch]` compiles with
+  `--save-temps` and parses `.amdhsa_next_free_vgpr` per kernel.
+  gfx1151: 159 kernels, MMVQ Q4_K 73 / Q6_K 69 / Q8_0 22 VGPR,
+  group <0> 78 / <1> 73 / <-1> 78, `quantize_x8` 10, all 0
+  scratch; 3 WARNs (BT=16 tile GEMMs at 99–158 VGPR, accepted
+  T-038 trade-offs). Exit 0; fails only on scratch usage.
