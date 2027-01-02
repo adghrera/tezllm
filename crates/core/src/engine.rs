@@ -960,7 +960,25 @@ impl GpuBackend {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| !matches!(std::env::var("TEZLLM_PREFILL_WMMA").ok().as_deref(), Some("0") | Some("false") | Some("False") | Some("FALSE")));
         if on && chunk % 16 == 0 {
-            if unsafe { hip::gemm_wmma(w, dtype, rows, cols, x, y, chunk) }.is_ok() {
+            // T-047 tile sweep: TEZLLM_PREFILL_TILE="32,16" (default,
+            // +21% @512 / +18% @2048 in alternating A/B; "16" is the
+            // kill switch back to the 16x16 kernel), "16,32" or "32,32"
+            // (tile units x 16).
+            static TILE: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+            let (tm, tn) = *TILE.get_or_init(|| {
+                let v = std::env::var("TEZLLM_PREFILL_TILE").unwrap_or_default();
+                match v.as_str() {
+                    "16" => (1, 1),
+                    "16,32" => (1, 2),
+                    "32,32" => (2, 2),
+                    _ => (2, 1),
+                }
+            });
+            if tm == 1 && tn == 1 {
+                if unsafe { hip::gemm_wmma(w, dtype, rows, cols, x, y, chunk) }.is_ok() {
+                    return Ok(());
+                }
+            } else if unsafe { hip::gemm_wmma_tile(w, dtype, rows, cols, x, y, chunk, tm, tn) }.is_ok() {
                 return Ok(());
             }
         }

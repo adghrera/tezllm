@@ -1029,14 +1029,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
 
-### T-047 · WMMA prefill tile/chunk sweep
-
-- **Priority:** Medium
-- **Phase:** P4 (prefill)
-- **Added:** 2027-01-01
-- **Summary:** Sweep `gemm_wmma_kernel` tile sizes (16×16 → 32×16, 16×32, 32×32) and WMMA chunk 32→64/128.
-- **Description:** PERF-RESEARCH-2 §8 idea 5. Measure VGPR/scratch per tile with `scripts/audit_kernels.sh` (T-043 guardrail). T-038's flat chunk sweep was for sudot4; WMMA's crossover may sit higher. Acceptance: prefill tok/s at 512/2048 vs T-039's 214/185 tok/s, decode unchanged, greedy byte-identical. Bounded: if no tile beats 16×16, keep it and close.
-
 ### T-048 · Tile-kernel Q8_0 KV (long-context decode)
 
 - **Priority:** Low

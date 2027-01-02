@@ -378,6 +378,10 @@ extern "C" {
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
         n_tokens: i32,
     ) -> i32;
+    fn tezllm_gemm_wmma_tile(
+        w: *const c_void, dtype: i32, rows: i32, cols: i32,
+        x: *const f32, y: *mut f32, n_tokens: i32, tm_units: i32, tn_units: i32,
+    ) -> i32;
     fn tezllm_gemm_wmma(
         w: *const c_void, dtype: i32, rows: i32, cols: i32, x: *const f32, y: *mut f32,
         n_tokens: i32,
@@ -1078,6 +1082,13 @@ pub unsafe fn gemm(
 
 /// FP16 WMMA GEMM (T-039): requires `n_tokens % 16 == 0` and
 /// `cols % 16 == 0`; returns an error otherwise so callers fall back.
+pub unsafe fn gemm_wmma_tile(
+    w: *const c_void, dtype: i32, rows: usize, cols: usize,
+    x: *const f32, y: *mut f32, n_tokens: usize, tm_units: i32, tn_units: i32,
+) -> Result<()> {
+    finish(tezllm_gemm_wmma_tile(w, dtype, rows as i32, cols as i32, x, y, n_tokens as i32, tm_units, tn_units))
+}
+
 pub unsafe fn gemm_wmma(
     w: *const c_void, dtype: i32, rows: usize, cols: usize, x: *const f32, y: *mut f32,
     n_tokens: usize,
@@ -4782,6 +4793,50 @@ mod tests {
                 assert!(
                     (se / n_out).sqrt() < 0.02 * (1.0 + (sr / n_out).sqrt()),
                     "dtype {dtype} n={n_tokens}: rms error vs cpu ref too large"
+                );
+            }
+        }
+    }
+
+    /// T-047: tiled WMMA GEMM (32x16 and 16x32) must match the CPU
+    /// reference within fp16 rounding, like the 16x16 kernel.
+    #[test]
+    #[ignore]
+    fn gemm_wmma_tile_matches_cpu_reference() {
+        let Some(_dev) = gpu_or_skip() else { return };
+        let (rows, cols) = (64usize, 512usize);
+        let mut seed = 0x7047_4567_89AB_CDEF_u64;
+        for dtype in [refcpu::Q4_K, refcpu::Q6_K, refcpu::Q8_0, refcpu::Q5_K] {
+            for (tm, tn) in [(2i32, 1i32), (1, 2), (2, 2)] {
+                let n_tokens = 32usize;
+                let xs: Vec<Vec<f32>> = (0..n_tokens).map(|_| random_f32s(cols, &mut seed)).collect();
+                let bytes = make_matrix(dtype, rows, cols, &mut seed);
+                let mut x_flat = Vec::with_capacity(n_tokens * cols);
+                for x in &xs {
+                    x_flat.extend_from_slice(x);
+                }
+                let wbuf = Buffer::upload(&bytes).unwrap();
+                let xbuf = Buffer::upload(&f32s_to_bytes(&x_flat)).unwrap();
+                let ybuf = Buffer::alloc(n_tokens * rows * 4).unwrap();
+                unsafe {
+                    gemm_wmma_tile(wbuf.ptr(), dtype, rows, cols, xbuf.ptr().cast(), ybuf.ptr().cast(), n_tokens, tm, tn)
+                }
+                .unwrap();
+                Device::synchronize().unwrap();
+                let got = bytes_to_f32s(&ybuf.download().unwrap());
+                let mut se = 0.0f64;
+                let mut sr = 0.0f64;
+                for (t, x) in xs.iter().enumerate() {
+                    let expected = refcpu::gemv(&bytes, dtype, rows, cols, x);
+                    for (g, e) in got[t * rows..(t + 1) * rows].iter().zip(expected.iter()) {
+                        se += ((*g - *e) as f64).powi(2);
+                        sr += (*e as f64).powi(2);
+                    }
+                }
+                let n_out = (n_tokens * rows) as f64;
+                assert!(
+                    (se / n_out).sqrt() < 0.02 * (1.0 + (sr / n_out).sqrt()),
+                    "dtype {dtype} tile {tm}x{tn}: rms error vs cpu ref too large"
                 );
             }
         }

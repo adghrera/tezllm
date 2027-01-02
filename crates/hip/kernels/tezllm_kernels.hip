@@ -1990,6 +1990,91 @@ __global__ void gemm_wmma_kernel(const uint8_t* __restrict__ W,
     }
 }
 
+
+// Tiled WMMA GEMM (T-047): one wave32 per TM*16 x TN*16 output tile
+// (TM/TN in 16-wide units, 1 or 2). A/B fragments are loaded once per
+// k-step and shared across the subtile grid, halving redundant loads
+// vs the 16x16 kernel for TM=2 or TN=2.
+template <int MODE, int TM, int TN>
+__global__ void gemm_wmma_tile_kernel(const uint8_t* __restrict__ W,
+                                      const float* __restrict__ X,
+                                      float* __restrict__ Y,
+                                      int rows, int cols, long long row_bytes,
+                                      int n_tokens) {
+    using M16 = __attribute__((ext_vector_type(16))) short;
+    int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int r = lane & 15;
+    int n_m_tiles = (n_tokens + TM * 16 - 1) / (TM * 16);
+    int n_n_tiles = (rows + TN * 16 - 1) / (TN * 16);
+    int tile_m = wid / n_n_tiles;
+    int tile_n = wid % n_n_tiles;
+    WmmaAcc acc[TM][TN];
+#pragma unroll
+    for (int mi = 0; mi < TM; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < TN; ++ni) acc[mi][ni] = WmmaAcc{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+#if defined(__gfx1151__) || defined(__gfx1150__) || defined(__gfx1153__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+    float vals[16];
+    for (int k0 = 0; k0 < cols; k0 += 16) {
+        WmmaFrag a[TM], b[TN];
+#pragma unroll
+        for (int mi = 0; mi < TM; ++mi) {
+            int m0 = tile_m * TM * 16 + mi * 16 + r;
+            if (m0 >= n_tokens) m0 = 0;
+            const float* xrow = X + (long long)m0 * cols;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) vals[j] = xrow[k0 + j];
+            a[mi] = wmma_pack(vals);
+        }
+#pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+            int n0 = tile_n * TN * 16 + ni * 16 + r;
+            if (n0 >= rows) n0 = rows - 1;
+            wmma_b_frag<MODE>(W + (long long)n0 * row_bytes, k0, vals);
+            b[ni] = wmma_pack(vals);
+        }
+#pragma unroll
+        for (int mi = 0; mi < TM; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < TN; ++ni)
+                acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((M16)a[mi], (M16)b[ni], acc[mi][ni]);
+    }
+#else
+    // Scalar fallback (RDNA4): same guarded store, per-subtile dot products.
+#pragma unroll
+    for (int mi = 0; mi < TM; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                int i = 2 * g + (lane >> 4);
+                int j = lane & 15;
+                int tm = tile_m * TM * 16 + mi * 16 + i;
+                int tn = tile_n * TN * 16 + ni * 16 + j;
+                if (tm >= n_tokens || tn >= rows) { acc[mi][ni][g] = 0.f; continue; }
+                const uint8_t* wrow = W + (long long)tn * row_bytes;
+                const float* xrow = X + (long long)tm * cols;
+                float s = 0.f;
+                for (int k = 0; k < cols; ++k) s = fmaf(dequant_at<MODE>(wrow, k), xrow[k], s);
+                acc[mi][ni][g] = s;
+            }
+        }
+#endif
+#pragma unroll
+    for (int mi = 0; mi < TM; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < TN; ++ni)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                int i = 2 * g + (lane >> 4);
+                int j = lane & 15;
+                int tm = tile_m * TM * 16 + mi * 16 + i;
+                int tn = tile_n * TN * 16 + ni * 16 + j;
+                if (tm < n_tokens && tn < rows) Y[(long long)tm * rows + tn] = acc[mi][ni][g];
+            }
+}
+
 __global__ void copy_kernel(const float* __restrict__ src, float* __restrict__ dst, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
@@ -5051,6 +5136,78 @@ int32_t tezllm_gemm_wmma(const void* w, int32_t dtype, int32_t rows, int32_t col
         default: return -1;
     }
     return launch_ok();
+}
+
+
+int32_t tezllm_gemm_wmma_tile(const void* w, int32_t dtype, int32_t rows, int32_t cols,
+                              const float* x, float* y, int32_t n_tokens,
+                              int32_t tm_units, int32_t tn_units) {
+    if (n_tokens <= 0 || (n_tokens % 16) != 0 || (cols % 16) != 0) return -1;
+    if ((tm_units != 1 && tm_units != 2) || (tn_units != 1 && tn_units != 2)) return -1;
+    long long rb = row_bytes_of(dtype, cols);
+    if (rb < 0) return -(int32_t)dtype;
+    int mode;
+    if (mode_of(dtype, &mode) < 0) return -(int32_t)dtype;
+    int n_tiles = (((n_tokens + tm_units * 16 - 1) / (tm_units * 16)) *
+                   ((rows + tn_units * 16 - 1) / (tn_units * 16)) + 7) / 8;
+    dim3 grid((unsigned)n_tiles), block(256);
+    if (tm_units == 1 && tn_units == 1) {
+        switch (mode) {
+            case MODE_F32: gemm_wmma_tile_kernel<MODE_F32, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_F16: gemm_wmma_tile_kernel<MODE_F16, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_BF16: gemm_wmma_tile_kernel<MODE_BF16, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_0: gemm_wmma_tile_kernel<MODE_Q4_0, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q8_0: gemm_wmma_tile_kernel<MODE_Q8_0, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_K: gemm_wmma_tile_kernel<MODE_Q4_K, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q6_K: gemm_wmma_tile_kernel<MODE_Q6_K, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q5_K: gemm_wmma_tile_kernel<MODE_Q5_K, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_IQ4_NL: gemm_wmma_tile_kernel<MODE_IQ4_NL, 1, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            default: return -1;
+        }
+    }
+    if (tm_units == 2 && tn_units == 1) {
+        switch (mode) {
+            case MODE_F32: gemm_wmma_tile_kernel<MODE_F32, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_F16: gemm_wmma_tile_kernel<MODE_F16, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_BF16: gemm_wmma_tile_kernel<MODE_BF16, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_0: gemm_wmma_tile_kernel<MODE_Q4_0, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q8_0: gemm_wmma_tile_kernel<MODE_Q8_0, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_K: gemm_wmma_tile_kernel<MODE_Q4_K, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q6_K: gemm_wmma_tile_kernel<MODE_Q6_K, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q5_K: gemm_wmma_tile_kernel<MODE_Q5_K, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_IQ4_NL: gemm_wmma_tile_kernel<MODE_IQ4_NL, 2, 1><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            default: return -1;
+        }
+    }
+    if (tm_units == 1 && tn_units == 2) {
+        switch (mode) {
+            case MODE_F32: gemm_wmma_tile_kernel<MODE_F32, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_F16: gemm_wmma_tile_kernel<MODE_F16, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_BF16: gemm_wmma_tile_kernel<MODE_BF16, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_0: gemm_wmma_tile_kernel<MODE_Q4_0, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q8_0: gemm_wmma_tile_kernel<MODE_Q8_0, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_K: gemm_wmma_tile_kernel<MODE_Q4_K, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q6_K: gemm_wmma_tile_kernel<MODE_Q6_K, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q5_K: gemm_wmma_tile_kernel<MODE_Q5_K, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_IQ4_NL: gemm_wmma_tile_kernel<MODE_IQ4_NL, 1, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            default: return -1;
+        }
+    }
+    if (tm_units == 2 && tn_units == 2) {
+        switch (mode) {
+            case MODE_F32: gemm_wmma_tile_kernel<MODE_F32, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_F16: gemm_wmma_tile_kernel<MODE_F16, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_BF16: gemm_wmma_tile_kernel<MODE_BF16, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_0: gemm_wmma_tile_kernel<MODE_Q4_0, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q8_0: gemm_wmma_tile_kernel<MODE_Q8_0, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q4_K: gemm_wmma_tile_kernel<MODE_Q4_K, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q6_K: gemm_wmma_tile_kernel<MODE_Q6_K, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_Q5_K: gemm_wmma_tile_kernel<MODE_Q5_K, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            case MODE_IQ4_NL: gemm_wmma_tile_kernel<MODE_IQ4_NL, 2, 2><<<grid, block>>>((const uint8_t*)w, x, y, rows, cols, rb, n_tokens); return launch_ok();
+            default: return -1;
+        }
+    }
+    return -1;
 }
 
 

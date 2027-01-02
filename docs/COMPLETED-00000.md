@@ -716,3 +716,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** device top-k kernel (1024-thread, k<=64) + `forward_topk` + candidate sampler; same-seed text identical (correct) but sampled decode slower (−6.7% mean vs host top-k) — reverted.
+
+### T-047 · WMMA prefill tile/chunk sweep
+
+- **Priority:** Medium
+- **Phase:** P4 (prefill)
+- **Added:** 2027-01-01
+- **Summary:** Sweep `gemm_wmma_kernel` tile sizes (16×16 → 32×16, 16×32, 32×32) and WMMA chunk 32→64/128.
+- **Description:** PERF-RESEARCH-2 §8 idea 5. Measure VGPR/scratch per tile with `scripts/audit_kernels.sh` (T-043 guardrail). T-038's flat chunk sweep was for sudot4; WMMA's crossover may sit higher. Acceptance: prefill tok/s at 512/2048 vs T-039's 214/185 tok/s, decode unchanged, greedy byte-identical. Bounded: if no tile beats 16×16, keep it and close.
+
+- **Completed:** 2027-01-01
+- **Done as:** tiled WMMA kernel (TM/TN 1|2); 32x16 shipped as default via `TEZLLM_PREFILL_TILE` (kill switch `16`): +21.3% @512 / +17.9% @2048 alternating A/B, greedy identical on 5 prompts, chunk sweep flat (32 kept).

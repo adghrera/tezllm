@@ -409,3 +409,25 @@ vs host top-k (correct). Alternating A/B, temp 0.9, top-k 20,
 52.5/49.2/48.8 (mean 50.2) -> **-6.7%**. Per-call buffer alloc
 + sync in `topk_n` costs more than the full-vocab download it
 saves. Gate (within 2% of greedy) fails. All code reverted.
+
+## 13. T-047 · WMMA prefill tile/chunk sweep (2027-01-01)
+
+`gemm_wmma_tile_kernel<MODE, TM, TN>` (one wave32 per
+TM*16 x TN*16 tile, A/B fragments shared across subtile grid)
++ `TEZLLM_PREFILL_TILE`. Chunk sweep (single runs, bench
+`--prefill-gemm --prefill-lens 512,2048`): 16/32/64 flat
+(207-208 / 177-182 tok/s), 128 worse at 2047 (169.9) -> keep 32.
+
+Tile sweep (single runs): 16x16 221.3/181.0, **32x16
+256.0/213.0**, 16x32 201.1/172.1, 32x32 225.0/190.3 tok/s.
+Alternating A/B 32,16 vs 16 (3 pairs, prefill only):
+512: 220.9/210.4/203.2 vs 259.8/254.7/255.5 (mean 211.5 vs
+256.7, **+21.3%**); 2047: 182.7/179.8/180.0 vs 212.9/212.9/
+213.8 (mean 180.8 vs 213.2, **+17.9%**); 3/3 pairs positive
+both lengths. Audit: 32x16 kernels 65-100 VGPR, 0 scratch
+(2 WARNs at 98/100 VGPR, accepted). Greedy 5/5 prompts
+identical vs 16x16; GPU test `gemm_wmma_tile_matches_cpu_reference`
+passes (Q4_K/Q6_K/Q8_0/Q5_K, tiles 2x1/1x2/2x2).
+**Shipped default 32,16** (kill switch `TEZLLM_PREFILL_TILE=16`).
+Tests: `cargo test --workspace` green, `tezllm-hip --ignored`
+51/51.
