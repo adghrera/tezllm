@@ -1029,14 +1029,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
 
-### T-046 · Device top-k sampling (sampled decode)
-
-- **Priority:** Medium
-- **Phase:** P4 (sampling)
-- **Added:** 2027-01-01
-- **Summary:** Keep lm_head logits on device; HIP kernel computes top-k/top-p, D2H only the candidate set.
-- **Description:** PERF-RESEARCH-2 §8 idea 4. Reuse the screened-head `hs_*` machinery where possible; removes the full-vocab D2H + host sort for sampled decoding. Sampled decode only; greedy baseline unchanged. Flag-gated `TEZLLM_DEVICE_TOPK` (default off). Acceptance: same-seed sampled streams statistically identical vs host sampling; sampled decode tok/s within 2% of greedy.
-
 ### T-047 · WMMA prefill tile/chunk sweep
 
 - **Priority:** Medium

@@ -398,3 +398,14 @@ on the launch stream. Correctness failed without
 needs double-buffering to be safe). Alternating A/B, 3 pairs:
 off means 56.0/56.4/54.6 vs on 55.4/56.0/54.1 → **−1.0% mean**.
 Gate fails on both correctness and speed. All code reverted.
+
+## 12. T-046 · Device top-k sampling (2027-01-01)
+
+One-block (1024-thread) top-k kernel (k <= 64) + `forward_topk`
++ `sample_candidates`, gated `TEZLLM_DEVICE_TOPK` (sampled only,
+plain top-k, no penalties). Same-seed (42) text byte-identical
+vs host top-k (correct). Alternating A/B, temp 0.9, top-k 20,
+48 tokens: host 56.3/51.5/53.5 (mean 53.8) vs device
+52.5/49.2/48.8 (mean 50.2) -> **-6.7%**. Per-call buffer alloc
++ sync in `topk_n` costs more than the full-vocab download it
+saves. Gate (within 2% of greedy) fails. All code reverted.

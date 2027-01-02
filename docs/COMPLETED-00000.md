@@ -705,3 +705,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** pinned + async scalar upload tried; racy without double-buffering (greedy diverged, fixed only with `TEZLLM_SYNC=1`) and −1.0% mean in A/B — reverted.
+
+### T-046 · Device top-k sampling (sampled decode)
+
+- **Priority:** Medium
+- **Phase:** P4 (sampling)
+- **Added:** 2027-01-01
+- **Summary:** Keep lm_head logits on device; HIP kernel computes top-k/top-p, D2H only the candidate set.
+- **Description:** PERF-RESEARCH-2 §8 idea 4. Reuse the screened-head `hs_*` machinery where possible; removes the full-vocab D2H + host sort for sampled decoding. Sampled decode only; greedy baseline unchanged. Flag-gated `TEZLLM_DEVICE_TOPK` (default off). Acceptance: same-seed sampled streams statistically identical vs host sampling; sampled decode tok/s within 2% of greedy.
+
+- **Completed:** 2027-01-01
+- **Done as:** device top-k kernel (1024-thread, k<=64) + `forward_topk` + candidate sampler; same-seed text identical (correct) but sampled decode slower (−6.7% mean vs host top-k) — reverted.
