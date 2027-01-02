@@ -738,3 +738,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** Q8_0 KV write + tile attention implemented and correct (GPU test max err 9e-5, long-context text identical vs fp16) but decode at ~4.2k context was −18% vs fp16 (dequant-on-read cost) — reverted.
+
+### T-049 · Published-drafter speculative (existence check first)
+
+- **Priority:** Low
+- **Phase:** P4 (decode, conditional)
+- **Added:** 2027-01-01
+- **Summary:** Check whether a published Qwen3-4B DSpark/DFlash2/EAGLE-3 drafter in GGUF exists; if none, stop and document.
+- **Description:** PERF-RESEARCH-2 §8 idea 7. Search Hugging Face / llama.cpp first. Do not train a drafter. If one exists: load flag-gated, genre-gate (code on, prose off), require token-parity + alternating A/B vs plain decode, draft-count stats to rule out the zero-draft failure. Acceptance: ≥+15% on code, no regression on prose.
+
+- **Completed:** 2027-01-01
+- **Done as:** existence check only. Published Qwen3-4B EAGLE-3 drafters exist (safetensors), but no ready GGUF drafter was found (HF API: 0 GGUF files in top 20 repos); converting + EAGLE-3 support in tezllm is a new subsystem, out of scope. Documented, not implemented.

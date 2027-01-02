@@ -1029,14 +1029,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
 
-### T-049 · Published-drafter speculative (existence check first)
-
-- **Priority:** Low
-- **Phase:** P4 (decode, conditional)
-- **Added:** 2027-01-01
-- **Summary:** Check whether a published Qwen3-4B DSpark/DFlash2/EAGLE-3 drafter in GGUF exists; if none, stop and document.
-- **Description:** PERF-RESEARCH-2 §8 idea 7. Search Hugging Face / llama.cpp first. Do not train a drafter. If one exists: load flag-gated, genre-gate (code on, prose off), require token-parity + alternating A/B vs plain decode, draft-count stats to rule out the zero-draft failure. Acceptance: ≥+15% on code, no regression on prose.
-
 ### T-050 · Qwen4 grouped MoE expert fusion
 
 - **Priority:** Medium

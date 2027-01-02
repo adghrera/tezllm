@@ -445,3 +445,17 @@ read (no float4 fast path) costs more than the ~47% traffic
 saving buys. Gate fails. All code reverted; do not retry
 per-element dequant reads (a float4/tile-staged reader is
 the only shape that could plausibly win).
+
+## 15. T-049 · Published-drafter existence check (2027-01-01)
+
+Qwen3-4B EAGLE-3 drafters DO exist as safetensors:
+`AngelSlim/Qwen3-4B_eagle3`, `taobao-mnn/Qwen3-4B-Instruct-2507-Eagle3`,
+`dai-cambridge/Qwen3-4B-EAGLE3`, `andyjjrt/Qwen3-4B-Instruct-2507-Eagle3`.
+But no ready GGUF drafter was found: Hugging Face API search
+("Qwen3-4B eagle3", top 20 repos) returns 0 `.gguf` files — all
+safetensors. Conversion needs llama.cpp's `convert_hf_to_gguf.py`
+(with `--target-model-dir`), and tezllm would additionally need
+hidden-state taps at 3 target layers, a 1-layer draft transformer,
+and the d2t vocabulary mapping — a new subsystem, not a flag.
+Per the task's existence-first gate: documented and skipped;
+no drafter trained. Revisit only if a ready GGUF appears.
