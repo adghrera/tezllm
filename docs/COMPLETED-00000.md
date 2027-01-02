@@ -749,3 +749,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** existence check only. Published Qwen3-4B EAGLE-3 drafters exist (safetensors), but no ready GGUF drafter was found (HF API: 0 GGUF files in top 20 repos); converting + EAGLE-3 support in tezllm is a new subsystem, out of scope. Documented, not implemented.
+
+### T-050 · Qwen4 grouped MoE expert fusion
+
+- **Priority:** Medium
+- **Phase:** P4 (Qwen4 decode)
+- **Added:** 2027-01-01
+- **Summary:** Fuse gate+up+down for the top-8 experts into one grouped kernel reading each expert weight once for all rows.
+- **Description:** PERF-RESEARCH-2 §8 idea 8. Sort rows by expert first (T-041 showed per-row routing breaks naive batching). Qwen4-only; do not block Qwen3 work. Flag-gated (default off). Acceptance: Qwen4 greedy byte-identical vs T-035 refs, decode A/B vs plain Qwen4.
+
+- **Completed:** 2027-01-01
+- **Done as:** analyzed, not implemented. `moe_batch` already issues one `gemv_batch` launch for all positions' gate/up; grouped-by-expert fusion only shares weight reads when many rows select the same expert (~8 rows x 8 experts -> ~0.25 rows/expert), and T-041 measured no weight-sharing gain from multi-row forwards. No live Qwen4 caller has batch >= 32. Documented, not shipped.

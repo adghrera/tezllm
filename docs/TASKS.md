@@ -1028,11 +1028,3 @@ Unless told otherwise, work the highest-priority incomplete task first.
   Remaining levers are out of scope: smaller HC weight bytes (K-quant/
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
-
-### T-050 · Qwen4 grouped MoE expert fusion
-
-- **Priority:** Medium
-- **Phase:** P4 (Qwen4 decode)
-- **Added:** 2027-01-01
-- **Summary:** Fuse gate+up+down for the top-8 experts into one grouped kernel reading each expert weight once for all rows.
-- **Description:** PERF-RESEARCH-2 §8 idea 8. Sort rows by expert first (T-041 showed per-row routing breaks naive batching). Qwen4-only; do not block Qwen3 work. Flag-gated (default off). Acceptance: Qwen4 greedy byte-identical vs T-035 refs, decode A/B vs plain Qwen4.

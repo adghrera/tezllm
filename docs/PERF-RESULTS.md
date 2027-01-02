@@ -459,3 +459,16 @@ hidden-state taps at 3 target layers, a 1-layer draft transformer,
 and the d2t vocabulary mapping — a new subsystem, not a flag.
 Per the task's existence-first gate: documented and skipped;
 no drafter trained. Revisit only if a ready GGUF appears.
+
+## 16. T-050 · Qwen4 grouped MoE expert fusion (2027-01-01)
+
+Analyzed, not implemented. `moe_batch` already collapses all
+positions' gate/up (and down) into single `gemv_batch` launches.
+Grouped-by-expert fusion would only share weight reads when
+many rows select the same expert: at the live batch sizes
+(1 token decode, <=8 verification rows) each of the 256 experts
+gets ~0.25 rows, so grouping saves nothing — consistent with
+T-041's measurement that `forward_batch` gives no weight-sharing
+gain (MoE routes per position). A single-token gate+up fusion
+would save one 10 KB x read against ~1.3 MB of weight reads
+(<1%). No Qwen4 caller has batch >= 32. No code shipped.
