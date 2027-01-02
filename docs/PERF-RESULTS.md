@@ -372,3 +372,20 @@ reverted.
   group <0> 78 / <1> 73 / <-1> 78, `quantize_x8` 10, all 0
   scratch; 3 WARNs (BT=16 tile GEMMs at 99–158 VGPR, accepted
   T-038 trade-offs). Exit 0; fails only on scratch usage.
+
+## 10. T-044 · Suffix decoding (2027-01-01)
+
+Longest-suffix draft (window 32→3, ≥2 earlier occurrences =
+repetition gate) verified via the existing batched
+`spec_round_with`. Token-parity held (repetitive prompt text
+byte-identical, only timing lines differ). Alternating A/B,
+64 tokens, greedy, best config:
+
+| Corpus | Plain mean | Suffix mean |
+|---|---|---|
+| Repetitive ("repeat sentence ×5") | 58.0 tok/s | 55.6 tok/s (−2.3%) |
+| Prose (photosynthesis) | 54.5 tok/s | 54.1 tok/s (−0.5%) |
+| Code (Fibonacci function) | 55.0 tok/s | 55.7 tok/s (+0.9%) |
+
+Gate (win on repetitive, no regression on prose) fails.
+All code reverted; `TEZLLM_SPEC_DECODE` n-gram path unchanged.

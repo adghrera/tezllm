@@ -683,3 +683,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** all three performance sub-ideas A/B-tested and reverted (DLC __ldg −1.3%, 256-thread quantize −2.9%, row-pitch +64/128 −2 to −5% and incorrect via non-MMVQ paths); shipped only the kernel resource audit guardrail `scripts/audit_kernels.sh` (159 kernels, MMVQ 22–78 VGPR, 0 scratch, exit 0).
+
+### T-044 · Suffix decoding, single-stream (repetition-gated)
+
+- **Priority:** Medium
+- **Phase:** P4 (decode)
+- **Added:** 2027-01-01
+- **Summary:** CPU suffix-automaton over generated history proposing drafts, dense verification batch; repetition-gated.
+- **Description:** PERF-RESEARCH-2 §8 idea 2. Draft continuations from the generated history (not just the prompt), verify in one batched forward (Qwen3 dense, chunk 32 WMMA where applicable). Auto-on for code/agentic/repeated spans, off for one-shot prose. Flag-gated `TEZLLM_SUFFIX` (default off). Acceptance: token-parity vs plain decode on all greedy references; alternating A/B on a repetitive corpus (win required) and a prose corpus (no regression). NVIDIA-only evidence — experiment, not a promise.
+
+- **Completed:** 2027-01-01
+- **Done as:** suffix draft (longest repeated suffix, ≥2 occurrences) + verification via existing `spec_round_with`; token-parity held, but A/B showed no win (repetitive −2.3%, prose −0.5%, code +0.9%) — reverted.

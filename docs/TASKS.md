@@ -1029,14 +1029,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
 
-### T-044 · Suffix decoding, single-stream (repetition-gated)
-
-- **Priority:** Medium
-- **Phase:** P4 (decode)
-- **Added:** 2027-01-01
-- **Summary:** CPU suffix-automaton over generated history proposing drafts, dense verification batch; repetition-gated.
-- **Description:** PERF-RESEARCH-2 §8 idea 2. Draft continuations from the generated history (not just the prompt), verify in one batched forward (Qwen3 dense, chunk 32 WMMA where applicable). Auto-on for code/agentic/repeated spans, off for one-shot prose. Flag-gated `TEZLLM_SUFFIX` (default off). Acceptance: token-parity vs plain decode on all greedy references; alternating A/B on a repetitive corpus (win required) and a prose corpus (no regression). NVIDIA-only evidence — experiment, not a promise.
-
 ### T-045 · Pinned staging + async small copies
 
 - **Priority:** Low
