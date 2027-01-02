@@ -1029,14 +1029,6 @@ Unless told otherwise, work the highest-priority incomplete task first.
   AF4-class compression halves the 4.5 MB/mixer — the only way past the
   bandwidth floor) or HIP graph capture (excluded by the task).
 
-### T-048 · Tile-kernel Q8_0 KV (long-context decode)
-
-- **Priority:** Low
-- **Phase:** P4 (long context)
-- **Added:** 2027-01-01
-- **Summary:** Native tile-kernel attention reader dequantising Q8_0 KV in tiles, halving fp16 KV traffic.
-- **Description:** PERF-RESEARCH-2 §8 idea 6. Do NOT flip cache-type flags first — on gfx1151 that is a regression via the VEC fallback. Flag-gated (default off). Acceptance: long-context greedy at 4k/8k byte-identical vs fp16 KV, decode A/B at depth ≥4k.
-
 ### T-049 · Published-drafter speculative (existence check first)
 
 - **Priority:** Low

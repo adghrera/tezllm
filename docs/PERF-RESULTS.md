@@ -431,3 +431,17 @@ passes (Q4_K/Q6_K/Q8_0/Q5_K, tiles 2x1/1x2/2x2).
 **Shipped default 32,16** (kill switch `TEZLLM_PREFILL_TILE=16`).
 Tests: `cargo test --workspace` green, `tezllm-hip --ignored`
 51/51.
+
+## 14. T-048 · Tile-kernel Q8_0 KV (2027-01-01)
+
+Q8_0 cache write (per-32-block scale, 34 B) + `attn_q8_0`
+(partial + full kernels dequantizing on read), gated
+`TEZLLM_KV_Q8_0`. Correct: GPU test `attention_q8_0_cache`
+max err 9e-5 vs quantized CPU reference; long-context
+(~4.2k tokens) greedy text byte-identical vs fp16 KV.
+Decode at depth ~4.2k, 32 tokens: Q8_0 34.7 tok/s vs
+fp16 42.4 / fp32 42.3 -> **-18%**. Per-element dequant on
+read (no float4 fast path) costs more than the ~47% traffic
+saving buys. Gate fails. All code reverted; do not retry
+per-element dequant reads (a float4/tile-staged reader is
+the only shape that could plausibly win).

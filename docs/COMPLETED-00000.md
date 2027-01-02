@@ -727,3 +727,14 @@ This archive holds **up to 30** completed tasks. When it reaches 30, new complet
 
 - **Completed:** 2027-01-01
 - **Done as:** tiled WMMA kernel (TM/TN 1|2); 32x16 shipped as default via `TEZLLM_PREFILL_TILE` (kill switch `16`): +21.3% @512 / +17.9% @2048 alternating A/B, greedy identical on 5 prompts, chunk sweep flat (32 kept).
+
+### T-048 · Tile-kernel Q8_0 KV (long-context decode)
+
+- **Priority:** Low
+- **Phase:** P4 (long context)
+- **Added:** 2027-01-01
+- **Summary:** Native tile-kernel attention reader dequantising Q8_0 KV in tiles, halving fp16 KV traffic.
+- **Description:** PERF-RESEARCH-2 §8 idea 6. Do NOT flip cache-type flags first — on gfx1151 that is a regression via the VEC fallback. Flag-gated (default off). Acceptance: long-context greedy at 4k/8k byte-identical vs fp16 KV, decode A/B at depth ≥4k.
+
+- **Completed:** 2027-01-01
+- **Done as:** Q8_0 KV write + tile attention implemented and correct (GPU test max err 9e-5, long-context text identical vs fp16) but decode at ~4.2k context was −18% vs fp16 (dequant-on-read cost) — reverted.
